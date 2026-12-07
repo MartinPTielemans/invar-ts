@@ -43,7 +43,7 @@ const fmtSnap = (snap, prev) => {
     return parts.join(" ");
 };
 const fmtCall = (action, actor, args) => `${actor ? `[${actor}] ` : ""}${action}(${args ? Object.entries(args).map(([k, v]) => `${k}=${typeof v === "string" ? JSON.stringify(v) : v}`).join(",") : ""})`;
-function printReport(r, quiet = false) {
+function printReport(r, quiet = false, maxDepth = 6) {
     const rel = path.relative(process.cwd(), r.filePath);
     const meta = [
         `${r.stateCount} states`, `${r.transitionCount} transitions`,
@@ -90,10 +90,10 @@ function printReport(r, quiet = false) {
             console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  All ${r.reachability.length} transitions verified reachable from init`);
         }
         else {
-            if (dead.length === 0) {
-                console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  ${r.reachability.length - disabledByAssume.length}/${r.reachability.length} transitions reachable (${disabledByAssume.length} gated off by --assume: ${disabledByAssume.map((d) => d.transition).join(", ")})`);
+            if (disabledByAssume.length > 0) {
+                console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  ${r.reachability.length - dead.length - disabledByAssume.length}/${r.reachability.length} reachable (${disabledByAssume.length} disabled by --assume: ${disabledByAssume.map((d) => d.transition).join(", ")})`);
             }
-            dead.forEach((d) => console.log(`  ${c.y}⚠ DEAD TRANSITION${c.r}  ${c.b}${d.transition}${c.r} ${c.d}(unreachable from init)${c.r}`));
+            dead.forEach((d) => console.log(`  ${c.y}⚠ DEAD TRANSITION${c.r}  ${c.b}${d.transition}${c.r} ${c.d}(not reached within --max-depth ${maxDepth}; raise --max-depth if deeper)${c.r}`));
         }
     }
     if (r.smtFiles?.length)
@@ -208,7 +208,7 @@ async function runWatch(files, opts) {
             console.log(`\n${c.d}[${new Date().toLocaleTimeString()}] Changed ${path.relative(process.cwd(), trigger)} — re-verifying...${c.r}`);
         try {
             const reports = await verifyFlowFiles(files, opts);
-            reports.forEach((r) => printReport(r, opts.quiet));
+            reports.forEach((r) => printReport(r, opts.quiet, opts.maxDepth));
             console.log(`${c.d}Watching ${files.length} flow file(s) (${Math.round(performance.now() - t0)}ms) · Ctrl+C to exit${c.r}`);
         }
         catch (err) {
@@ -366,7 +366,7 @@ async function main() {
     else if (markdown)
         console.log(formatVerifyMarkdown(reports));
     else {
-        reports.forEach((r) => printReport(r, quiet));
+        reports.forEach((r) => printReport(r, quiet, maxDepth));
         if (emittedTests.length > 0) {
             console.log(`\n  ${c.cy}⎙ TESTS${c.r}  Generated ${emittedTests.length} counterexample test file(s):`);
             emittedTests.forEach((f) => console.log(`    ${c.d}${path.relative(process.cwd(), f)}${c.r}`));
@@ -377,5 +377,8 @@ async function main() {
     await shutdownZ3();
     process.exit(failed ? 1 : 0);
 }
-main().catch((err) => { console.error(err); process.exit(1); });
+main().catch((err) => {
+    console.error(`${c.red}Error:${c.r} ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+});
 //# sourceMappingURL=cli.js.map

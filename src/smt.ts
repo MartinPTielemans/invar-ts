@@ -131,6 +131,12 @@ export function createSmtEncoder(flow: ParsedFlow) {
       } else {
         const n = Number(rawVal);
         if (!Number.isInteger(n)) throw new Error(`Invalid integer value "${rawVal}" for --assume ${k}`);
+        if (p.min !== undefined && n < p.min) {
+          throw new Error(`Out-of-range value ${n} for --assume ${k} (min is ${p.min})`);
+        }
+        if (p.max !== undefined && n > p.max) {
+          throw new Error(`Out-of-range value ${n} for --assume ${k} (max is ${p.max})`);
+        }
         out.push(`(= ${pNames[k]} ${smtInt(n)})`);
       }
     }
@@ -512,6 +518,12 @@ export function createSmtEncoder(flow: ParsedFlow) {
     }
     if (ts.isConditionalExpression(e)) {
       return joinInterval(exprInterval(e.whenTrue, ctx), exprInterval(e.whenFalse, ctx));
+    }
+    if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PercentToken) {
+      const modIv = exprInterval(e.right, ctx);
+      if (modIv && modIv[0] === modIv[1] && modIv[0] > 0) {
+        return [0, modIv[0] - 1];
+      }
     }
     if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(unwrap(e.expression))) {
       const root = (unwrap(e.expression) as ts.Identifier).text;

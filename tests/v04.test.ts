@@ -694,4 +694,26 @@ describe("invar-ts v0.4.3 — enum soundness fixes (aliases, ternary literals, c
     assert.equal(report.results[1].status, "proven");
     assert.ok(report.reachability.every((r) => r.reachable));
   });
+
+  it("rejects out-of-range integer --assume values instead of vacuously proving broken invariants", async () => {
+    const src = `
+      import { defineFlow } from "invar-ts";
+      export const BoundedParam = defineFlow({
+        name: "BoundedParam",
+        states: ["open"],
+        params: { limit: { min: 1, max: 3 } },
+        initial: () => ({ status: "open" as const, bad: true }),
+        invariants: { neverBad: ({ s }) => !s.bad },
+        transitions: {},
+      });
+    `;
+    await assert.rejects(
+      () => verifyFlowSource(src, "<oob-assume>.flow.ts", { assume: { limit: 7 } }),
+      /Out-of-range value 7 for --assume limit/,
+    );
+    await assert.rejects(
+      () => verifyFlowSource(src, "<oob-assume>.flow.ts", { assume: { limit: 0 } }),
+      /Out-of-range value 0 for --assume limit/,
+    );
+  });
 });
