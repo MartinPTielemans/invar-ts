@@ -206,6 +206,16 @@ export interface CompiledFlow<
     action: K,
     ...opts: NeedsOpts<Transitions[K]> extends true ? [StepOpts<Transitions[K]>] : [StepOpts<Transitions[K]>?]
   ): FlowInstanceState<State, P, A>;
+  /** Executes a transition without throwing on post-state invariant violations (used by runtime counterexample replay and differential testing). */
+  stepUnchecked<K extends keyof Transitions>(
+    inst: FlowInstanceState<State, P, A>,
+    action: K,
+    ...opts: NeedsOpts<Transitions[K]> extends true ? [StepOpts<Transitions[K]>] : [StepOpts<Transitions[K]>?]
+  ): FlowInstanceState<State, P, A>;
+  /** Creates an initial state without throwing on invariant violations (used by base-case replay). */
+  initUnchecked(
+    ...args: keyof P extends never ? [] : [params: ResolvedParams<P>]
+  ): FlowInstanceState<State, P, A>;
   checkInvariants(
     inst: FlowInstanceState<State, P, A>,
   ): { ok: true } | { ok: false; violated: InvKey[] };
@@ -311,24 +321,62 @@ export function defineFlow<
     };
   }
 
+  function createInitial(p: ResolvedParams<P>): FlowInstanceState<State, P, A> {
+    validateParams(p);
+    const s =
+      typeof config.initial === "function"
+        ? { ...(config.initial as (p: ResolvedParams<P>) => State)(p) }
+        : { ...config.initial };
+    const actors = {} as { [K in keyof A]: WidenRecord<A[K]["initial"]>[] };
+    if (config.actors) {
+      for (const [k, def] of Object.entries(config.actors)) {
+        actors[k as keyof A] = Array.from({ length: def.count }, () => ({
+          ...def.initial,
+        })) as WidenRecord<A[keyof A]["initial"]>[];
+      }
+    }
+    return { s, p, actors };
+  }
+
+  function applyStepRaw<K extends keyof Transitions>(
+    inst: FlowInstanceState<State, P, A>,
+    action: K,
+    opts?: { args?: Record<string, number | boolean>; actorIndex?: number },
+  ): FlowInstanceState<State, P, A> {
+    const t = resolvedTransitions[action];
+    if (!t) throw new Error(`[${config.name}] Unknown transition: ${String(action)}`);
+    if (!t.from.includes(inst.s.status)) {
+      throw new Error(
+        `[${config.name}] Transition "${String(action)}" not allowed from state "${inst.s.status}"`,
+      );
+    }
+    const ctx = buildCtx(inst, t, opts);
+    if (t.guard && !t.guard(ctx)) {
+      throw new Error(`[${config.name}] Guard rejected transition "${String(action)}"`);
+    }
+    const applied = t.apply(ctx);
+    const nextS: State = { ...applied, status: t.to ?? applied.status };
+    const nextActors = { ...inst.actors };
+    if (t.actor && t.applyActor) {
+      const key = t.actor as keyof A;
+      const idx = opts?.actorIndex ?? 0;
+      const updatedActor = (t.applyActor as any)(ctx);
+      nextActors[key] = inst.actors[key].map((item, i) =>
+        i === idx ? { ...updatedActor } : item,
+      );
+    }
+    return { s: nextS, p: inst.p, actors: nextActors };
+  }
+
   return {
     name: config.name,
     states: config.states,
     transitions: resolvedTransitions,
+    initUnchecked(...initArgs) {
+      return createInitial((initArgs[0] ?? {}) as ResolvedParams<P>);
+    },
     init(...initArgs) {
-      const p = (initArgs[0] ?? {}) as ResolvedParams<P>;
-      validateParams(p);
-      const s =
-        typeof config.initial === "function"
-          ? { ...(config.initial as (p: ResolvedParams<P>) => State)(p) }
-          : { ...config.initial };
-      const actors = {} as { [K in keyof A]: A[K]["initial"][] };
-      if (config.actors) {
-        for (const [k, def] of Object.entries(config.actors)) {
-          actors[k as keyof A] = Array.from({ length: def.count }, () => ({ ...def.initial }));
-        }
-      }
-      const inst: FlowInstanceState<State, P, A> = { s, p, actors };
+      const inst = createInitial((initArgs[0] ?? {}) as ResolvedParams<P>);
       const inv = checkInvariants(inst);
       if (!inv.ok) {
         throw new Error(
@@ -344,34 +392,11 @@ export function defineFlow<
       const ctx = buildCtx(inst, t, opts[0] as any);
       return t.guard ? t.guard(ctx) : true;
     },
+    stepUnchecked(inst, action, ...opts) {
+      return applyStepRaw(inst, action, opts[0] as any);
+    },
     step(inst, action, ...opts) {
-      const t = resolvedTransitions[action];
-      if (!t) throw new Error(`[${config.name}] Unknown transition: ${String(action)}`);
-      if (!t.from.includes(inst.s.status)) {
-        throw new Error(
-          `[${config.name}] Transition "${String(action)}" not allowed from state "${inst.s.status}"`,
-        );
-      }
-      const ctx = buildCtx(inst, t, opts[0] as any);
-      if (t.guard && !t.guard(ctx)) {
-        throw new Error(`[${config.name}] Guard rejected transition "${String(action)}"`);
-      }
-      const applied = t.apply(ctx);
-      const nextS: State = { ...applied, status: t.to ?? applied.status };
-      const nextActors = { ...inst.actors };
-      if (t.actor && t.applyActor) {
-        const key = t.actor as keyof A;
-        const idx = (opts[0] as any)?.actorIndex ?? 0;
-        const updatedActor = (t.applyActor as any)(ctx);
-        nextActors[key] = inst.actors[key].map((item, i) =>
-          i === idx ? { ...updatedActor } : item,
-        );
-      }
-      const nextInst: FlowInstanceState<State, P, A> = {
-        s: nextS,
-        p: inst.p,
-        actors: nextActors,
-      };
+      const nextInst = applyStepRaw(inst, action, opts[0] as any);
       const inv = checkInvariants(nextInst);
       if (!inv.ok) {
         throw new Error(

@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
   diffFlowFiles,
   diffFlowSources,
+  shutdownZ3,
   verifyFlowFiles,
   type DecodedSnapshot,
   type FlowDiffReport,
@@ -103,6 +104,17 @@ function printReport(report: FlowVerificationReport) {
           console.log(`      ${idx + 1}. ${call} → ${fmtSnap(step.snapshot)}${marker}`);
         });
       }
+      if (r.replay) {
+        if (r.replay.status === "confirmed") {
+          console.log(
+            `    ${c.green}✓ replay confirmed${c.reset} ${c.dim}(re-executed through real JS runtime; exact match)${c.reset}`,
+          );
+        } else if (r.replay.status === "mismatch") {
+          console.log(
+            `    ${c.red}⚠ TRANSLATOR MISMATCH${c.reset} ${c.red}${r.replay.reason}${c.reset}`,
+          );
+        }
+      }
     } else {
       console.log(
         `  ${c.yellow}! NOT INDUCTIVE${c.reset}  ${c.bold}${r.name}${c.reset} ${c.dim}(no reachable trace within max-depth · ${r.durationMs}ms)${c.reset}`,
@@ -129,6 +141,12 @@ function printReport(report: FlowVerificationReport) {
         );
       }
     }
+  }
+
+  if (report.smtFiles && report.smtFiles.length > 0) {
+    console.log(
+      `  ${c.cyan}⎙ SMT-LIB2${c.reset}  Exported ${report.smtFiles.length} proof obligation(s) for independent solver verification`,
+    );
   }
 
   const proven = report.results.filter((r) => r.status === "proven").length;
@@ -189,8 +207,10 @@ function printHelp() {
 ${c.bold}invar-ts${c.reset} — Compile-time formal invariants & PR guardrails for TypeScript
 
 ${c.bold}Usage:${c.reset}
-  invar verify [files...] [--max-depth N] [--no-reachability] [--json]
+  invar verify [files...] [--max-depth N] [--no-reachability] [--no-replay] [--emit-smt <dir>] [--json]
       Prove invariants on all **/*.flow.ts files (or given paths) using Z3.
+      Counterexamples are automatically replayed against the real JS runtime.
+      Use --emit-smt <dir> to export standard .smt2 files for CVC5 / external Z3.
 
   invar diff <base.flow.ts> <head.flow.ts> [--json]
       Semantically compare invariants between two flow files.
@@ -210,6 +230,8 @@ async function main() {
 
   let jsonMode = false;
   let checkReachability = true;
+  let replay = true;
+  let emitSmtDir: string | undefined;
   let maxDepth = 6;
   const positional: string[] = [];
 
@@ -217,7 +239,15 @@ async function main() {
     const a = rawArgs[i];
     if (a === "--json") jsonMode = true;
     else if (a === "--no-reachability") checkReachability = false;
-    else if (a === "--max-depth") {
+    else if (a === "--no-replay") replay = false;
+    else if (a === "--emit-smt") {
+      emitSmtDir = rawArgs[++i];
+      if (!emitSmtDir) {
+        console.error("--emit-smt requires a directory path");
+        process.exit(2);
+      }
+      emitSmtDir = path.resolve(process.cwd(), emitSmtDir);
+    } else if (a === "--max-depth") {
       maxDepth = Number(rawArgs[++i]);
       if (!Number.isInteger(maxDepth) || maxDepth < 1) {
         console.error("--max-depth must be a positive integer");
@@ -290,6 +320,7 @@ async function main() {
         (e) => e.status === "weakened" || e.status === "removed" || e.status === "incomparable",
       ),
     );
+    await shutdownZ3();
     process.exit(unsafe ? 1 : 0);
   }
 
@@ -305,7 +336,12 @@ async function main() {
     process.exit(1);
   }
 
-  const reports = await verifyFlowFiles(files, { maxDepth, checkReachability });
+  const reports = await verifyFlowFiles(files, {
+    maxDepth,
+    checkReachability,
+    replay,
+    emitSmtDir,
+  });
 
   if (jsonMode) {
     console.log(JSON.stringify(reports, null, 2));
@@ -319,6 +355,7 @@ async function main() {
       r.results.some((x) => x.status !== "proven") ||
       r.reachability.some((x) => !x.reachable),
   );
+  await shutdownZ3();
   process.exit(failed ? 1 : 0);
 }
 

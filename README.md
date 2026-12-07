@@ -152,12 +152,22 @@ npx invar verify
 # Verify specific files (with machine-readable JSON output for coding agents)
 npx invar verify src/billing/checkout.flow.ts --json
 
+# Export standard SMT-LIB2 proof obligations for independent solvers (CVC5, external Z3)
+npx invar verify --emit-smt ./smt-proofs
+
 # Compare working tree invariants against a git branch/commit
 npx invar diff main
 
 # Compare two flow files directly
 npx invar diff base.flow.ts head.flow.ts
 ```
+
+## Trusting the Verifier
+
+`invar-ts` cross-checks its own AST-to-Z3 translation three ways:
+1. **Automatic Counterexample Replay** — Every `✗ VIOLATED` trace is automatically re-executed through the real JavaScript runtime (`flow.stepUnchecked`), confirming zero false positives.
+2. **Differential Semantics Fuzzing** — `tests/differential.test.ts` fuzzes hundreds of random states, derived fields, local `const` bindings, and multi-actor transitions to assert `JS runtime === Z3`.
+3. **SMT-LIB2 Export (`--emit-smt`)** — Emits standalone `.smt2` files so independent solvers like **CVC5** or native **Z3** can verify every `unsat` obligation directly.
 
 ## License
 

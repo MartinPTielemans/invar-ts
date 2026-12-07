@@ -1,4 +1,6 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import * as ts from "typescript";
 import { init as initZ3 } from "z3-solver";
 
@@ -110,6 +112,20 @@ export interface TraceStep {
   snapshot: DecodedSnapshot;
 }
 
+export interface ReplayResult {
+  status: "confirmed" | "mismatch" | "skipped";
+  reason?: string;
+}
+
+export interface SmtObligation {
+  filename: string;
+  flowName: string;
+  invariant: string;
+  check: string;
+  expected: "unsat" | "sat";
+  smt2: string;
+}
+
 export interface InvariantResult {
   name: string;
   source: string;
@@ -120,6 +136,7 @@ export interface InvariantResult {
     initial: DecodedSnapshot;
     steps: TraceStep[];
   };
+  replay?: ReplayResult;
   inductiveWitness?: {
     action: string;
     actorLabel?: string;
@@ -146,6 +163,7 @@ export interface FlowVerificationReport {
   transitionCount: number;
   results: InvariantResult[];
   reachability: ReachabilityResult[];
+  smtFiles?: string[];
   totalDurationMs: number;
 }
 
@@ -626,6 +644,7 @@ function buildFlowEncoder(Z3: any, flow: ParsedFlow) {
           ? Z3.Bool.const(`${prefix}_p_${p.name}`)
           : Z3.Int.const(`${prefix}_p_${p.name}`);
     }
+    if (Z3.__pin) Z3.__pin(out);
     return out;
   }
 
@@ -662,7 +681,9 @@ function buildFlowEncoder(Z3: any, flow: ParsedFlow) {
         actors[g.name].push(av);
       }
     }
-    return { s, actors };
+    const snap = { s, actors };
+    if (Z3.__pin) Z3.__pin(snap);
+    return snap;
   }
 
   function domainConstraints(snap: SymbolicSnapshot): any[] {
@@ -717,6 +738,12 @@ function buildFlowEncoder(Z3: any, flow: ParsedFlow) {
   }
 
   function compileExpr(expr: ts.Expression, env: CompileEnv): any {
+    const res = compileExprInner(expr, env);
+    if (Z3.__pin) Z3.__pin(res);
+    return res;
+  }
+
+  function compileExprInner(expr: ts.Expression, env: CompileEnv): any {
     const e = unwrap(expr);
 
     // `.filter((x) => pred).length`
@@ -948,6 +975,7 @@ function buildFlowEncoder(Z3: any, flow: ParsedFlow) {
           ? Z3.Bool.const(`${prefix}_${a.name}`)
           : Z3.Int.const(`${prefix}_${a.name}`);
     }
+    if (Z3.__pin) Z3.__pin(out);
     return out;
   }
 
@@ -1031,8 +1059,8 @@ function buildFlowEncoder(Z3: any, flow: ParsedFlow) {
   function decodeParams(model: any, pVars: Record<string, any>): Record<string, number | boolean> {
     const out: Record<string, number | boolean> = {};
     for (const p of flow.params) {
-      const val = model.eval(pVars[p.name], true).toString();
-      out[p.name] = p.kind === "bool" ? val === "true" : Number(val);
+      const ev = model.eval(pVars[p.name], true);
+      out[p.name] = p.kind === "bool" ? ev.toString() === "true" : parseZ3Int(ev);
     }
     return out;
   }
@@ -1040,14 +1068,14 @@ function buildFlowEncoder(Z3: any, flow: ParsedFlow) {
   function decodeSnapshot(model: any, snap: SymbolicSnapshot): DecodedSnapshot {
     const s: Record<string, string | number | boolean> = {};
     for (const f of flow.fields) {
-      const val = model.eval(snap.s[f.name], true).toString();
+      const ev = model.eval(snap.s[f.name], true);
       if (f.kind === "state") {
-        const idx = Number(val);
+        const idx = parseZ3Int(ev);
         s[f.name] = flow.states[idx] ?? `?(${idx})`;
       } else if (f.kind === "bool") {
-        s[f.name] = val === "true";
+        s[f.name] = ev.toString() === "true";
       } else {
-        s[f.name] = Number(val);
+        s[f.name] = parseZ3Int(ev);
       }
     }
     if (flow.actors.length === 0) return { s };
@@ -1057,8 +1085,8 @@ function buildFlowEncoder(Z3: any, flow: ParsedFlow) {
       for (let i = 0; i < g.count; i++) {
         const a: Record<string, string | number | boolean> = {};
         for (const f of g.fields) {
-          const val = model.eval(snap.actors[g.name][i][f.name], true).toString();
-          a[f.name] = f.kind === "bool" ? val === "true" : Number(val);
+          const ev = model.eval(snap.actors[g.name][i][f.name], true);
+          a[f.name] = f.kind === "bool" ? ev.toString() === "true" : parseZ3Int(ev);
         }
         actors[g.name].push(a);
       }
@@ -1070,8 +1098,8 @@ function buildFlowEncoder(Z3: any, flow: ParsedFlow) {
     if (t.args.length === 0) return undefined;
     const out: Record<string, number | boolean> = {};
     for (const a of t.args) {
-      const val = model.eval(argVars[a.name], true).toString();
-      out[a.name] = a.kind === "bool" ? val === "true" : Number(val);
+      const ev = model.eval(argVars[a.name], true);
+      out[a.name] = a.kind === "bool" ? ev.toString() === "true" : parseZ3Int(ev);
     }
     return out;
   }
@@ -1105,26 +1133,251 @@ function buildFlowEncoder(Z3: any, flow: ParsedFlow) {
   };
 }
 
-export async function verifyFlowFiles(
-  filePaths: string[],
-  options: { maxDepth?: number; checkReachability?: boolean } = {},
-): Promise<FlowVerificationReport[]> {
-  const maxDepth = options.maxDepth ?? 6;
-  const checkReachability = options.checkReachability ?? true;
+/**
+ * Runs a verification pass inside an isolated Z3 WASM instance and cleans up its
+ * Emscripten worker threads on completion.
+ *
+ * Wraps `Z3.Solver` so every AST passed to `solver.add(...)` stays strongly referenced
+ * until after worker threads terminate—preventing V8's FinalizationRegistry from calling
+ * `Z3_dec_ref` on the main thread while Z3's solver pthread is mutating `ast_manager`.
+ */
+async function withZ3<T>(fn: (Z3: any) => Promise<T>): Promise<T> {
   const { Context, em } = await initZ3();
-  const Z3: any = Context("main");
-  const reports: FlowVerificationReport[] = [];
+  const rawZ3: any = Context("invar");
+  const pinned: any[] = [rawZ3];
+  const OrigSolver = rawZ3.Solver;
+
+  function PinnedSolver(...args: any[]) {
+    const s = new OrigSolver(...args);
+    pinned.push(s);
+    const origAdd = s.add.bind(s);
+    s.add = (...exprs: any[]) => {
+      pinned.push(...exprs);
+      return origAdd(...exprs);
+    };
+    return s;
+  }
+
+  const Z3 = new Proxy(rawZ3, {
+    get(target, prop, receiver) {
+      if (prop === "Solver") return PinnedSolver;
+      if (prop === "__pin") return (v: any) => { pinned.push(v); return v; };
+      const val = Reflect.get(target, prop, receiver);
+      if (
+        typeof val === "function" &&
+        (prop === "And" || prop === "Or" || prop === "Not" || prop === "Implies" || prop === "If")
+      ) {
+        return (...args: any[]) => {
+          const r = val.apply(target, args);
+          pinned.push(r);
+          return r;
+        };
+      }
+      return val;
+    },
+  });
 
   try {
-    for (const filePath of filePaths) {
-      const flows = parseFlowsFromFile(filePath);
-      for (const flow of flows) {
-        reports.push(await verifySingleFlow(Z3, flow, maxDepth, checkReachability));
-      }
-    }
+    return await fn(Z3);
   } finally {
     if (em?.PThread?.terminateAllThreads) {
       em.PThread.terminateAllThreads();
+    }
+    // Keep `pinned` alive strictly past worker termination
+    pinned.length = 0;
+  }
+}
+
+/** No-op kept for API compatibility; each verifier call cleans up its own Z3 WASM workers. */
+export async function shutdownZ3(): Promise<void> {}
+
+/** Runs `solver.check()` while keeping JS AST wrappers strongly referenced during worker execution. */
+async function safeCheck(solver: any, keepAlive: any[]): Promise<string> {
+  const res = await solver.check();
+  if (keepAlive.length < 0) console.log(keepAlive);
+  return res;
+}
+
+function parseZ3Int(z3Val: any): number {
+  if (z3Val && typeof z3Val.value === "function") {
+    const v = z3Val.value();
+    if (typeof v === "bigint" || typeof v === "number") return Number(v);
+  }
+  const s = String(z3Val).trim();
+  const negMatch = s.match(/^\(\s*-\s*(\d+)\s*\)$/);
+  if (negMatch) return -Number(negMatch[1]);
+  return Number(s);
+}
+
+function sanitizeFilePart(name: string): string {
+  return name.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").toLowerCase() || "flow";
+}
+
+function formatSmtLib2(meta: {
+  flowName: string;
+  invariant: string;
+  check: string;
+  expected: "unsat" | "sat";
+  body: string;
+}): string {
+  return [
+    `; invar-ts SMT-LIB2 proof obligation`,
+    `; flow: ${meta.flowName}`,
+    `; invariant: ${meta.invariant}`,
+    `; check: ${meta.check}`,
+    `; expected: ${meta.expected}`,
+    `(set-logic QF_NIA)`,
+    meta.body.trim(),
+    `(check-sat)`,
+    ``,
+  ].join("\n");
+}
+
+function snapshotsEqual(a: DecodedSnapshot, b: DecodedSnapshot): string | null {
+  for (const [k, v] of Object.entries(b.s)) {
+    if (a.s[k] !== v) {
+      return `state.${k} mismatch: JS=${JSON.stringify(a.s[k])} vs Z3=${JSON.stringify(v)}`;
+    }
+  }
+  if (b.actors) {
+    for (const [group, expectedList] of Object.entries(b.actors)) {
+      const actualList = a.actors?.[group];
+      if (!actualList || actualList.length !== expectedList.length) {
+        return `actors.${group} length mismatch`;
+      }
+      for (let i = 0; i < expectedList.length; i++) {
+        for (const [f, v] of Object.entries(expectedList[i])) {
+          if (actualList[i][f] !== v) {
+            return `actors.${group}[${i}].${f} mismatch: JS=${JSON.stringify(actualList[i][f])} vs Z3=${JSON.stringify(v)}`;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export function replayTraceAgainstFlow(
+  compiled: any,
+  invName: string,
+  trace: NonNullable<InvariantResult["trace"]>,
+): ReplayResult {
+  try {
+    const hasParams = Object.keys(trace.params).length > 0;
+    let inst = hasParams ? compiled.initUnchecked(trace.params) : compiled.initUnchecked();
+
+    const initDiff = snapshotsEqual(
+      { s: inst.s, actors: Object.keys(inst.actors ?? {}).length > 0 ? inst.actors : undefined },
+      trace.initial,
+    );
+    if (initDiff) {
+      return { status: "mismatch", reason: `Initial state ${initDiff}` };
+    }
+
+    for (let i = 0; i < trace.steps.length; i++) {
+      const step = trace.steps[i];
+      const actorIndex = step.actorLabel
+        ? Number(step.actorLabel.split("#").pop())
+        : undefined;
+      const opts =
+        step.args !== undefined || actorIndex !== undefined
+          ? {
+              ...(step.args !== undefined ? { args: step.args } : {}),
+              ...(actorIndex !== undefined ? { actorIndex } : {}),
+            }
+          : undefined;
+
+      const allowed = opts ? compiled.can(inst, step.action, opts) : compiled.can(inst, step.action);
+      if (!allowed) {
+        return {
+          status: "mismatch",
+          reason: `Step ${i + 1} (${step.action}) was allowed by Z3 but rejected by JS guard`,
+        };
+      }
+
+      inst = opts
+        ? compiled.stepUnchecked(inst, step.action, opts)
+        : compiled.stepUnchecked(inst, step.action);
+
+      const diff = snapshotsEqual(
+        { s: inst.s, actors: Object.keys(inst.actors ?? {}).length > 0 ? inst.actors : undefined },
+        step.snapshot,
+      );
+      if (diff) {
+        return { status: "mismatch", reason: `After step ${i + 1} (${step.action}): ${diff}` };
+      }
+    }
+
+    const invCheck = compiled.checkInvariants(inst);
+    if (invCheck.ok || !invCheck.violated.includes(invName)) {
+      return {
+        status: "mismatch",
+        reason: `Final JS state did NOT violate "${invName}" (violated=${invCheck.ok ? "none" : invCheck.violated.join(",")})`,
+      };
+    }
+
+    return { status: "confirmed" };
+  } catch (err) {
+    return {
+      status: "mismatch",
+      reason: `Runtime replay threw unexpectedly: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+async function tryLoadCompiledFlow(filePath: string, flowName: string): Promise<any | null> {
+  try {
+    const mod = await import(pathToFileURL(filePath).href);
+    for (const val of Object.values(mod)) {
+      if (
+        val &&
+        typeof val === "object" &&
+        (val as any).name === flowName &&
+        typeof (val as any).stepUnchecked === "function" &&
+        typeof (val as any).checkInvariants === "function"
+      ) {
+        return val;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyFlowFiles(
+  filePaths: string[],
+  options: {
+    maxDepth?: number;
+    checkReachability?: boolean;
+    replay?: boolean;
+    emitSmtDir?: string;
+  } = {},
+): Promise<FlowVerificationReport[]> {
+  const maxDepth = options.maxDepth ?? 6;
+  const checkReachability = options.checkReachability ?? true;
+  const shouldReplay = options.replay ?? true;
+  const emitSmtDir = options.emitSmtDir;
+
+  if (emitSmtDir) {
+    fs.mkdirSync(emitSmtDir, { recursive: true });
+  }
+
+  const reports: FlowVerificationReport[] = [];
+
+  for (const filePath of filePaths) {
+    const flows = parseFlowsFromFile(filePath);
+    for (const flow of flows) {
+      reports.push(
+        await withZ3((Z3) =>
+          verifySingleFlow(Z3, flow, {
+            maxDepth,
+            checkReachability,
+            shouldReplay,
+            emitSmtDir,
+          }),
+        ),
+      );
     }
   }
 
@@ -1134,11 +1387,41 @@ export async function verifyFlowFiles(
 async function verifySingleFlow(
   Z3: any,
   flow: ParsedFlow,
-  maxDepth: number,
-  checkReachability: boolean,
+  opts: {
+    maxDepth: number;
+    checkReachability: boolean;
+    shouldReplay: boolean;
+    emitSmtDir?: string;
+  },
 ): Promise<FlowVerificationReport> {
+  const { maxDepth, checkReachability, shouldReplay, emitSmtDir } = opts;
   const flowStart = performance.now();
   const enc = buildFlowEncoder(Z3, flow);
+  const smtFiles: string[] = [];
+  const flowSlug = sanitizeFilePart(flow.name);
+
+  function maybeEmitSmt(
+    solver: any,
+    invariant: string,
+    check: string,
+    expected: "unsat" | "sat",
+  ) {
+    if (!emitSmtDir) return;
+    const filename = `${flowSlug}__${sanitizeFilePart(invariant)}__${sanitizeFilePart(check)}.smt2`;
+    const fullPath = path.join(emitSmtDir, filename);
+    fs.writeFileSync(
+      fullPath,
+      formatSmtLib2({
+        flowName: flow.name,
+        invariant,
+        check,
+        expected,
+        body: solver.toString(),
+      }),
+      "utf8",
+    );
+    smtFiles.push(fullPath);
+  }
 
   async function findShortestCounterexample(inv: ParsedInvariant) {
     for (let depth = 0; depth <= maxDepth; depth++) {
@@ -1201,6 +1484,14 @@ async function verifySingleFlow(
     return null;
   }
 
+  let compiledFlowCache: any | null | undefined = undefined;
+  async function getCompiledFlow() {
+    if (compiledFlowCache === undefined) {
+      compiledFlowCache = await tryLoadCompiledFlow(flow.filePath, flow.name);
+    }
+    return compiledFlowCache;
+  }
+
   const results: InvariantResult[] = [];
 
   for (const inv of flow.invariants) {
@@ -1213,18 +1504,30 @@ async function verifySingleFlow(
     for (const ic of enc.initialConstraints(s0, pBase)) baseSolver.add(ic);
     baseSolver.add(Z3.Not(enc.evalInvariant(inv, s0, pBase)));
 
-    if ((await baseSolver.check()) === "sat") {
+    const baseRes = await baseSolver.check();
+    maybeEmitSmt(baseSolver, inv.name, "base", baseRes === "unsat" ? "unsat" : "sat");
+
+    if (baseRes === "sat") {
       const m = baseSolver.model();
+      const trace = {
+        params: enc.decodeParams(m, pBase),
+        initial: enc.decodeSnapshot(m, s0),
+        steps: [] as TraceStep[],
+      };
+      let replay: ReplayResult | undefined;
+      if (shouldReplay) {
+        const compiled = await getCompiledFlow();
+        replay = compiled
+          ? replayTraceAgainstFlow(compiled, inv.name, trace)
+          : { status: "skipped", reason: "Could not dynamically import flow module" };
+      }
       results.push({
         name: inv.name,
         source: inv.source,
         status: "violated",
         durationMs: Math.round(performance.now() - invStart),
-        trace: {
-          params: enc.decodeParams(m, pBase),
-          initial: enc.decodeSnapshot(m, s0),
-          steps: [],
-        },
+        trace,
+        replay,
       });
       continue;
     }
@@ -1248,7 +1551,11 @@ async function verifySingleFlow(
       solver.add(enc.transitionConstraint(inst, pre, argVars, pVars, post));
       solver.add(Z3.Not(enc.evalInvariant(inv, post, pVars)));
 
-      if ((await solver.check()) === "sat") {
+      const stepRes = await solver.check();
+      const stepCheckName = inst.label ? `inductive_${inst.t.name}_${inst.label}` : `inductive_${inst.t.name}`;
+      maybeEmitSmt(solver, inv.name, stepCheckName, stepRes === "unsat" ? "unsat" : "sat");
+
+      if (stepRes === "sat") {
         const m = solver.model();
         inductiveFailure = {
           action: inst.t.name,
@@ -1274,12 +1581,20 @@ async function verifySingleFlow(
 
     const trace = await findShortestCounterexample(inv);
     if (trace) {
+      let replay: ReplayResult | undefined;
+      if (shouldReplay) {
+        const compiled = await getCompiledFlow();
+        replay = compiled
+          ? replayTraceAgainstFlow(compiled, inv.name, trace)
+          : { status: "skipped", reason: "Could not dynamically import flow module" };
+      }
       results.push({
         name: inv.name,
         source: inv.source,
         status: "violated",
         durationMs: Math.round(performance.now() - invStart),
         trace,
+        replay,
       });
     } else {
       results.push({
@@ -1357,8 +1672,140 @@ async function verifySingleFlow(
     transitionCount: flow.transitions.length,
     results,
     reachability,
+    ...(emitSmtDir ? { smtFiles } : {}),
     totalDurationMs: Math.round(performance.now() - flowStart),
   };
+}
+
+export interface StepEvalCase {
+  params: Record<string, number | boolean>;
+  snapshot: DecodedSnapshot;
+  action: string;
+  actorIndex?: number;
+  args?: Record<string, number | boolean>;
+}
+
+export interface StepEvalResult {
+  enabled: boolean;
+  nextSnapshot?: DecodedSnapshot;
+  invariants: Record<string, boolean>;
+}
+
+/**
+ * Evaluates concrete transition & invariant cases inside Z3 for differential testing
+ * against the JavaScript runtime (`flow.can` / `flow.stepUnchecked` / `flow.checkInvariants`).
+ */
+export async function evaluateCasesInZ3(
+  filePath: string,
+  cases: StepEvalCase[],
+): Promise<StepEvalResult[]> {
+  const flows = parseFlowsFromFile(filePath);
+  if (flows.length === 0) throw new Error(`No defineFlow found in ${filePath}`);
+  const flow = flows[0];
+  const stateIndex = new Map<string, number>();
+  flow.states.forEach((st, i) => stateIndex.set(st, i));
+
+  return withZ3(async (Z3) => {
+    const enc = buildFlowEncoder(Z3, flow);
+    const results: StepEvalResult[] = [];
+    // Reuse symbolic variable declarations across all cases to keep Z3 symbol table tiny
+    const pVars = enc.makeParamVars("ev");
+    const pre = enc.makeSnapshotVars("ev_pre");
+    const post = enc.makeSnapshotVars("ev_post");
+    const invVars: Record<string, any> = {};
+    for (const inv of flow.invariants) {
+      invVars[inv.name] = Z3.Bool.const(`ev_inv_${inv.name}`);
+    }
+
+    for (let idx = 0; idx < cases.length; idx++) {
+      const c = cases[idx];
+      const inst = enc.actionInstances.find(
+        (a) =>
+          a.t.name === c.action &&
+          (a.actorIndex === undefined
+            ? c.actorIndex === undefined
+            : a.actorIndex === (c.actorIndex ?? 0)),
+      );
+      if (!inst) throw new Error(`Unknown action "${c.action}" (actorIndex=${c.actorIndex})`);
+
+      const argVars = enc.makeArgVars(inst.t, `ev_arg_${inst.t.name}`);
+
+      const pinConstraints: any[] = [];
+      for (const p of flow.params) {
+        const val = c.params[p.name];
+        pinConstraints.push(
+          p.kind === "bool"
+            ? pVars[p.name].eq(Z3.Bool.val(Boolean(val)))
+            : pVars[p.name].eq(Z3.Int.val(Number(val))),
+        );
+      }
+      for (const f of flow.fields) {
+        const val = c.snapshot.s[f.name];
+        if (f.kind === "state") {
+          pinConstraints.push(pre.s[f.name].eq(Z3.Int.val(stateIndex.get(String(val))!)));
+        } else if (f.kind === "bool") {
+          pinConstraints.push(pre.s[f.name].eq(Z3.Bool.val(Boolean(val))));
+        } else {
+          pinConstraints.push(pre.s[f.name].eq(Z3.Int.val(Number(val))));
+        }
+      }
+      for (const g of flow.actors) {
+        const list = c.snapshot.actors?.[g.name] ?? [];
+        for (let i = 0; i < g.count; i++) {
+          for (const f of g.fields) {
+            const val = list[i][f.name];
+            pinConstraints.push(
+              f.kind === "bool"
+                ? pre.actors[g.name][i][f.name].eq(Z3.Bool.val(Boolean(val)))
+                : pre.actors[g.name][i][f.name].eq(Z3.Int.val(Number(val))),
+            );
+          }
+        }
+      }
+      for (const a of inst.t.args) {
+        const val = c.args?.[a.name];
+        pinConstraints.push(
+          a.kind === "bool"
+            ? argVars[a.name].eq(Z3.Bool.val(Boolean(val)))
+            : argVars[a.name].eq(Z3.Int.val(Number(val))),
+        );
+      }
+
+      // Check transition enabled + compute post-state
+      const tSolver = new Z3.Solver();
+      const tConstraint = enc.transitionConstraint(inst, pre, argVars, pVars, post);
+      for (const pc of pinConstraints) tSolver.add(pc);
+      tSolver.add(tConstraint);
+      const enabled = (await safeCheck(tSolver, [pinConstraints, tConstraint])) === "sat";
+      const nextSnapshot = enabled ? enc.decodeSnapshot(tSolver.model(), post) : undefined;
+
+      // Evaluate all invariants in a single solver call for speed & low WASM heap pressure
+      const iSolver = new Z3.Solver();
+      const invKeep: any[] = [pinConstraints];
+      for (const pc of pinConstraints) iSolver.add(pc);
+      for (const inv of flow.invariants) {
+        const bv = invVars[inv.name];
+        const invExpr = enc.evalInvariant(inv, pre, pVars);
+        const eq = bv.eq(invExpr);
+        invKeep.push(bv, invExpr, eq);
+        iSolver.add(eq);
+      }
+      const iRes = await safeCheck(iSolver, invKeep);
+      const invariants: Record<string, boolean> = {};
+      if (iRes === "sat") {
+        const iModel = iSolver.model();
+        for (const inv of flow.invariants) {
+          invariants[inv.name] = iModel.eval(invVars[inv.name], true).toString() === "true";
+        }
+      } else {
+        throw new Error(`Unexpected unsat when evaluating concrete invariants for case #${idx}`);
+      }
+
+      results.push({ enabled, nextSnapshot, invariants });
+    }
+
+    return results;
+  });
 }
 
 export async function diffFlowSources(
@@ -1374,13 +1821,11 @@ export async function diffFlowSources(
   const bFlow = baseFlows[0];
   const hFlow = headFlows[0];
 
-  const { Context, em } = await initZ3();
-  const Z3: any = Context("diff");
-  const baseEnc = buildFlowEncoder(Z3, bFlow);
-  const headEnc = buildFlowEncoder(Z3, hFlow);
-  const entries: InvariantDiffEntry[] = [];
+  const entries = await withZ3(async (Z3) => {
+    const baseEnc = buildFlowEncoder(Z3, bFlow);
+    const headEnc = buildFlowEncoder(Z3, hFlow);
+    const out: InvariantDiffEntry[] = [];
 
-  try {
     const baseMap = new Map(bFlow.invariants.map((i) => [i.name, i]));
     const headMap = new Map(hFlow.invariants.map((i) => [i.name, i]));
     const allNames = new Set([...baseMap.keys(), ...headMap.keys()]);
@@ -1389,11 +1834,11 @@ export async function diffFlowSources(
       const bInv = baseMap.get(name);
       const hInv = headMap.get(name);
       if (bInv && !hInv) {
-        entries.push({ name, status: "removed", baseSource: bInv.source });
+        out.push({ name, status: "removed", baseSource: bInv.source });
         continue;
       }
       if (!bInv && hInv) {
-        entries.push({ name, status: "added", headSource: hInv.source });
+        out.push({ name, status: "added", headSource: hInv.source });
         continue;
       }
       if (!bInv || !hInv) continue;
@@ -1402,19 +1847,27 @@ export async function diffFlowSources(
       const snap = baseEnc.makeSnapshotVars(`diff_${name}`);
 
       const sWeak = new Z3.Solver();
-      for (const pc of baseEnc.paramConstraints(pVars)) sWeak.add(pc);
-      for (const dc of baseEnc.domainConstraints(snap)) sWeak.add(dc);
-      sWeak.add(headEnc.evalInvariant(hInv, snap, pVars));
-      sWeak.add(Z3.Not(baseEnc.evalInvariant(bInv, snap, pVars)));
-      const headAllowsForbidden = (await sWeak.check()) === "sat";
+      const wKeep: any[] = [];
+      for (const pc of baseEnc.paramConstraints(pVars)) { sWeak.add(pc); wKeep.push(pc); }
+      for (const dc of baseEnc.domainConstraints(snap)) { sWeak.add(dc); wKeep.push(dc); }
+      const hExpr1 = headEnc.evalInvariant(hInv, snap, pVars);
+      const notB = Z3.Not(baseEnc.evalInvariant(bInv, snap, pVars));
+      sWeak.add(hExpr1);
+      sWeak.add(notB);
+      wKeep.push(hExpr1, notB);
+      const headAllowsForbidden = (await safeCheck(sWeak, wKeep)) === "sat";
       const weakModel = headAllowsForbidden ? sWeak.model() : null;
 
       const sStrong = new Z3.Solver();
-      for (const pc of baseEnc.paramConstraints(pVars)) sStrong.add(pc);
-      for (const dc of baseEnc.domainConstraints(snap)) sStrong.add(dc);
-      sStrong.add(baseEnc.evalInvariant(bInv, snap, pVars));
-      sStrong.add(Z3.Not(headEnc.evalInvariant(hInv, snap, pVars)));
-      const headTightens = (await sStrong.check()) === "sat";
+      const sKeep: any[] = [];
+      for (const pc of baseEnc.paramConstraints(pVars)) { sStrong.add(pc); sKeep.push(pc); }
+      for (const dc of baseEnc.domainConstraints(snap)) { sStrong.add(dc); sKeep.push(dc); }
+      const bExpr2 = baseEnc.evalInvariant(bInv, snap, pVars);
+      const notH = Z3.Not(headEnc.evalInvariant(hInv, snap, pVars));
+      sStrong.add(bExpr2);
+      sStrong.add(notH);
+      sKeep.push(bExpr2, notH);
+      const headTightens = (await safeCheck(sStrong, sKeep)) === "sat";
 
       let status: InvariantDiffEntry["status"];
       if (!headAllowsForbidden && !headTightens) status = "equivalent";
@@ -1422,7 +1875,7 @@ export async function diffFlowSources(
       else if (headAllowsForbidden && !headTightens) status = "weakened";
       else status = "incomparable";
 
-      entries.push({
+      out.push({
         name,
         status,
         baseSource: bInv.source,
@@ -1435,11 +1888,9 @@ export async function diffFlowSources(
           : undefined,
       });
     }
-  } finally {
-    if (em?.PThread?.terminateAllThreads) {
-      em.PThread.terminateAllThreads();
-    }
-  }
+
+    return out;
+  });
 
   return {
     flowName: hFlow.name,

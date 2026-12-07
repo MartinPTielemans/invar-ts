@@ -1,12 +1,15 @@
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import * as assert from "node:assert/strict";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { QuitsSettlementFlow } from "../examples/quits-settlement.flow.ts";
 import { ApplicoCheckoutFixed } from "../examples/applico-checkout.fixed.flow.ts";
-import { diffFlowSources, verifyFlowFiles } from "invar-ts/verifier";
+import { diffFlowSources, shutdownZ3, verifyFlowFiles } from "invar-ts/verifier";
 
 const root = path.resolve(import.meta.dirname, "..");
+after(async () => {
+  await shutdownZ3();
+});
 
 describe("invar-ts runtime", () => {
   it("executes QuitsSettlementFlow with derived fields and strict args", () => {
