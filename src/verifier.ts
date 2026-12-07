@@ -330,47 +330,78 @@ async function verifySingleFlow(
     const perMs = Math.max(1, Math.round(batchMs / Math.max(1, flow.invariants.length)));
     results = flow.invariants.map((inv) => ({ name: inv.name, source: inv.source, status: "proven", proofMethod: "1-induction", durationMs: perMs }));
   } else {
-    const failedActions = anyIndFailed
-      ? (await backend.runBatch(
+    const baseFail = new Map<number, Map<string, string>>();
+    if (baseFailed) {
+      const baseQueries: BatchQuery[] = flow.invariants.map((inv) => ({
+        assertions: [...initAsserts, `(not ${enc.invariantExpr(inv, pre, pNames)})`],
+        getValues: [...Object.values(pNames), ...enc.snapshotVarList(pre)],
+      }));
+      const baseDetail = await backend.runBatch(sharedPreamble, baseQueries);
+      baseDetail.forEach((r, invIdx) => {
+        if (r.status !== "unsat") baseFail.set(invIdx, r.values ?? new Map());
+      });
+    }
+
+    // Sound Houdini fixed-point 1-induction: iteratively drop any invariant that fails
+    // base or 1-induction under the remaining candidate set, so a violated/unproven sibling
+    // invariant can never vacuously prove another invariant.
+    const candSet = new Set<number>(flow.invariants.map((_, i) => i).filter((i) => !baseFail.has(i)));
+    const indFail = new Map<number, { aIdx: number; vals: Map<string, string> }>();
+    const allValVars = [...Object.values(pNames), ...enc.snapshotVarList(pre), ...enc.snapshotVarList(post)];
+
+    while (candSet.size > 0) {
+      const candIdxs = Array.from(candSet);
+      const candPre = smtAnd(candIdxs.map((i) => enc.invariantExpr(flow.invariants[i], pre, pNames)));
+      const candPost = smtAnd(candIdxs.map((i) => enc.invariantExpr(flow.invariants[i], post, pNames)));
+
+      const [closedRes] = await backend.runBatch(sharedPreamble, [
+        { decls: allArgDecls, assertions: [candPre, smtOr(actionTransExprs), `(not ${candPost})`] },
+      ]);
+      if (closedRes.status === "unsat") break;
+
+      const failedActions = (
+        await backend.runBatch(
           sharedPreamble,
           enc.actionInstances.map((inst, i) => ({
             decls: enc.argDecls(inst.t, actionArgNames[i]),
-            assertions: [allInvPre, actionTransExprs[i], `(not ${allInvPost})`],
+            assertions: [candPre, actionTransExprs[i], `(not ${candPost})`],
           })),
-        )).map((r, i) => (r.status !== "unsat" ? i : -1)).filter((i) => i >= 0)
-      : [];
+        )
+      )
+        .map((r, i) => (r.status !== "unsat" ? i : -1))
+        .filter((i) => i >= 0);
 
-    const allValVars = [...Object.values(pNames), ...enc.snapshotVarList(pre), ...enc.snapshotVarList(post)];
-    const detailQueries: BatchQuery[] = [];
-    const detailMeta: Array<{ kind: "base"; invIdx: number } | { kind: "ind"; invIdx: number; aIdx: number }> = [];
+      const detailQueries: BatchQuery[] = [];
+      const detailMeta: Array<{ invIdx: number; aIdx: number }> = [];
+      for (const aIdx of failedActions) {
+        const inst = enc.actionInstances[aIdx];
+        for (const invIdx of candIdxs) {
+          detailQueries.push({
+            decls: enc.argDecls(inst.t, actionArgNames[aIdx]),
+            assertions: [candPre, actionTransExprs[aIdx], `(not ${enc.invariantExpr(flow.invariants[invIdx], post, pNames)})`],
+            getValues: [...allValVars, ...Object.values(actionArgNames[aIdx])],
+          });
+          detailMeta.push({ invIdx, aIdx });
+        }
+      }
 
-    if (baseFailed) {
-      flow.invariants.forEach((inv, invIdx) => {
-        detailQueries.push({ assertions: [...initAsserts, `(not ${enc.invariantExpr(inv, pre, pNames)})`], getValues: [...Object.values(pNames), ...enc.snapshotVarList(pre)] });
-        detailMeta.push({ kind: "base", invIdx });
+      const detailRes = await backend.runBatch(sharedPreamble, detailQueries);
+      const dropped = new Set<number>();
+      detailRes.forEach((r, i) => {
+        if (r.status === "unsat") return;
+        const m = detailMeta[i];
+        dropped.add(m.invIdx);
+        if (r.status === "sat" && !indFail.has(m.invIdx)) {
+          indFail.set(m.invIdx, { aIdx: m.aIdx, vals: r.values ?? new Map() });
+        }
       });
-    }
-    for (const aIdx of failedActions) {
-      const inst = enc.actionInstances[aIdx];
-      flow.invariants.forEach((inv, invIdx) => {
-        detailQueries.push({
-          decls: enc.argDecls(inst.t, actionArgNames[aIdx]),
-          assertions: [allInvPre, actionTransExprs[aIdx], `(not ${enc.invariantExpr(inv, post, pNames)})`],
-          getValues: [...allValVars, ...Object.values(actionArgNames[aIdx])],
-        });
-        detailMeta.push({ kind: "ind", invIdx, aIdx });
-      });
-    }
 
-    const detailRes = await backend.runBatch(sharedPreamble, detailQueries);
-    const baseFail = new Map<number, Map<string, string>>();
-    const indFail = new Map<number, { aIdx: number; vals: Map<string, string> }>();
-    detailRes.forEach((r, i) => {
-      if (r.status !== "sat") return;
-      const m = detailMeta[i];
-      if (m.kind === "base") baseFail.set(m.invIdx, r.values ?? new Map());
-      else if (!indFail.has(m.invIdx)) indFail.set(m.invIdx, { aIdx: m.aIdx, vals: r.values ?? new Map() });
-    });
+      if (dropped.size === 0) {
+        candSet.clear();
+        break;
+      }
+      for (const invIdx of dropped) candSet.delete(invIdx);
+    }
 
     let cachedCompiled: any | null | undefined;
     const maybeReplay = async (invName: string, trace: NonNullable<InvariantResult["trace"]>) => {
@@ -407,7 +438,7 @@ async function verifySingleFlow(
       return null;
     };
 
-    const provenInvs = flow.invariants.filter((_, idx) => !baseFail.has(idx) && !indFail.has(idx));
+    const provenInvs = flow.invariants.filter((_, idx) => candSet.has(idx));
 
     const tryKInduction = async (inv: ParsedInvariant): Promise<number | null> => {
       const limit = Math.min(kInduction, maxDepth);
@@ -439,7 +470,7 @@ async function verifySingleFlow(
           trace, replay: await maybeReplay(inv.name, trace),
           repairHint: `Initial state violates "${inv.name}" (${inv.source}). Fix initial() or param bounds.`,
         });
-      } else if (!indFail.has(i)) {
+      } else if (candSet.has(i)) {
         results.push({ name: inv.name, source: inv.source, status: "proven", proofMethod: "1-induction", durationMs: Math.max(1, Math.round(batchMs / Math.max(1, flow.invariants.length))) });
       } else {
         const trace = await findCounterexample(inv);
@@ -458,18 +489,24 @@ async function verifySingleFlow(
               kInductionDepth: provedAtK, durationMs: Math.round(performance.now() - t0),
             });
           } else {
-            const f = indFail.get(i)!;
-            const inst = enc.actionInstances[f.aIdx];
+            const f = indFail.get(i);
+            const inst = f ? enc.actionInstances[f.aIdx] : undefined;
             results.push({
               name: inv.name, source: inv.source, status: "not_inductive", durationMs: Math.round(performance.now() - t0),
-              inductiveWitness: {
-                action: inst.t.name, actorLabel: inst.label || undefined,
-                args: enc.decodeValuesToArgs(f.vals, inst.t, actionArgNames[f.aIdx]),
-                params: enc.decodeValuesToParams(f.vals, pNames),
-                before: enc.decodeValuesToSnapshot(f.vals, pre),
-                after: enc.decodeValuesToSnapshot(f.vals, post),
-              },
-              repairHint: `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close. Add a helper invariant ruling out the spurious before-state of "${inst.t.name}" or raise --k-induction.`,
+              ...(f && inst
+                ? {
+                    inductiveWitness: {
+                      action: inst.t.name, actorLabel: inst.label || undefined,
+                      args: enc.decodeValuesToArgs(f.vals, inst.t, actionArgNames[f.aIdx]),
+                      params: enc.decodeValuesToParams(f.vals, pNames),
+                      before: enc.decodeValuesToSnapshot(f.vals, pre),
+                      after: enc.decodeValuesToSnapshot(f.vals, post),
+                    },
+                  }
+                : {}),
+              repairHint: inst
+                ? `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close. Add a helper invariant ruling out the spurious before-state of "${inst.t.name}" or raise --k-induction.`
+                : `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close.`,
             });
           }
         }
