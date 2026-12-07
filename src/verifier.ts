@@ -2,31 +2,45 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import * as ts from "typescript";
-import { init as initZ3 } from "z3-solver";
+import {
+  createSmtEncoder,
+  parseSmtInt,
+  smtAnd,
+  smtBool,
+  smtInt,
+  smtOr,
+  type SmtSnapshotNames,
+} from "./smt.js";
+import {
+  getSolverBackend,
+  shutdownSolver,
+  type BatchQuery,
+  type SmtSolverBackend,
+} from "./solver.js";
 
-type FieldKind = "state" | "int" | "bool";
+export type FieldKind = "state" | "int" | "bool";
 
-interface ParamDef {
+export interface ParamDef {
   name: string;
   kind: "int" | "bool";
   min?: number;
   max?: number;
 }
 
-interface FieldSpec {
+export interface FieldSpec {
   name: string;
   kind: FieldKind;
   initialExpr?: ts.Expression;
   initialLiteral?: string | number | boolean;
 }
 
-interface ActorGroupSpec {
+export interface ActorGroupSpec {
   name: string;
   count: number;
   fields: FieldSpec[];
 }
 
-interface CtxBindings {
+export interface CtxBindings {
   s?: string;
   args?: string;
   p?: string;
@@ -36,36 +50,36 @@ interface CtxBindings {
   actors?: string;
 }
 
-interface LocalBinding {
+export interface LocalBinding {
   name: string;
   init: ts.Expression;
 }
 
-interface ParsedFnBody {
+export interface ParsedFnBody {
   locals: LocalBinding[];
   returnExpr: ts.Expression;
 }
 
-interface ParsedDerived {
+export interface ParsedDerived {
   name: string;
   bindings: CtxBindings;
   fnBody: ParsedFnBody;
   source: string;
 }
 
-interface ParsedInvariant {
+export interface ParsedInvariant {
   name: string;
   bindings: CtxBindings;
   fnBody: ParsedFnBody;
   source: string;
 }
 
-interface ArgFieldSpec {
+export interface ArgFieldSpec {
   name: string;
   kind: "int" | "bool";
 }
 
-interface ParsedTransition {
+export interface ParsedTransition {
   name: string;
   from: string[];
   to?: string;
@@ -85,6 +99,12 @@ interface ParsedTransition {
     locals: LocalBinding[];
     updates: Record<string, ts.Expression>;
   };
+}
+
+export interface ActionInstance {
+  t: ParsedTransition;
+  actorIndex?: number;
+  label: string;
 }
 
 export interface ParsedFlow {
@@ -117,15 +137,6 @@ export interface ReplayResult {
   reason?: string;
 }
 
-export interface SmtObligation {
-  filename: string;
-  flowName: string;
-  invariant: string;
-  check: string;
-  expected: "unsat" | "sat";
-  smt2: string;
-}
-
 export interface InvariantResult {
   name: string;
   source: string;
@@ -156,6 +167,7 @@ export interface ReachabilityResult {
 export interface FlowVerificationReport {
   flowName: string;
   filePath: string;
+  solver: "native-z3" | "wasm-z3";
   stateCount: number;
   paramCount: number;
   derivedCount: number;
@@ -184,6 +196,25 @@ export interface FlowDiffReport {
   headLabel: string;
   entries: InvariantDiffEntry[];
   durationMs: number;
+}
+
+export interface StepEvalCase {
+  params: Record<string, number | boolean>;
+  snapshot: DecodedSnapshot;
+  action: string;
+  actorIndex?: number;
+  args?: Record<string, number | boolean>;
+}
+
+export interface StepEvalResult {
+  enabled: boolean;
+  nextSnapshot?: DecodedSnapshot;
+  invariants: Record<string, boolean>;
+}
+
+/** Terminates persistent solver processes cleanly before exit. */
+export async function shutdownZ3(): Promise<void> {
+  await shutdownSolver();
 }
 
 function unwrap(expr: ts.Expression): ts.Expression {
@@ -348,7 +379,6 @@ export function parseFlowsFromFile(filePath: string): ParsedFlow[] {
 function unwrapTransitionDefExpr(expr: ts.Expression): ts.ObjectLiteralExpression {
   const e = unwrap(expr);
   if (ts.isObjectLiteralExpression(e)) return e;
-  // Support `t.on({ ... })`
   if (
     ts.isCallExpression(e) &&
     ts.isPropertyAccessExpression(e.expression) &&
@@ -358,7 +388,9 @@ function unwrapTransitionDefExpr(expr: ts.Expression): ts.ObjectLiteralExpressio
     const inner = unwrap(e.arguments[0]);
     if (ts.isObjectLiteralExpression(inner)) return inner;
   }
-  throw new Error(`Transition definition must be an object literal or t.on({ ... }): ${expr.getText()}`);
+  throw new Error(
+    `Transition definition must be an object literal or t.on({ ... }): ${expr.getText()}`,
+  );
 }
 
 function parseFlowObject(
@@ -609,606 +641,6 @@ function parseFlowObject(
   };
 }
 
-interface SymbolicSnapshot {
-  s: Record<string, any>;
-  actors: Record<string, Record<string, any>[]>;
-}
-
-interface ActionInstance {
-  t: ParsedTransition;
-  actorIndex?: number;
-  label: string;
-}
-
-interface CompileEnv {
-  bindings: CtxBindings;
-  snap: SymbolicSnapshot;
-  pVars: Record<string, any>;
-  derivedVars?: Record<string, any>;
-  argVars?: Record<string, any>;
-  actorGroup?: string;
-  actorIndex?: number;
-  actorLocals?: Record<string, Record<string, any>>;
-  scalarLocals?: Record<string, any>;
-}
-
-function buildFlowEncoder(Z3: any, flow: ParsedFlow) {
-  const stateIndex = new Map<string, number>();
-  flow.states.forEach((st, i) => stateIndex.set(st, i));
-
-  function makeParamVars(prefix: string): Record<string, any> {
-    const out: Record<string, any> = {};
-    for (const p of flow.params) {
-      out[p.name] =
-        p.kind === "bool"
-          ? Z3.Bool.const(`${prefix}_p_${p.name}`)
-          : Z3.Int.const(`${prefix}_p_${p.name}`);
-    }
-    if (Z3.__pin) Z3.__pin(out);
-    return out;
-  }
-
-  function paramConstraints(pVars: Record<string, any>): any[] {
-    const out: any[] = [];
-    for (const p of flow.params) {
-      if (p.kind === "int") {
-        if (p.min !== undefined) out.push(pVars[p.name].ge(Z3.Int.val(p.min)));
-        if (p.max !== undefined) out.push(pVars[p.name].le(Z3.Int.val(p.max)));
-      }
-    }
-    return out;
-  }
-
-  function makeSnapshotVars(prefix: string): SymbolicSnapshot {
-    const s: Record<string, any> = {};
-    for (const f of flow.fields) {
-      s[f.name] =
-        f.kind === "bool"
-          ? Z3.Bool.const(`${prefix}_${f.name}`)
-          : Z3.Int.const(`${prefix}_${f.name}`);
-    }
-    const actors: Record<string, Record<string, any>[]> = {};
-    for (const g of flow.actors) {
-      actors[g.name] = [];
-      for (let i = 0; i < g.count; i++) {
-        const av: Record<string, any> = {};
-        for (const f of g.fields) {
-          av[f.name] =
-            f.kind === "bool"
-              ? Z3.Bool.const(`${prefix}_a_${g.name}_${i}_${f.name}`)
-              : Z3.Int.const(`${prefix}_a_${g.name}_${i}_${f.name}`);
-        }
-        actors[g.name].push(av);
-      }
-    }
-    const snap = { s, actors };
-    if (Z3.__pin) Z3.__pin(snap);
-    return snap;
-  }
-
-  function domainConstraints(snap: SymbolicSnapshot): any[] {
-    return [
-      snap.s.status.ge(Z3.Int.val(0)),
-      snap.s.status.lt(Z3.Int.val(flow.states.length)),
-    ];
-  }
-
-  function resolveActorArray(target: ts.Expression, env: CompileEnv): Record<string, any>[] {
-    const t = unwrap(target);
-    if (ts.isIdentifier(t) && env.bindings.others && t.text === env.bindings.others) {
-      if (!env.actorGroup || env.actorIndex === undefined) {
-        throw new Error(`Referenced "others" outside an actor transition`);
-      }
-      return env.snap.actors[env.actorGroup].filter((_, i) => i !== env.actorIndex);
-    }
-    if (ts.isPropertyAccessExpression(t)) {
-      const obj = unwrap(t.expression);
-      if (ts.isIdentifier(obj) && env.bindings.actors && obj.text === env.bindings.actors) {
-        const list = env.snap.actors[t.name.text];
-        if (!list) throw new Error(`Unknown actor group "${t.name.text}"`);
-        return list;
-      }
-    }
-    throw new Error(`Expected actors.<group> or others, got: ${target.getText()}`);
-  }
-
-  function compileWithLocals(locals: LocalBinding[], env: CompileEnv): CompileEnv {
-    if (locals.length === 0) return env;
-    const scalarLocals = { ...(env.scalarLocals ?? {}) };
-    let curEnv: CompileEnv = { ...env, scalarLocals };
-    for (const l of locals) {
-      scalarLocals[l.name] = compileExpr(l.init, curEnv);
-      curEnv = { ...curEnv, scalarLocals };
-    }
-    return curEnv;
-  }
-
-  function compileDerived(snap: SymbolicSnapshot, pVars: Record<string, any>): Record<string, any> {
-    const out: Record<string, any> = {};
-    for (const d of flow.derived) {
-      const env = compileWithLocals(d.fnBody.locals, {
-        bindings: d.bindings,
-        snap,
-        pVars,
-        derivedVars: out,
-      });
-      out[d.name] = compileExpr(d.fnBody.returnExpr, env);
-    }
-    return out;
-  }
-
-  function compileExpr(expr: ts.Expression, env: CompileEnv): any {
-    const res = compileExprInner(expr, env);
-    if (Z3.__pin) Z3.__pin(res);
-    return res;
-  }
-
-  function compileExprInner(expr: ts.Expression, env: CompileEnv): any {
-    const e = unwrap(expr);
-
-    // `.filter((x) => pred).length`
-    if (ts.isPropertyAccessExpression(e) && e.name.text === "length") {
-      const inner = unwrap(e.expression);
-      if (
-        ts.isCallExpression(inner) &&
-        ts.isPropertyAccessExpression(inner.expression) &&
-        inner.expression.name.text === "filter" &&
-        inner.arguments.length === 1
-      ) {
-        const items = resolveActorArray(inner.expression.expression, env);
-        const cb = unwrap(inner.arguments[0]);
-        if (!ts.isArrowFunction(cb)) throw new Error(`Expected arrow in .filter()`);
-        const itemVarName = cb.parameters[0].name.getText();
-        const predBody = ts.isBlock(cb.body)
-          ? unwrap(cb.body.statements.find(ts.isReturnStatement)!.expression!)
-          : unwrap(cb.body);
-        let sum = Z3.Int.val(0);
-        for (const item of items) {
-          const predZ3 = compileExpr(predBody, {
-            ...env,
-            actorLocals: { ...(env.actorLocals ?? {}), [itemVarName]: item },
-          });
-          sum = sum.add(Z3.If(predZ3, Z3.Int.val(1), Z3.Int.val(0)));
-        }
-        return sum;
-      }
-    }
-
-    // `.some((x) => pred)` / `.every((x) => pred)`
-    if (
-      ts.isCallExpression(e) &&
-      ts.isPropertyAccessExpression(e.expression) &&
-      (e.expression.name.text === "some" || e.expression.name.text === "every") &&
-      e.arguments.length === 1
-    ) {
-      const method = e.expression.name.text;
-      const items = resolveActorArray(e.expression.expression, env);
-      const cb = unwrap(e.arguments[0]);
-      if (!ts.isArrowFunction(cb)) throw new Error(`Expected arrow in .${method}()`);
-      const itemVarName = cb.parameters[0].name.getText();
-      const predBody = ts.isBlock(cb.body)
-        ? unwrap(cb.body.statements.find(ts.isReturnStatement)!.expression!)
-        : unwrap(cb.body);
-      if (items.length === 0) return Z3.Bool.val(method === "every");
-      const clauses = items.map((item) =>
-        compileExpr(predBody, {
-          ...env,
-          actorLocals: { ...(env.actorLocals ?? {}), [itemVarName]: item },
-        }),
-      );
-      return method === "some" ? Z3.Or(...clauses) : Z3.And(...clauses);
-    }
-
-    // `Math.max(a, b)` / `Math.min(a, b)`
-    if (
-      ts.isCallExpression(e) &&
-      ts.isPropertyAccessExpression(e.expression) &&
-      ts.isIdentifier(e.expression.expression) &&
-      e.expression.expression.text === "Math" &&
-      (e.expression.name.text === "max" || e.expression.name.text === "min") &&
-      e.arguments.length === 2
-    ) {
-      const a = compileExpr(e.arguments[0], env);
-      const b = compileExpr(e.arguments[1], env);
-      return e.expression.name.text === "max" ? Z3.If(a.ge(b), a, b) : Z3.If(a.le(b), a, b);
-    }
-
-    if (ts.isIdentifier(e)) {
-      if (env.scalarLocals && Object.prototype.hasOwnProperty.call(env.scalarLocals, e.text)) {
-        return env.scalarLocals[e.text];
-      }
-      throw new Error(`Unknown identifier in proof expression: "${e.text}"`);
-    }
-
-    if (ts.isPropertyAccessExpression(e)) {
-      const obj = unwrap(e.expression);
-      const prop = e.name.text;
-      if (ts.isIdentifier(obj)) {
-        const name = obj.text;
-        if (env.actorLocals && env.actorLocals[name]) {
-          const v = env.actorLocals[name][prop];
-          if (!v) throw new Error(`Unknown actor field "${prop}"`);
-          return v;
-        }
-        if (env.bindings.s && name === env.bindings.s) {
-          const v = env.snap.s[prop];
-          if (!v) throw new Error(`Unknown state field "${prop}"`);
-          return v;
-        }
-        if (env.bindings.p && name === env.bindings.p) {
-          const v = env.pVars[prop];
-          if (!v) throw new Error(`Unknown param "${prop}"`);
-          return v;
-        }
-        if (env.bindings.d && name === env.bindings.d) {
-          const v = env.derivedVars?.[prop];
-          if (!v) throw new Error(`Unknown derived field "${prop}"`);
-          return v;
-        }
-        if (env.bindings.args && name === env.bindings.args) {
-          const v = env.argVars?.[prop];
-          if (!v) throw new Error(`Unknown arg "${prop}"`);
-          return v;
-        }
-        if (env.bindings.actor && name === env.bindings.actor) {
-          if (!env.actorGroup || env.actorIndex === undefined) {
-            throw new Error(`Referenced actor outside an actor transition`);
-          }
-          const v = env.snap.actors[env.actorGroup][env.actorIndex][prop];
-          if (!v) throw new Error(`Unknown actor field "${prop}"`);
-          return v;
-        }
-      }
-      throw new Error(`Unsupported property access: ${e.getText()}`);
-    }
-
-    if (ts.isNumericLiteral(e)) return Z3.Int.val(Number(e.text));
-
-    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) {
-      const idx = stateIndex.get(e.text);
-      if (idx === undefined) throw new Error(`Unknown state literal "${e.text}"`);
-      return Z3.Int.val(idx);
-    }
-
-    if (e.kind === ts.SyntaxKind.TrueKeyword) return Z3.Bool.val(true);
-    if (e.kind === ts.SyntaxKind.FalseKeyword) return Z3.Bool.val(false);
-
-    if (ts.isPrefixUnaryExpression(e)) {
-      const inner = compileExpr(e.operand, env);
-      if (e.operator === ts.SyntaxKind.ExclamationToken) return Z3.Not(inner);
-      if (e.operator === ts.SyntaxKind.MinusToken) return Z3.Int.val(0).sub(inner);
-      throw new Error(`Unsupported unary op: ${e.getText()}`);
-    }
-
-    if (ts.isConditionalExpression(e)) {
-      return Z3.If(
-        compileExpr(e.condition, env),
-        compileExpr(e.whenTrue, env),
-        compileExpr(e.whenFalse, env),
-      );
-    }
-
-    if (ts.isBinaryExpression(e)) {
-      const l = compileExpr(e.left, env);
-      const r = compileExpr(e.right, env);
-      switch (e.operatorToken.kind) {
-        case ts.SyntaxKind.PlusToken:
-          return l.add(r);
-        case ts.SyntaxKind.MinusToken:
-          return l.sub(r);
-        case ts.SyntaxKind.AsteriskToken:
-          return l.mul(r);
-        case ts.SyntaxKind.LessThanToken:
-          return l.lt(r);
-        case ts.SyntaxKind.LessThanEqualsToken:
-          return l.le(r);
-        case ts.SyntaxKind.GreaterThanToken:
-          return l.gt(r);
-        case ts.SyntaxKind.GreaterThanEqualsToken:
-          return l.ge(r);
-        case ts.SyntaxKind.EqualsEqualsEqualsToken:
-        case ts.SyntaxKind.EqualsEqualsToken:
-          return l.eq(r);
-        case ts.SyntaxKind.ExclamationEqualsEqualsToken:
-        case ts.SyntaxKind.ExclamationEqualsToken:
-          return l.neq(r);
-        case ts.SyntaxKind.AmpersandAmpersandToken:
-          return Z3.And(l, r);
-        case ts.SyntaxKind.BarBarToken:
-          return Z3.Or(l, r);
-        default:
-          throw new Error(`Unsupported binary op: ${e.operatorToken.getText()}`);
-      }
-    }
-
-    throw new Error(`Unsupported expression in proof DSL: ${e.getText()}`);
-  }
-
-  function initialConstraints(snap: SymbolicSnapshot, pVars: Record<string, any>): any[] {
-    const out: any[] = [];
-    for (const f of flow.fields) {
-      if (f.initialExpr) {
-        const rhs = compileExpr(f.initialExpr, {
-          bindings: { p: flow.initialParamName ?? "p" },
-          snap,
-          pVars,
-        });
-        out.push(snap.s[f.name].eq(rhs));
-      } else if (f.kind === "state") {
-        out.push(snap.s[f.name].eq(Z3.Int.val(stateIndex.get(String(f.initialLiteral))!)));
-      } else if (f.kind === "bool") {
-        out.push(snap.s[f.name].eq(Z3.Bool.val(Boolean(f.initialLiteral))));
-      } else {
-        out.push(snap.s[f.name].eq(Z3.Int.val(Number(f.initialLiteral))));
-      }
-    }
-    for (const g of flow.actors) {
-      for (let i = 0; i < g.count; i++) {
-        for (const f of g.fields) {
-          if (f.kind === "bool") {
-            out.push(snap.actors[g.name][i][f.name].eq(Z3.Bool.val(Boolean(f.initialLiteral))));
-          } else {
-            out.push(snap.actors[g.name][i][f.name].eq(Z3.Int.val(Number(f.initialLiteral))));
-          }
-        }
-      }
-    }
-    return out;
-  }
-
-  function evalInvariant(inv: ParsedInvariant, snap: SymbolicSnapshot, pVars: Record<string, any>) {
-    const derivedVars = compileDerived(snap, pVars);
-    const env = compileWithLocals(inv.fnBody.locals, {
-      bindings: inv.bindings,
-      snap,
-      pVars,
-      derivedVars,
-    });
-    return compileExpr(inv.fnBody.returnExpr, env);
-  }
-
-  function makeArgVars(t: ParsedTransition, prefix: string): Record<string, any> {
-    const out: Record<string, any> = {};
-    for (const a of t.args) {
-      out[a.name] =
-        a.kind === "bool"
-          ? Z3.Bool.const(`${prefix}_${a.name}`)
-          : Z3.Int.const(`${prefix}_${a.name}`);
-    }
-    if (Z3.__pin) Z3.__pin(out);
-    return out;
-  }
-
-  function transitionConstraint(
-    inst: ActionInstance,
-    pre: SymbolicSnapshot,
-    argVars: Record<string, any>,
-    pVars: Record<string, any>,
-    post: SymbolicSnapshot,
-  ) {
-    const { t, actorIndex } = inst;
-    const derivedVars = compileDerived(pre, pVars);
-    const conds: any[] = [];
-    conds.push(Z3.Or(...t.from.map((st) => pre.s.status.eq(Z3.Int.val(stateIndex.get(st)!)))));
-
-    if (t.guard) {
-      const gEnv = compileWithLocals(t.guard.fnBody.locals, {
-        bindings: t.guard.bindings,
-        snap: pre,
-        pVars,
-        derivedVars,
-        argVars,
-        actorGroup: t.actorGroup,
-        actorIndex,
-      });
-      conds.push(compileExpr(t.guard.fnBody.returnExpr, gEnv));
-    }
-
-    const applyEnv = compileWithLocals(t.apply.locals, {
-      bindings: t.apply.bindings,
-      snap: pre,
-      pVars,
-      derivedVars,
-      argVars,
-      actorGroup: t.actorGroup,
-      actorIndex,
-    });
-
-    for (const f of flow.fields) {
-      if (f.name === "status" && t.to !== undefined) {
-        conds.push(post.s.status.eq(Z3.Int.val(stateIndex.get(t.to)!)));
-      } else if (t.apply.updates[f.name]) {
-        conds.push(post.s[f.name].eq(compileExpr(t.apply.updates[f.name], applyEnv)));
-      } else {
-        conds.push(post.s[f.name].eq(pre.s[f.name]));
-      }
-    }
-
-    const applyActorEnv = t.applyActor
-      ? compileWithLocals(t.applyActor.locals, {
-          bindings: t.applyActor.bindings,
-          snap: pre,
-          pVars,
-          derivedVars,
-          argVars,
-          actorGroup: t.actorGroup,
-          actorIndex,
-        })
-      : undefined;
-
-    for (const g of flow.actors) {
-      for (let i = 0; i < g.count; i++) {
-        const isTarget = t.actorGroup === g.name && actorIndex === i && t.applyActor;
-        for (const f of g.fields) {
-          if (isTarget && t.applyActor!.updates[f.name]) {
-            conds.push(
-              post.actors[g.name][i][f.name].eq(
-                compileExpr(t.applyActor!.updates[f.name], applyActorEnv!),
-              ),
-            );
-          } else {
-            conds.push(post.actors[g.name][i][f.name].eq(pre.actors[g.name][i][f.name]));
-          }
-        }
-      }
-    }
-
-    return Z3.And(...conds);
-  }
-
-  function decodeParams(model: any, pVars: Record<string, any>): Record<string, number | boolean> {
-    const out: Record<string, number | boolean> = {};
-    for (const p of flow.params) {
-      const ev = model.eval(pVars[p.name], true);
-      out[p.name] = p.kind === "bool" ? ev.toString() === "true" : parseZ3Int(ev);
-    }
-    return out;
-  }
-
-  function decodeSnapshot(model: any, snap: SymbolicSnapshot): DecodedSnapshot {
-    const s: Record<string, string | number | boolean> = {};
-    for (const f of flow.fields) {
-      const ev = model.eval(snap.s[f.name], true);
-      if (f.kind === "state") {
-        const idx = parseZ3Int(ev);
-        s[f.name] = flow.states[idx] ?? `?(${idx})`;
-      } else if (f.kind === "bool") {
-        s[f.name] = ev.toString() === "true";
-      } else {
-        s[f.name] = parseZ3Int(ev);
-      }
-    }
-    if (flow.actors.length === 0) return { s };
-    const actors: Record<string, Record<string, string | number | boolean>[]> = {};
-    for (const g of flow.actors) {
-      actors[g.name] = [];
-      for (let i = 0; i < g.count; i++) {
-        const a: Record<string, string | number | boolean> = {};
-        for (const f of g.fields) {
-          const ev = model.eval(snap.actors[g.name][i][f.name], true);
-          a[f.name] = f.kind === "bool" ? ev.toString() === "true" : parseZ3Int(ev);
-        }
-        actors[g.name].push(a);
-      }
-    }
-    return { s, actors };
-  }
-
-  function decodeArgs(model: any, t: ParsedTransition, argVars: Record<string, any>) {
-    if (t.args.length === 0) return undefined;
-    const out: Record<string, number | boolean> = {};
-    for (const a of t.args) {
-      const ev = model.eval(argVars[a.name], true);
-      out[a.name] = a.kind === "bool" ? ev.toString() === "true" : parseZ3Int(ev);
-    }
-    return out;
-  }
-
-  const actionInstances: ActionInstance[] = [];
-  for (const t of flow.transitions) {
-    if (t.actorGroup) {
-      const group = flow.actors.find((g) => g.name === t.actorGroup);
-      if (!group) throw new Error(`Transition "${t.name}" references unknown actor "${t.actorGroup}"`);
-      for (let i = 0; i < group.count; i++) {
-        actionInstances.push({ t, actorIndex: i, label: `${group.name}#${i}` });
-      }
-    } else {
-      actionInstances.push({ t, label: "" });
-    }
-  }
-
-  return {
-    makeParamVars,
-    paramConstraints,
-    makeSnapshotVars,
-    domainConstraints,
-    initialConstraints,
-    evalInvariant,
-    makeArgVars,
-    transitionConstraint,
-    decodeParams,
-    decodeSnapshot,
-    decodeArgs,
-    actionInstances,
-  };
-}
-
-/**
- * Runs a verification pass inside an isolated Z3 WASM instance and cleans up its
- * Emscripten worker threads on completion.
- *
- * Wraps `Z3.Solver` so every AST passed to `solver.add(...)` stays strongly referenced
- * until after worker threads terminate—preventing V8's FinalizationRegistry from calling
- * `Z3_dec_ref` on the main thread while Z3's solver pthread is mutating `ast_manager`.
- */
-async function withZ3<T>(fn: (Z3: any) => Promise<T>): Promise<T> {
-  const { Context, em } = await initZ3();
-  const rawZ3: any = Context("invar");
-  const pinned: any[] = [rawZ3];
-  const OrigSolver = rawZ3.Solver;
-
-  function PinnedSolver(...args: any[]) {
-    const s = new OrigSolver(...args);
-    pinned.push(s);
-    const origAdd = s.add.bind(s);
-    s.add = (...exprs: any[]) => {
-      pinned.push(...exprs);
-      return origAdd(...exprs);
-    };
-    return s;
-  }
-
-  const Z3 = new Proxy(rawZ3, {
-    get(target, prop, receiver) {
-      if (prop === "Solver") return PinnedSolver;
-      if (prop === "__pin") return (v: any) => { pinned.push(v); return v; };
-      const val = Reflect.get(target, prop, receiver);
-      if (
-        typeof val === "function" &&
-        (prop === "And" || prop === "Or" || prop === "Not" || prop === "Implies" || prop === "If")
-      ) {
-        return (...args: any[]) => {
-          const r = val.apply(target, args);
-          pinned.push(r);
-          return r;
-        };
-      }
-      return val;
-    },
-  });
-
-  try {
-    return await fn(Z3);
-  } finally {
-    if (em?.PThread?.terminateAllThreads) {
-      em.PThread.terminateAllThreads();
-    }
-    // Keep `pinned` alive strictly past worker termination
-    pinned.length = 0;
-  }
-}
-
-/** No-op kept for API compatibility; each verifier call cleans up its own Z3 WASM workers. */
-export async function shutdownZ3(): Promise<void> {}
-
-/** Runs `solver.check()` while keeping JS AST wrappers strongly referenced during worker execution. */
-async function safeCheck(solver: any, keepAlive: any[]): Promise<string> {
-  const res = await solver.check();
-  if (keepAlive.length < 0) console.log(keepAlive);
-  return res;
-}
-
-function parseZ3Int(z3Val: any): number {
-  if (z3Val && typeof z3Val.value === "function") {
-    const v = z3Val.value();
-    if (typeof v === "bigint" || typeof v === "number") return Number(v);
-  }
-  const s = String(z3Val).trim();
-  const negMatch = s.match(/^\(\s*-\s*(\d+)\s*\)$/);
-  if (negMatch) return -Number(negMatch[1]);
-  return Number(s);
-}
-
 function sanitizeFilePart(name: string): string {
   return name.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").toLowerCase() || "flow";
 }
@@ -1218,7 +650,8 @@ function formatSmtLib2(meta: {
   invariant: string;
   check: string;
   expected: "unsat" | "sat";
-  body: string;
+  decls: string[];
+  assertions: string[];
 }): string {
   return [
     `; invar-ts SMT-LIB2 proof obligation`,
@@ -1227,7 +660,8 @@ function formatSmtLib2(meta: {
     `; check: ${meta.check}`,
     `; expected: ${meta.expected}`,
     `(set-logic QF_NIA)`,
-    meta.body.trim(),
+    ...meta.decls,
+    ...meta.assertions.map((a) => `(assert ${a})`),
     `(check-sat)`,
     ``,
   ].join("\n");
@@ -1270,15 +704,11 @@ export function replayTraceAgainstFlow(
       { s: inst.s, actors: Object.keys(inst.actors ?? {}).length > 0 ? inst.actors : undefined },
       trace.initial,
     );
-    if (initDiff) {
-      return { status: "mismatch", reason: `Initial state ${initDiff}` };
-    }
+    if (initDiff) return { status: "mismatch", reason: `Initial state ${initDiff}` };
 
     for (let i = 0; i < trace.steps.length; i++) {
       const step = trace.steps[i];
-      const actorIndex = step.actorLabel
-        ? Number(step.actorLabel.split("#").pop())
-        : undefined;
+      const actorIndex = step.actorLabel ? Number(step.actorLabel.split("#").pop()) : undefined;
       const opts =
         step.args !== undefined || actorIndex !== undefined
           ? {
@@ -1287,7 +717,9 @@ export function replayTraceAgainstFlow(
             }
           : undefined;
 
-      const allowed = opts ? compiled.can(inst, step.action, opts) : compiled.can(inst, step.action);
+      const allowed = opts
+        ? compiled.can(inst, step.action, opts)
+        : compiled.can(inst, step.action);
       if (!allowed) {
         return {
           status: "mismatch",
@@ -1359,24 +791,21 @@ export async function verifyFlowFiles(
   const shouldReplay = options.replay ?? true;
   const emitSmtDir = options.emitSmtDir;
 
-  if (emitSmtDir) {
-    fs.mkdirSync(emitSmtDir, { recursive: true });
-  }
+  if (emitSmtDir) fs.mkdirSync(emitSmtDir, { recursive: true });
 
+  const backend = getSolverBackend();
   const reports: FlowVerificationReport[] = [];
 
   for (const filePath of filePaths) {
     const flows = parseFlowsFromFile(filePath);
     for (const flow of flows) {
       reports.push(
-        await withZ3((Z3) =>
-          verifySingleFlow(Z3, flow, {
-            maxDepth,
-            checkReachability,
-            shouldReplay,
-            emitSmtDir,
-          }),
-        ),
+        await verifySingleFlow(backend, flow, {
+          maxDepth,
+          checkReachability,
+          shouldReplay,
+          emitSmtDir,
+        }),
       );
     }
   }
@@ -1385,7 +814,7 @@ export async function verifyFlowFiles(
 }
 
 async function verifySingleFlow(
-  Z3: any,
+  backend: SmtSolverBackend,
   flow: ParsedFlow,
   opts: {
     maxDepth: number;
@@ -1396,275 +825,425 @@ async function verifySingleFlow(
 ): Promise<FlowVerificationReport> {
   const { maxDepth, checkReachability, shouldReplay, emitSmtDir } = opts;
   const flowStart = performance.now();
-  const enc = buildFlowEncoder(Z3, flow);
+  const enc = createSmtEncoder(flow);
   const smtFiles: string[] = [];
   const flowSlug = sanitizeFilePart(flow.name);
 
-  function maybeEmitSmt(
-    solver: any,
+  function writeSmt(
     invariant: string,
     check: string,
     expected: "unsat" | "sat",
+    decls: string[],
+    assertions: string[],
   ) {
     if (!emitSmtDir) return;
     const filename = `${flowSlug}__${sanitizeFilePart(invariant)}__${sanitizeFilePart(check)}.smt2`;
     const fullPath = path.join(emitSmtDir, filename);
     fs.writeFileSync(
       fullPath,
-      formatSmtLib2({
-        flowName: flow.name,
-        invariant,
-        check,
-        expected,
-        body: solver.toString(),
-      }),
+      formatSmtLib2({ flowName: flow.name, invariant, check, expected, decls, assertions }),
       "utf8",
     );
     smtFiles.push(fullPath);
   }
 
-  async function findShortestCounterexample(inv: ParsedInvariant) {
-    for (let depth = 0; depth <= maxDepth; depth++) {
-      const solver = new Z3.Solver();
-      const pVars = enc.makeParamVars(`bmc_${inv.name}_${depth}`);
-      for (const pc of enc.paramConstraints(pVars)) solver.add(pc);
+  // --- FAST PATH: Single batched SMT pass for Base Case + Combined Inductive Step across ALL transitions ---
+  const pNames = enc.paramNames("v");
+  const pre = enc.snapshotNames("pre");
+  const post = enc.snapshotNames("post");
 
-      const snaps: SymbolicSnapshot[] = [];
-      for (let k = 0; k <= depth; k++) {
-        const snap = enc.makeSnapshotVars(`bmc_${inv.name}_${depth}_${k}`);
-        snaps.push(snap);
-        for (const dc of enc.domainConstraints(snap)) solver.add(dc);
-      }
-      for (const ic of enc.initialConstraints(snaps[0], pVars)) solver.add(ic);
+  const sharedPreamble = [
+    ...enc.paramDecls(pNames),
+    ...enc.snapshotDecls(pre),
+    ...enc.snapshotDecls(post),
+    ...enc.paramAssertions(pNames).map((a) => `(assert ${a})`),
+    ...enc.domainAssertions(pre).map((a) => `(assert ${a})`),
+    ...enc.domainAssertions(post).map((a) => `(assert ${a})`),
+  ];
 
-      const acts: any[] = [];
-      const argMaps: Record<string, any>[][] = [];
+  const allInvPre = enc.allInvariantsExpr(pre, pNames);
+  const allInvPost = enc.allInvariantsExpr(post, pNames);
+  const initAsserts = enc.initialAssertions(pre, pNames);
 
-      for (let k = 0; k < depth; k++) {
-        const act = Z3.Int.const(`act_${inv.name}_${depth}_${k}`);
-        acts.push(act);
-        solver.add(act.ge(Z3.Int.val(0)));
-        solver.add(act.lt(Z3.Int.val(enc.actionInstances.length)));
+  // Query 0: Combined Base Case: init(pre) ∧ ¬AllInvs(pre)
+  // Query 1: Disjunctive Combined Inductive Step across ALL transitions in ONE (check-sat)!
+  //   AllInvs(pre) ∧ (∃ T: Step(T, pre, post)) ∧ ¬AllInvs(post)
+  //   If unsat, EVERY invariant is mathematically proven for EVERY transition in 1 query!
+  const actionArgNames: Record<string, string>[] = [];
+  const actionTransExprs: string[] = [];
+  const allArgDecls: string[] = [];
 
-        const stepArgs: Record<string, any>[] = [];
-        for (let aIdx = 0; aIdx < enc.actionInstances.length; aIdx++) {
-          const inst = enc.actionInstances[aIdx];
-          const av = enc.makeArgVars(inst.t, `arg_${inv.name}_${depth}_${k}_${aIdx}`);
-          stepArgs.push(av);
-          solver.add(
-            Z3.Implies(
-              act.eq(Z3.Int.val(aIdx)),
-              enc.transitionConstraint(inst, snaps[k], av, pVars, snaps[k + 1]),
-            ),
-          );
-        }
-        argMaps.push(stepArgs);
-      }
-
-      solver.add(Z3.Not(enc.evalInvariant(inv, snaps[depth], pVars)));
-
-      if ((await solver.check()) === "sat") {
-        const model = solver.model();
-        const params = enc.decodeParams(model, pVars);
-        const initial = enc.decodeSnapshot(model, snaps[0]);
-        const steps: TraceStep[] = [];
-        for (let k = 0; k < depth; k++) {
-          const aIdx = Number(model.eval(acts[k], true).toString());
-          const inst = enc.actionInstances[aIdx];
-          steps.push({
-            action: inst.t.name,
-            actorLabel: inst.label || undefined,
-            args: enc.decodeArgs(model, inst.t, argMaps[k][aIdx]),
-            snapshot: enc.decodeSnapshot(model, snaps[k + 1]),
-          });
-        }
-        return { params, initial, steps };
-      }
-    }
-    return null;
+  for (let aIdx = 0; aIdx < enc.actionInstances.length; aIdx++) {
+    const inst = enc.actionInstances[aIdx];
+    const aNames = enc.argNames(inst.t, `a${aIdx}`);
+    actionArgNames.push(aNames);
+    allArgDecls.push(...enc.argDecls(inst.t, aNames));
+    actionTransExprs.push(enc.transitionExpr(inst, pre, aNames, pNames, post));
   }
 
-  let compiledFlowCache: any | null | undefined = undefined;
-  async function getCompiledFlow() {
-    if (compiledFlowCache === undefined) {
-      compiledFlowCache = await tryLoadCompiledFlow(flow.filePath, flow.name);
-    }
-    return compiledFlowCache;
-  }
+  const fastResults = await backend.runBatch(sharedPreamble, [
+    {
+      assertions: [...initAsserts, `(not ${allInvPre})`],
+    },
+    {
+      decls: allArgDecls,
+      assertions: [allInvPre, smtOr(actionTransExprs), `(not ${allInvPost})`],
+    },
+  ]);
+  const batchElapsed = Math.round(performance.now() - flowStart);
 
-  const results: InvariantResult[] = [];
+  // Emit per-invariant SMT-LIB2 files when requested (zero extra solving!)
+  if (emitSmtDir) {
+    const baseDecls = [...enc.paramDecls(pNames), ...enc.snapshotDecls(pre)];
+    const indBaseDecls = [...baseDecls, ...enc.snapshotDecls(post)];
+    const baseExpected = fastResults[0].status === "unsat" ? "unsat" : "sat";
+    const indAllExpected = fastResults[1].status === "unsat" ? "unsat" : "sat";
 
-  for (const inv of flow.invariants) {
-    const invStart = performance.now();
-
-    const baseSolver = new Z3.Solver();
-    const pBase = enc.makeParamVars(`base_${inv.name}`);
-    for (const pc of enc.paramConstraints(pBase)) baseSolver.add(pc);
-    const s0 = enc.makeSnapshotVars(`base_${inv.name}_0`);
-    for (const ic of enc.initialConstraints(s0, pBase)) baseSolver.add(ic);
-    baseSolver.add(Z3.Not(enc.evalInvariant(inv, s0, pBase)));
-
-    const baseRes = await baseSolver.check();
-    maybeEmitSmt(baseSolver, inv.name, "base", baseRes === "unsat" ? "unsat" : "sat");
-
-    if (baseRes === "sat") {
-      const m = baseSolver.model();
-      const trace = {
-        params: enc.decodeParams(m, pBase),
-        initial: enc.decodeSnapshot(m, s0),
-        steps: [] as TraceStep[],
-      };
-      let replay: ReplayResult | undefined;
-      if (shouldReplay) {
-        const compiled = await getCompiledFlow();
-        replay = compiled
-          ? replayTraceAgainstFlow(compiled, inv.name, trace)
-          : { status: "skipped", reason: "Could not dynamically import flow module" };
+    for (const inv of flow.invariants) {
+      writeSmt(inv.name, "base", baseExpected, baseDecls, [
+        ...enc.paramAssertions(pNames),
+        ...enc.domainAssertions(pre),
+        ...initAsserts,
+        `(not ${enc.invariantExpr(inv, pre, pNames)})`,
+      ]);
+      for (let aIdx = 0; aIdx < enc.actionInstances.length; aIdx++) {
+        const inst = enc.actionInstances[aIdx];
+        const checkName = inst.label
+          ? `inductive_${inst.t.name}_${inst.label}`
+          : `inductive_${inst.t.name}`;
+        writeSmt(
+          inv.name,
+          checkName,
+          indAllExpected,
+          [...indBaseDecls, ...enc.argDecls(inst.t, actionArgNames[aIdx])],
+          [
+            ...enc.paramAssertions(pNames),
+            ...enc.domainAssertions(pre),
+            ...enc.domainAssertions(post),
+            allInvPre,
+            actionTransExprs[aIdx],
+            `(not ${enc.invariantExpr(inv, post, pNames)})`,
+          ],
+        );
       }
-      results.push({
-        name: inv.name,
-        source: inv.source,
-        status: "violated",
-        durationMs: Math.round(performance.now() - invStart),
-        trace,
-        replay,
-      });
-      continue;
-    }
-
-    let inductiveFailure: InvariantResult["inductiveWitness"] | null = null;
-    for (let aIdx = 0; aIdx < enc.actionInstances.length; aIdx++) {
-      const inst = enc.actionInstances[aIdx];
-      const solver = new Z3.Solver();
-      const pVars = enc.makeParamVars(`ind_${inv.name}_${aIdx}`);
-      for (const pc of enc.paramConstraints(pVars)) solver.add(pc);
-
-      const pre = enc.makeSnapshotVars(`pre_${inv.name}_${aIdx}`);
-      const post = enc.makeSnapshotVars(`post_${inv.name}_${aIdx}`);
-      for (const dc of enc.domainConstraints(pre)) solver.add(dc);
-      for (const dc of enc.domainConstraints(post)) solver.add(dc);
-
-      for (const assumption of flow.invariants) {
-        solver.add(enc.evalInvariant(assumption, pre, pVars));
-      }
-      const argVars = enc.makeArgVars(inst.t, `iarg_${inv.name}_${aIdx}`);
-      solver.add(enc.transitionConstraint(inst, pre, argVars, pVars, post));
-      solver.add(Z3.Not(enc.evalInvariant(inv, post, pVars)));
-
-      const stepRes = await solver.check();
-      const stepCheckName = inst.label ? `inductive_${inst.t.name}_${inst.label}` : `inductive_${inst.t.name}`;
-      maybeEmitSmt(solver, inv.name, stepCheckName, stepRes === "unsat" ? "unsat" : "sat");
-
-      if (stepRes === "sat") {
-        const m = solver.model();
-        inductiveFailure = {
-          action: inst.t.name,
-          actorLabel: inst.label || undefined,
-          args: enc.decodeArgs(m, inst.t, argVars),
-          params: enc.decodeParams(m, pVars),
-          before: enc.decodeSnapshot(m, pre),
-          after: enc.decodeSnapshot(m, post),
-        };
-        break;
-      }
-    }
-
-    if (!inductiveFailure) {
-      results.push({
-        name: inv.name,
-        source: inv.source,
-        status: "proven",
-        durationMs: Math.round(performance.now() - invStart),
-      });
-      continue;
-    }
-
-    const trace = await findShortestCounterexample(inv);
-    if (trace) {
-      let replay: ReplayResult | undefined;
-      if (shouldReplay) {
-        const compiled = await getCompiledFlow();
-        replay = compiled
-          ? replayTraceAgainstFlow(compiled, inv.name, trace)
-          : { status: "skipped", reason: "Could not dynamically import flow module" };
-      }
-      results.push({
-        name: inv.name,
-        source: inv.source,
-        status: "violated",
-        durationMs: Math.round(performance.now() - invStart),
-        trace,
-        replay,
-      });
-    } else {
-      results.push({
-        name: inv.name,
-        source: inv.source,
-        status: "not_inductive",
-        durationMs: Math.round(performance.now() - invStart),
-        inductiveWitness: inductiveFailure,
-      });
     }
   }
 
-  const reachability: ReachabilityResult[] = [];
-  if (checkReachability) {
-    for (const t of flow.transitions) {
-      const targetIndices = enc.actionInstances
-        .map((inst, idx) => (inst.t.name === t.name ? idx : -1))
+  const baseFailed = fastResults[0].status !== "unsat";
+  const anyIndFailed = fastResults[1].status !== "unsat";
+
+  let results: InvariantResult[];
+
+  if (!baseFailed && !anyIndFailed) {
+    // ALL invariants mathematically proven across ALL transitions in 2 Z3 checks total!
+    const perInvMs = Math.max(1, Math.round(batchElapsed / Math.max(1, flow.invariants.length)));
+    results = flow.invariants.map((inv) => ({
+      name: inv.name,
+      source: inv.source,
+      status: "proven" as const,
+      durationMs: perInvMs,
+    }));
+  } else {
+    // Find which action instances broke induction (only when combined check was SAT)
+    let failedActionIndices: number[] = [];
+    if (anyIndFailed) {
+      const perActionRes = await backend.runBatch(
+        sharedPreamble,
+        enc.actionInstances.map((inst, aIdx) => ({
+          decls: enc.argDecls(inst.t, actionArgNames[aIdx]),
+          assertions: [allInvPre, actionTransExprs[aIdx], `(not ${allInvPost})`],
+        })),
+      );
+      failedActionIndices = enc.actionInstances
+        .map((_, idx) => (perActionRes[idx].status !== "unsat" ? idx : -1))
         .filter((i) => i >= 0);
+    }
+    // Drill down ONLY into the invariant(s) that failed base or inductive step (batched!)
+    const detailQueries: BatchQuery[] = [];
+    const detailMeta: Array<
+      | { kind: "base"; invIdx: number }
+      | { kind: "ind"; invIdx: number; aIdx: number }
+    > = [];
 
-      let foundStep: number | undefined;
+    const allValVars = [
+      ...Object.values(pNames),
+      ...enc.snapshotVarList(pre),
+      ...enc.snapshotVarList(post),
+    ];
+
+    if (baseFailed) {
+      for (let i = 0; i < flow.invariants.length; i++) {
+        detailQueries.push({
+          assertions: [...initAsserts, `(not ${enc.invariantExpr(flow.invariants[i], pre, pNames)})`],
+          getValues: [...Object.values(pNames), ...enc.snapshotVarList(pre)],
+        });
+        detailMeta.push({ kind: "base", invIdx: i });
+      }
+    }
+
+    for (const aIdx of failedActionIndices) {
+      const inst = enc.actionInstances[aIdx];
+      const aNames = actionArgNames[aIdx];
+      for (let i = 0; i < flow.invariants.length; i++) {
+        detailQueries.push({
+          decls: enc.argDecls(inst.t, aNames),
+          assertions: [
+            allInvPre,
+            actionTransExprs[aIdx],
+            `(not ${enc.invariantExpr(flow.invariants[i], post, pNames)})`,
+          ],
+          getValues: [...allValVars, ...Object.values(aNames)],
+        });
+        detailMeta.push({ kind: "ind", invIdx: i, aIdx });
+      }
+    }
+
+    const detailResults = await backend.runBatch(sharedPreamble, detailQueries);
+
+    const baseFailByInv = new Map<number, Map<string, string>>();
+    const indFailByInv = new Map<
+      number,
+      { aIdx: number; vals: Map<string, string> }
+    >();
+
+    for (let qIdx = 0; qIdx < detailMeta.length; qIdx++) {
+      const r = detailResults[qIdx];
+      if (r.status !== "sat") continue;
+      const meta = detailMeta[qIdx];
+      if (meta.kind === "base") {
+        baseFailByInv.set(meta.invIdx, r.values ?? new Map());
+      } else if (!indFailByInv.has(meta.invIdx)) {
+        indFailByInv.set(meta.invIdx, { aIdx: meta.aIdx, vals: r.values ?? new Map() });
+      }
+    }
+
+    let compiledFlowCache: any | null | undefined = undefined;
+    async function getCompiledFlow() {
+      if (compiledFlowCache === undefined) {
+        compiledFlowCache = await tryLoadCompiledFlow(flow.filePath, flow.name);
+      }
+      return compiledFlowCache;
+    }
+
+    async function findShortestCounterexample(inv: ParsedInvariant) {
       for (let depth = 1; depth <= maxDepth; depth++) {
-        const solver = new Z3.Solver();
-        const pVars = enc.makeParamVars(`reach_${t.name}_${depth}`);
-        for (const pc of enc.paramConstraints(pVars)) solver.add(pc);
+        const bP = enc.paramNames(`b${depth}`);
+        const snaps: SmtSnapshotNames[] = [];
+        const decls: string[] = [...enc.paramDecls(bP)];
+        const asserts: string[] = [...enc.paramAssertions(bP)];
 
-        const snaps: SymbolicSnapshot[] = [];
         for (let k = 0; k <= depth; k++) {
-          const snap = enc.makeSnapshotVars(`reach_${t.name}_${depth}_${k}`);
-          snaps.push(snap);
-          for (const dc of enc.domainConstraints(snap)) solver.add(dc);
+          const sn = enc.snapshotNames(`b${depth}_${k}`);
+          snaps.push(sn);
+          decls.push(...enc.snapshotDecls(sn));
+          asserts.push(...enc.domainAssertions(sn));
         }
-        for (const ic of enc.initialConstraints(snaps[0], pVars)) solver.add(ic);
+        asserts.push(...enc.initialAssertions(snaps[0], bP));
 
-        let lastAct: any;
+        const actNames: string[] = [];
+        const argNameGrid: Record<string, string>[][] = [];
+        const valVars: string[] = [
+          ...Object.values(bP),
+          ...enc.snapshotVarList(snaps[0]),
+        ];
+
         for (let k = 0; k < depth; k++) {
-          const act = Z3.Int.const(`ract_${t.name}_${depth}_${k}`);
-          if (k === depth - 1) lastAct = act;
-          solver.add(act.ge(Z3.Int.val(0)));
-          solver.add(act.lt(Z3.Int.val(enc.actionInstances.length)));
+          const actVar = `act_${depth}_${k}`;
+          actNames.push(actVar);
+          decls.push(`(declare-const ${actVar} Int)`);
+          asserts.push(`(>= ${actVar} 0)`);
+          asserts.push(`(< ${actVar} ${enc.actionInstances.length})`);
+          valVars.push(actVar, ...enc.snapshotVarList(snaps[k + 1]));
 
+          const stepArgs: Record<string, string>[] = [];
           for (let aIdx = 0; aIdx < enc.actionInstances.length; aIdx++) {
             const inst = enc.actionInstances[aIdx];
-            const av = enc.makeArgVars(inst.t, `rarg_${t.name}_${depth}_${k}_${aIdx}`);
-            solver.add(
-              Z3.Implies(
-                act.eq(Z3.Int.val(aIdx)),
-                enc.transitionConstraint(inst, snaps[k], av, pVars, snaps[k + 1]),
-              ),
+            const aN = enc.argNames(inst.t, `barg_${depth}_${k}_${aIdx}`);
+            stepArgs.push(aN);
+            decls.push(...enc.argDecls(inst.t, aN));
+            valVars.push(...Object.values(aN));
+            asserts.push(
+              `(=> (= ${actVar} ${aIdx}) ${enc.transitionExpr(inst, snaps[k], aN, bP, snaps[k + 1])})`,
             );
           }
+          argNameGrid.push(stepArgs);
         }
 
-        solver.add(Z3.Or(...targetIndices.map((idx) => lastAct.eq(Z3.Int.val(idx)))));
-        if ((await solver.check()) === "sat") {
-          foundStep = depth;
-          break;
+        asserts.push(`(not ${enc.invariantExpr(inv, snaps[depth], bP)})`);
+
+        const [res] = await backend.runBatch([], [
+          { decls, assertions: asserts, getValues: valVars },
+        ]);
+
+        if (res.status === "sat" && res.values) {
+          const params = enc.decodeValuesToParams(res.values, bP);
+          const initial = enc.decodeValuesToSnapshot(res.values, snaps[0]);
+          const steps: TraceStep[] = [];
+          for (let k = 0; k < depth; k++) {
+            const aIdx = parseSmtInt(res.values.get(actNames[k]) ?? "0");
+            const inst = enc.actionInstances[aIdx];
+            steps.push({
+              action: inst.t.name,
+              actorLabel: inst.label || undefined,
+              args: enc.decodeValuesToArgs(res.values, inst.t, argNameGrid[k][aIdx]),
+              snapshot: enc.decodeValuesToSnapshot(res.values, snaps[k + 1]),
+            });
+          }
+          return { params, initial, steps };
         }
       }
+      return null;
+    }
 
-      reachability.push({
-        transition: t.name,
-        reachable: foundStep !== undefined,
-        minSteps: foundStep,
-      });
+    results = [];
+    for (let i = 0; i < flow.invariants.length; i++) {
+      const inv = flow.invariants[i];
+      const invStart = performance.now();
+
+      if (baseFailByInv.has(i)) {
+        const vals = baseFailByInv.get(i)!;
+        const trace = {
+          params: enc.decodeValuesToParams(vals, pNames),
+          initial: enc.decodeValuesToSnapshot(vals, pre),
+          steps: [] as TraceStep[],
+        };
+        let replay: ReplayResult | undefined;
+        if (shouldReplay) {
+          const compiled = await getCompiledFlow();
+          replay = compiled
+            ? replayTraceAgainstFlow(compiled, inv.name, trace)
+            : { status: "skipped", reason: "Could not dynamically import flow module" };
+        }
+        results.push({
+          name: inv.name,
+          source: inv.source,
+          status: "violated",
+          durationMs: Math.round(performance.now() - invStart),
+          trace,
+          replay,
+        });
+        continue;
+      }
+
+      const indFail = indFailByInv.get(i);
+      if (!indFail) {
+        results.push({
+          name: inv.name,
+          source: inv.source,
+          status: "proven",
+          durationMs: Math.max(1, Math.round(batchElapsed / Math.max(1, flow.invariants.length))),
+        });
+        continue;
+      }
+
+      const trace = await findShortestCounterexample(inv);
+      if (trace) {
+        let replay: ReplayResult | undefined;
+        if (shouldReplay) {
+          const compiled = await getCompiledFlow();
+          replay = compiled
+            ? replayTraceAgainstFlow(compiled, inv.name, trace)
+            : { status: "skipped", reason: "Could not dynamically import flow module" };
+        }
+        results.push({
+          name: inv.name,
+          source: inv.source,
+          status: "violated",
+          durationMs: Math.round(performance.now() - invStart),
+          trace,
+          replay,
+        });
+      } else {
+        const inst = enc.actionInstances[indFail.aIdx];
+        results.push({
+          name: inv.name,
+          source: inv.source,
+          status: "not_inductive",
+          durationMs: Math.round(performance.now() - invStart),
+          inductiveWitness: {
+            action: inst.t.name,
+            actorLabel: inst.label || undefined,
+            args: enc.decodeValuesToArgs(indFail.vals, inst.t, actionArgNames[indFail.aIdx]),
+            params: enc.decodeValuesToParams(indFail.vals, pNames),
+            before: enc.decodeValuesToSnapshot(indFail.vals, pre),
+            after: enc.decodeValuesToSnapshot(indFail.vals, post),
+          },
+        });
+      }
+    }
+  }
+
+  // --- SINGLE-PASS STUTTER-UNROLLED ANTI-VACUITY REACHABILITY ---
+  // Unrolls 0..maxDepth ONCE with an optional no-op stutter action (act == N),
+  // so ALL transitions reachable in <= maxDepth steps are verified in a SINGLE batch!
+  const reachability: ReachabilityResult[] = flow.transitions.map((t) => ({
+    transition: t.name,
+    reachable: false,
+  }));
+
+  if (checkReachability && flow.transitions.length > 0) {
+    const numActions = enc.actionInstances.length;
+    const rP = enc.paramNames("r");
+    const snaps: SmtSnapshotNames[] = [];
+    const preamble: string[] = [
+      ...enc.paramDecls(rP),
+      ...enc.paramAssertions(rP).map((a) => `(assert ${a})`),
+    ];
+
+    for (let k = 0; k <= maxDepth; k++) {
+      const sn = enc.snapshotNames(`r_${k}`);
+      snaps.push(sn);
+      preamble.push(...enc.snapshotDecls(sn));
+      preamble.push(...enc.domainAssertions(sn).map((a) => `(assert ${a})`));
+    }
+    preamble.push(...enc.initialAssertions(snaps[0], rP).map((a) => `(assert ${a})`));
+
+    const actVars: string[] = [];
+    for (let k = 0; k < maxDepth; k++) {
+      const actVar = `ract_${k}`;
+      actVars.push(actVar);
+      preamble.push(`(declare-const ${actVar} Int)`);
+      preamble.push(`(assert (>= ${actVar} 0))`);
+      preamble.push(`(assert (<= ${actVar} ${numActions}))`); // numActions = stutter (no-op)
+
+      for (let aIdx = 0; aIdx < numActions; aIdx++) {
+        const inst = enc.actionInstances[aIdx];
+        const aN = enc.argNames(inst.t, `rarg_${k}_${aIdx}`);
+        preamble.push(...enc.argDecls(inst.t, aN));
+        preamble.push(
+          `(assert (=> (= ${actVar} ${aIdx}) ${enc.transitionExpr(inst, snaps[k], aN, rP, snaps[k + 1])}))`,
+        );
+      }
+
+      // Stutter step: state & actors remain unchanged
+      const curVars = enc.snapshotVarList(snaps[k]);
+      const nextVars = enc.snapshotVarList(snaps[k + 1]);
+      const stutterEqs = curVars.map((v, i) => `(= ${nextVars[i]} ${v})`);
+      preamble.push(`(assert (=> (= ${actVar} ${numActions}) ${smtAnd(stutterEqs)}))`);
+    }
+
+    const queries: BatchQuery[] = flow.transitions.map((t) => {
+      const targetActionIndices = enc.actionInstances
+        .map((inst, idx) => (inst.t.name === t.name ? idx : -1))
+        .filter((i) => i >= 0);
+      const firedAtSomeStep = actVars.flatMap((av) =>
+        targetActionIndices.map((idx) => `(= ${av} ${idx})`),
+      );
+      return { assertions: [smtOr(firedAtSomeStep)] };
+    });
+
+    const rRes = await backend.runBatch(preamble, queries);
+    for (let i = 0; i < flow.transitions.length; i++) {
+      if (rRes[i].status === "sat") {
+        reachability[i] = { transition: flow.transitions[i].name, reachable: true };
+      }
     }
   }
 
   return {
     flowName: flow.name,
     filePath: flow.filePath,
+    solver: backend.kind,
     stateCount: flow.states.length,
     paramCount: flow.params.length,
     derivedCount: flow.derived.length,
@@ -1677,23 +1256,9 @@ async function verifySingleFlow(
   };
 }
 
-export interface StepEvalCase {
-  params: Record<string, number | boolean>;
-  snapshot: DecodedSnapshot;
-  action: string;
-  actorIndex?: number;
-  args?: Record<string, number | boolean>;
-}
-
-export interface StepEvalResult {
-  enabled: boolean;
-  nextSnapshot?: DecodedSnapshot;
-  invariants: Record<string, boolean>;
-}
-
 /**
- * Evaluates concrete transition & invariant cases inside Z3 for differential testing
- * against the JavaScript runtime (`flow.can` / `flow.stepUnchecked` / `flow.checkInvariants`).
+ * Evaluates concrete transition & invariant cases inside Z3 in a SINGLE batched pass
+ * for blazing-fast differential testing against the JavaScript runtime.
  */
 export async function evaluateCasesInZ3(
   filePath: string,
@@ -1702,110 +1267,118 @@ export async function evaluateCasesInZ3(
   const flows = parseFlowsFromFile(filePath);
   if (flows.length === 0) throw new Error(`No defineFlow found in ${filePath}`);
   const flow = flows[0];
-  const stateIndex = new Map<string, number>();
-  flow.states.forEach((st, i) => stateIndex.set(st, i));
+  const enc = createSmtEncoder(flow);
+  const backend = getSolverBackend();
 
-  return withZ3(async (Z3) => {
-    const enc = buildFlowEncoder(Z3, flow);
-    const results: StepEvalResult[] = [];
-    // Reuse symbolic variable declarations across all cases to keep Z3 symbol table tiny
-    const pVars = enc.makeParamVars("ev");
-    const pre = enc.makeSnapshotVars("ev_pre");
-    const post = enc.makeSnapshotVars("ev_post");
-    const invVars: Record<string, any> = {};
-    for (const inv of flow.invariants) {
-      invVars[inv.name] = Z3.Bool.const(`ev_inv_${inv.name}`);
-    }
+  const pNames = enc.paramNames("ev");
+  const pre = enc.snapshotNames("ev_pre");
+  const post = enc.snapshotNames("ev_post");
+  const invVars: Record<string, string> = {};
+  for (const inv of flow.invariants) invVars[inv.name] = `ev_inv_${inv.name}`;
 
-    for (let idx = 0; idx < cases.length; idx++) {
-      const c = cases[idx];
-      const inst = enc.actionInstances.find(
-        (a) =>
-          a.t.name === c.action &&
-          (a.actorIndex === undefined
-            ? c.actorIndex === undefined
-            : a.actorIndex === (c.actorIndex ?? 0)),
+  const preamble = [
+    ...enc.paramDecls(pNames),
+    ...enc.snapshotDecls(pre),
+    ...enc.snapshotDecls(post),
+    ...flow.invariants.map((inv) => `(declare-const ${invVars[inv.name]} Bool)`),
+  ];
+
+  // Precompute invariant exprs once!
+  const invBindAssertions = flow.invariants.map(
+    (inv) => `(= ${invVars[inv.name]} ${enc.invariantExpr(inv, pre, pNames)})`,
+  );
+  const invVarList = flow.invariants.map((inv) => invVars[inv.name]);
+  const postVarList = enc.snapshotVarList(post);
+
+  // Build 2 queries per case: [transitionCheck, invariantCheck] — all in ONE batch!
+  const queries: BatchQuery[] = [];
+  for (let idx = 0; idx < cases.length; idx++) {
+    const c = cases[idx];
+    const inst = enc.actionInstances.find(
+      (a) =>
+        a.t.name === c.action &&
+        (a.actorIndex === undefined
+          ? c.actorIndex === undefined
+          : a.actorIndex === (c.actorIndex ?? 0)),
+    );
+    if (!inst) throw new Error(`Unknown action "${c.action}" (actorIndex=${c.actorIndex})`);
+
+    const aNames = enc.argNames(inst.t, "eva");
+    const pinAsserts: string[] = [];
+
+    for (const p of flow.params) {
+      const val = c.params[p.name];
+      pinAsserts.push(
+        `(= ${pNames[p.name]} ${p.kind === "bool" ? smtBool(Boolean(val)) : smtInt(Number(val))})`,
       );
-      if (!inst) throw new Error(`Unknown action "${c.action}" (actorIndex=${c.actorIndex})`);
-
-      const argVars = enc.makeArgVars(inst.t, `ev_arg_${inst.t.name}`);
-
-      const pinConstraints: any[] = [];
-      for (const p of flow.params) {
-        const val = c.params[p.name];
-        pinConstraints.push(
-          p.kind === "bool"
-            ? pVars[p.name].eq(Z3.Bool.val(Boolean(val)))
-            : pVars[p.name].eq(Z3.Int.val(Number(val))),
-        );
-      }
-      for (const f of flow.fields) {
-        const val = c.snapshot.s[f.name];
-        if (f.kind === "state") {
-          pinConstraints.push(pre.s[f.name].eq(Z3.Int.val(stateIndex.get(String(val))!)));
-        } else if (f.kind === "bool") {
-          pinConstraints.push(pre.s[f.name].eq(Z3.Bool.val(Boolean(val))));
-        } else {
-          pinConstraints.push(pre.s[f.name].eq(Z3.Int.val(Number(val))));
-        }
-      }
-      for (const g of flow.actors) {
-        const list = c.snapshot.actors?.[g.name] ?? [];
-        for (let i = 0; i < g.count; i++) {
-          for (const f of g.fields) {
-            const val = list[i][f.name];
-            pinConstraints.push(
-              f.kind === "bool"
-                ? pre.actors[g.name][i][f.name].eq(Z3.Bool.val(Boolean(val)))
-                : pre.actors[g.name][i][f.name].eq(Z3.Int.val(Number(val))),
-            );
-          }
-        }
-      }
-      for (const a of inst.t.args) {
-        const val = c.args?.[a.name];
-        pinConstraints.push(
-          a.kind === "bool"
-            ? argVars[a.name].eq(Z3.Bool.val(Boolean(val)))
-            : argVars[a.name].eq(Z3.Int.val(Number(val))),
-        );
-      }
-
-      // Check transition enabled + compute post-state
-      const tSolver = new Z3.Solver();
-      const tConstraint = enc.transitionConstraint(inst, pre, argVars, pVars, post);
-      for (const pc of pinConstraints) tSolver.add(pc);
-      tSolver.add(tConstraint);
-      const enabled = (await safeCheck(tSolver, [pinConstraints, tConstraint])) === "sat";
-      const nextSnapshot = enabled ? enc.decodeSnapshot(tSolver.model(), post) : undefined;
-
-      // Evaluate all invariants in a single solver call for speed & low WASM heap pressure
-      const iSolver = new Z3.Solver();
-      const invKeep: any[] = [pinConstraints];
-      for (const pc of pinConstraints) iSolver.add(pc);
-      for (const inv of flow.invariants) {
-        const bv = invVars[inv.name];
-        const invExpr = enc.evalInvariant(inv, pre, pVars);
-        const eq = bv.eq(invExpr);
-        invKeep.push(bv, invExpr, eq);
-        iSolver.add(eq);
-      }
-      const iRes = await safeCheck(iSolver, invKeep);
-      const invariants: Record<string, boolean> = {};
-      if (iRes === "sat") {
-        const iModel = iSolver.model();
-        for (const inv of flow.invariants) {
-          invariants[inv.name] = iModel.eval(invVars[inv.name], true).toString() === "true";
-        }
+    }
+    for (const f of flow.fields) {
+      const val = c.snapshot.s[f.name];
+      if (f.kind === "state") {
+        pinAsserts.push(`(= ${pre.s[f.name]} ${smtInt(enc.stateIndex.get(String(val))!)})`);
+      } else if (f.kind === "bool") {
+        pinAsserts.push(`(= ${pre.s[f.name]} ${smtBool(Boolean(val))})`);
       } else {
-        throw new Error(`Unexpected unsat when evaluating concrete invariants for case #${idx}`);
+        pinAsserts.push(`(= ${pre.s[f.name]} ${smtInt(Number(val))})`);
       }
-
-      results.push({ enabled, nextSnapshot, invariants });
+    }
+    for (const g of flow.actors) {
+      const list = c.snapshot.actors?.[g.name] ?? [];
+      for (let i = 0; i < g.count; i++) {
+        for (const f of g.fields) {
+          const val = list[i][f.name];
+          pinAsserts.push(
+            `(= ${pre.actors[g.name][i][f.name]} ${
+              f.kind === "bool" ? smtBool(Boolean(val)) : smtInt(Number(val))
+            })`,
+          );
+        }
+      }
     }
 
-    return results;
-  });
+    const argPinAsserts = inst.t.args.map((a) => {
+      const val = c.args?.[a.name];
+      return `(= ${aNames[a.name]} ${
+        a.kind === "bool" ? smtBool(Boolean(val)) : smtInt(Number(val))
+      })`;
+    });
+
+    // Query 2*idx: transition enabled + post-state
+    queries.push({
+      decls: enc.argDecls(inst.t, aNames),
+      assertions: [
+        ...pinAsserts,
+        ...argPinAsserts,
+        enc.transitionExpr(inst, pre, aNames, pNames, post),
+      ],
+      getValues: postVarList,
+    });
+
+    // Query 2*idx + 1: evaluate all invariants on pre-state
+    queries.push({
+      assertions: [...pinAsserts, ...invBindAssertions],
+      getValues: invVarList,
+    });
+  }
+
+  const batchRes = await backend.runBatch(preamble, queries);
+  const results: StepEvalResult[] = [];
+
+  for (let idx = 0; idx < cases.length; idx++) {
+    const tRes = batchRes[idx * 2];
+    const iRes = batchRes[idx * 2 + 1];
+    const enabled = tRes.status === "sat";
+    const nextSnapshot =
+      enabled && tRes.values ? enc.decodeValuesToSnapshot(tRes.values, post) : undefined;
+
+    const invariants: Record<string, boolean> = {};
+    for (const inv of flow.invariants) {
+      invariants[inv.name] = iRes.values?.get(invVars[inv.name]) === "true";
+    }
+    results.push({ enabled, nextSnapshot, invariants });
+  }
+
+  return results;
 }
 
 export async function diffFlowSources(
@@ -1821,76 +1394,79 @@ export async function diffFlowSources(
   const bFlow = baseFlows[0];
   const hFlow = headFlows[0];
 
-  const entries = await withZ3(async (Z3) => {
-    const baseEnc = buildFlowEncoder(Z3, bFlow);
-    const headEnc = buildFlowEncoder(Z3, hFlow);
-    const out: InvariantDiffEntry[] = [];
+  const baseEnc = createSmtEncoder(bFlow);
+  const headEnc = createSmtEncoder(hFlow);
+  const backend = getSolverBackend();
 
-    const baseMap = new Map(bFlow.invariants.map((i) => [i.name, i]));
-    const headMap = new Map(hFlow.invariants.map((i) => [i.name, i]));
-    const allNames = new Set([...baseMap.keys(), ...headMap.keys()]);
+  const pNames = baseEnc.paramNames("d");
+  const snap = baseEnc.snapshotNames("d");
+  const preamble = [
+    ...baseEnc.paramDecls(pNames),
+    ...baseEnc.snapshotDecls(snap),
+    ...baseEnc.paramAssertions(pNames).map((a) => `(assert ${a})`),
+    ...baseEnc.domainAssertions(snap).map((a) => `(assert ${a})`),
+  ];
+  const valVars = [...Object.values(pNames), ...baseEnc.snapshotVarList(snap)];
 
-    for (const name of allNames) {
-      const bInv = baseMap.get(name);
-      const hInv = headMap.get(name);
-      if (bInv && !hInv) {
-        out.push({ name, status: "removed", baseSource: bInv.source });
-        continue;
-      }
-      if (!bInv && hInv) {
-        out.push({ name, status: "added", headSource: hInv.source });
-        continue;
-      }
-      if (!bInv || !hInv) continue;
+  const baseMap = new Map(bFlow.invariants.map((i) => [i.name, i]));
+  const headMap = new Map(hFlow.invariants.map((i) => [i.name, i]));
+  const allNames = [...new Set([...baseMap.keys(), ...headMap.keys()])];
 
-      const pVars = baseEnc.makeParamVars(`diff_${name}`);
-      const snap = baseEnc.makeSnapshotVars(`diff_${name}`);
+  const entries: InvariantDiffEntry[] = [];
+  const sharedNames: string[] = [];
+  const queries: BatchQuery[] = [];
 
-      const sWeak = new Z3.Solver();
-      const wKeep: any[] = [];
-      for (const pc of baseEnc.paramConstraints(pVars)) { sWeak.add(pc); wKeep.push(pc); }
-      for (const dc of baseEnc.domainConstraints(snap)) { sWeak.add(dc); wKeep.push(dc); }
-      const hExpr1 = headEnc.evalInvariant(hInv, snap, pVars);
-      const notB = Z3.Not(baseEnc.evalInvariant(bInv, snap, pVars));
-      sWeak.add(hExpr1);
-      sWeak.add(notB);
-      wKeep.push(hExpr1, notB);
-      const headAllowsForbidden = (await safeCheck(sWeak, wKeep)) === "sat";
-      const weakModel = headAllowsForbidden ? sWeak.model() : null;
-
-      const sStrong = new Z3.Solver();
-      const sKeep: any[] = [];
-      for (const pc of baseEnc.paramConstraints(pVars)) { sStrong.add(pc); sKeep.push(pc); }
-      for (const dc of baseEnc.domainConstraints(snap)) { sStrong.add(dc); sKeep.push(dc); }
-      const bExpr2 = baseEnc.evalInvariant(bInv, snap, pVars);
-      const notH = Z3.Not(headEnc.evalInvariant(hInv, snap, pVars));
-      sStrong.add(bExpr2);
-      sStrong.add(notH);
-      sKeep.push(bExpr2, notH);
-      const headTightens = (await safeCheck(sStrong, sKeep)) === "sat";
-
-      let status: InvariantDiffEntry["status"];
-      if (!headAllowsForbidden && !headTightens) status = "equivalent";
-      else if (!headAllowsForbidden && headTightens) status = "strengthened";
-      else if (headAllowsForbidden && !headTightens) status = "weakened";
-      else status = "incomparable";
-
-      out.push({
-        name,
-        status,
-        baseSource: bInv.source,
-        headSource: hInv.source,
-        weakeningWitness: weakModel
-          ? {
-              params: baseEnc.decodeParams(weakModel, pVars),
-              snapshot: baseEnc.decodeSnapshot(weakModel, snap),
-            }
-          : undefined,
+  for (const name of allNames) {
+    const bInv = baseMap.get(name);
+    const hInv = headMap.get(name);
+    if (bInv && !hInv) {
+      entries.push({ name, status: "removed", baseSource: bInv.source });
+    } else if (!bInv && hInv) {
+      entries.push({ name, status: "added", headSource: hInv.source });
+    } else if (bInv && hInv) {
+      sharedNames.push(name);
+      const bExpr = baseEnc.invariantExpr(bInv, snap, pNames);
+      const hExpr = headEnc.invariantExpr(hInv, snap, pNames);
+      queries.push({
+        assertions: [hExpr, `(not ${bExpr})`],
+        getValues: valVars,
+      });
+      queries.push({
+        assertions: [bExpr, `(not ${hExpr})`],
       });
     }
+  }
 
-    return out;
-  });
+  const batchRes = await backend.runBatch(preamble, queries);
+  for (let i = 0; i < sharedNames.length; i++) {
+    const name = sharedNames[i];
+    const bInv = baseMap.get(name)!;
+    const hInv = headMap.get(name)!;
+    const weakRes = batchRes[i * 2];
+    const strongRes = batchRes[i * 2 + 1];
+    const headAllowsForbidden = weakRes.status === "sat";
+    const headTightens = strongRes.status === "sat";
+
+    let status: InvariantDiffEntry["status"];
+    if (!headAllowsForbidden && !headTightens) status = "equivalent";
+    else if (!headAllowsForbidden && headTightens) status = "strengthened";
+    else if (headAllowsForbidden && !headTightens) status = "weakened";
+    else status = "incomparable";
+
+    entries.push({
+      name,
+      status,
+      baseSource: bInv.source,
+      headSource: hInv.source,
+      weakeningWitness:
+        headAllowsForbidden && weakRes.values
+          ? {
+              params: baseEnc.decodeValuesToParams(weakRes.values, pNames),
+              snapshot: baseEnc.decodeValuesToSnapshot(weakRes.values, snap),
+            }
+          : undefined,
+    });
+  }
 
   return {
     flowName: hFlow.name,

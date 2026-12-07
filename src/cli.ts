@@ -74,6 +74,7 @@ function printReport(report: FlowVerificationReport) {
     ...(report.paramCount > 0 ? [`${report.paramCount} symbolic params`] : []),
     ...(report.derivedCount > 0 ? [`${report.derivedCount} derived`] : []),
     ...(report.actorSummary.length > 0 ? [`actors: ${report.actorSummary.join(", ")}`] : []),
+    report.solver,
   ];
   console.log(
     `\n${c.bold}${c.cyan}▸ ${report.flowName}${c.reset} ${c.dim}(${rel} · ${extras.join(" · ")})${c.reset}`,
