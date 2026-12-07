@@ -87,6 +87,7 @@ export interface TransitionCtx<State, P extends ParamsSchema, A extends ActorsSc
     actors: ResolvedActors<NoInfer<A>>;
     records: ResolvedRecords<NoInfer<R>>;
     actor: ActorKey extends keyof A ? WidenRec<A[ActorKey]["initial"]> : undefined;
+    actorIndex: ActorKey extends keyof A ? number : undefined;
     others: ActorKey extends keyof A ? readonly WidenRec<A[ActorKey]["initial"]>[] : readonly never[];
 }
 export type RecordUpdateSpec<State, P extends ParamsSchema, A extends ActorsSchema, R extends RecordsSchema, D extends DerivedValues, M extends ArgsSchema<R> | undefined, ActorKey extends keyof A | undefined, Rec extends Record<string, PrimitiveValue>> = ({
@@ -96,6 +97,7 @@ export type RecordUpdateSpec<State, P extends ParamsSchema, A extends ActorsSche
 } | {
     where: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey> & {
         record: WidenRec<Rec>;
+        index: number;
     }) => boolean;
     at?: undefined;
     all?: undefined;
@@ -106,6 +108,7 @@ export type RecordUpdateSpec<State, P extends ParamsSchema, A extends ActorsSche
 }) & {
     update: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey> & {
         record: WidenRec<Rec>;
+        index: number;
     }) => WidenRec<Rec>;
 };
 export interface TransitionDef<State, S extends string, P extends ParamsSchema, A extends ActorsSchema, R extends RecordsSchema, D extends DerivedValues, M extends ArgsSchema<R> | undefined = undefined, ActorKey extends keyof A | undefined = undefined> {

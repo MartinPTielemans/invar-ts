@@ -26,23 +26,25 @@ Pick one cohesive stateful boundary (2–8 endpoints/workflows sharing state):
 Read the actual implementation files and translate each handler/service faithfully into `defineFlow(...)`:
 - **Use string `enums` for credential types, roles, and sub-states:** Declare `enums: { CredKind: ["session", "scoped-token"] }`, inline enum args (`args: { cred: ["session", "scoped-token"] as const }`), or string union fields (`stage: "idle" as "idle" | "loaded"`). Z3 prints exact string labels in counterexamples instead of opaque integers.
 - **Use indexed `records` for multi-user / multi-tenant / multi-row tables:** Declare `records: { users: { count: 2, initial: (i) => ({ tenant: i, role: (i === 0 ? "admin" : "member") as "admin" | "member" }) } }`, bound target IDs with `args: { userId: { type: "index", record: "users" } }`, read dynamically with `records.users[args.userId].role`, and update single or bulk rows via `applyRecords`:
-  - Single row: `applyRecords: { users: { at: ({ args }) => args.userId, update: ({ record }) => ({ ...record, ... }) } }`
-  - Bulk filtered / all rows: `applyRecords: { sessions: { where: ({ record, args }) => record.userId === args.userId, update: ({ record }) => ({ ...record, alive: false }) } }` or `{ all: true, update: ... }`.
-  - Unwritten fields (e.g., `users[i].tenant`) are automatically framed as immutable during inductive proofs (`invar-ts >= 0.4.1`).
+  - Single row: `applyRecords: { users: { at: ({ args }) => args.userId, update: ({ record, index }) => ({ ...record, ... }) } }`
+  - Bulk filtered / all rows: `applyRecords: { sessions: { where: ({ record, index, args }) => record.userId === args.userId, update: ({ record }) => ({ ...record, alive: false }) } }` or `{ all: true, update: ... }`.
+  - Unwritten fields (e.g., `users[i].tenant`) are automatically framed as immutable, and integer fields assigned only from bounded literals/index args are automatically range-bounded during inductive proofs (`invar-ts >= 0.4.2`).
+- **Use top-level pure helper functions & `actorIndex`:** Pure top-level functions (`const canAccess = (role, target) => ...`) are automatically inlined in Z3 and JS, and actor transitions expose `actorIndex` alongside `actor` and `others`.
 - **Model non-atomic async splits honestly:** If a handler does `read -> await external/hash/work -> write` without a DB lock, transaction, or conditional `WHERE`, model it as **two separate transitions** on a multi-actor group (`actors: { req: { count: 2, initial: { stage: "idle" as "idle" | "loaded" } } }`).
-- **Model environment semantics symbolically:** If behavior depends on DB collation, isolation level, or config flags (e.g., `dbCaseInsensitive`, `secondaryStorage`, `storeInDb`), declare them as symbolic `params` (`{ type: "bool" }`, `{ enum: ["strict", "legacy"] }`, or `{ min: 1 }`) so Z3 searches all configurations at once.
+- **Model environment semantics symbolically (and prove fixes with `--assume`):** If behavior depends on DB collation, isolation level, or a candidate fix toggle, declare it as a symbolic `param` (`{ type: "bool" }`, `{ enum: ["strict", "legacy"] }`, or `{ min: 1 }`). Run `invar verify model.flow.ts` to catch the bug, then `invar verify model.flow.ts --assume fixEnabled=true` to prove the fix on the exact same file!
 - **State the obvious security/integrity invariants:**
   - *Money:* `paidAmount >= orderTotal`, `captured <= authorized`, `refunded <= captured`.
   - *Auth/RBAC:* `!revoked || !inCache`, `keyScopesWithinLiveRole`, `!banned || liveSessions === 0`, `victimSessionNeverIssuedToAttacker`.
   - *Single-use / quotas:* `redemptions <= 1`, `uses <= maxUses`, `owners >= 1`.
 
 ### Starter Templates (`templates/`)
-Copy and adapt the closest bundled skeleton from `./templates/` (all use `enums` + `records`; for scratch files outside a repo with `invar-ts` installed, import from the installed `dist/index.js` or pass `--no-replay`):
+Copy and adapt the closest bundled skeleton from `./templates/` (all use `enums` + `records`; JS replay automatically resolves `import { defineFlow } from "invar-ts"` even for standalone scratch files outside `node_modules`!):
 1. `templates/auth-strategy-policy.flow.ts` — Credential strategy vs route policy confusion (e.g., scoped token calling an unguarded self-update endpoint).
 2. `templates/lost-update-rmw.flow.ts` — Non-atomic read-modify-write lost update rolling back concurrent password resets or revocations.
 3. `templates/preview-rollback-authz.flow.ts` — Elevated transactional preview mutating a row before row-level permission evaluation.
 4. `templates/checkout-capture-ledger.flow.ts` — Checkout completion vs payment session amount drift and pre-capture approval webhooks.
 5. `templates/revocation-ordering-race.flow.ts` — Two-step revocation ordering (`rotate` vs `deleteAll`) racing concurrent token refresh/mint.
+6. `templates/invite-verification-proof.flow.ts` — Pre-accepted or API-created invitation status mistaken for mailbox ownership proof at sign-up.
 
 ### Step 3 — Run Z3 (`invar_verify`)
 Call the `invar_verify` MCP tool (or `npx invar-ts verify <file.flow.ts> --max-depth 10`; pass `--quiet` for compact output with many lemmas):

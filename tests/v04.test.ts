@@ -209,11 +209,12 @@ describe("invar-ts v0.4 — starter audit templates, differential check, and set
     "preview-rollback-authz.flow.ts",
     "checkout-capture-ledger.flow.ts",
     "revocation-ordering-race.flow.ts",
+    "invite-verification-proof.flow.ts",
   ].map((f) => path.join(templatesDir, f));
 
-  it("verifies all 5 starter audit templates catch their bugs with confirmed JS replay and zero dead transitions", async () => {
+  it("verifies all 6 starter audit templates catch their bugs with confirmed JS replay and zero dead transitions", async () => {
     const reports = await verifyFlowFiles(templateFiles, { maxDepth: 6, replay: true });
-    assert.equal(reports.length, 5);
+    assert.equal(reports.length, 6);
     for (const r of reports) {
       assert.ok(r.reachability.every((x) => x.reachable), `Dead transition in ${r.flowName}`);
       const violated = r.results.filter((x) => x.status === "violated");
@@ -267,6 +268,7 @@ describe("invar-ts v0.4 — starter audit templates, differential check, and set
           "preview-rollback-authz.flow.ts",
           "checkout-capture-ledger.flow.ts",
           "revocation-ordering-race.flow.ts",
+          "invite-verification-proof.flow.ts",
         ]) {
           assert.ok(
             fs.existsSync(path.join(tmp, dir, "skills", "invar-audit", "templates", f)),
@@ -484,5 +486,129 @@ describe("invar-ts v0.4.1 — soundness fixes, bulk applyRecords, immutability f
         }),
       (err: any) => /Unknown option "--verbose"/.test(String(err.stderr)),
     );
+  });
+});
+
+describe("invar-ts v0.4.2 — --assume, index/actorIndex, pure helpers, auto-bounds, and scratch replay", () => {
+  it("supports --assume to prove a single parameterized flow under the fixed config", async () => {
+    const file = path.join(ROOT, "skills", "invar-audit", "templates", "invite-verification-proof.flow.ts");
+    const [buggy] = await verifyFlowFiles([file]);
+    assert.equal(buggy.results[0].status, "violated");
+    assert.equal(buggy.results[0].replay?.status, "confirmed");
+
+    const [fixed] = await verifyFlowFiles([file], { assume: { requireMailboxProof: true } });
+    assert.ok(fixed.results.every((r) => r.status === "proven"));
+    assert.ok(fixed.reachability.every((r) => r.reachable));
+
+    // Also verify CLI --assume flag works end-to-end
+    const out = execFileSync(
+      process.execPath,
+      [path.join(ROOT, "dist", "cli.js"), "verify", file, "--assume", "requireMailboxProof=true", "--quiet"],
+      { encoding: "utf8" },
+    );
+    assert.match(out, /2\/2 invariants proven/);
+  });
+
+  it("exposes index in applyRecords where/update, actorIndex in actor transitions, and inlines pure helpers", async () => {
+    const canEdit = (callerIdx: number, rowIdx: number) => callerIdx === rowIdx;
+    const Flow = defineFlow({
+      name: "IndexAndHelperFlow",
+      states: ["active"] as const,
+      actors: { user: { count: 2, initial: { lastTarget: 0 } } },
+      records: { docs: { count: 2, initial: { ownerEdited: false, tampered: false } } },
+      initial: () => ({ status: "active" as const }),
+      invariants: {
+        noTamper: ({ records }) => records.docs.every((d) => !d.tampered),
+        actorTargetInRange: ({ actors }) => actors.user.every((u) => u.lastTarget >= 0 && u.lastTarget < 2),
+      },
+      transitions: (t) => ({
+        editOwn: t.on({
+          from: ["active"],
+          actor: "user",
+          args: { docId: { type: "index", record: "docs" } },
+          guard: ({ actorIndex, args }) => canEdit(actorIndex, args.docId),
+          applyActor: ({ args }) => ({ lastTarget: args.docId }),
+          applyRecords: {
+            docs: {
+              where: ({ index, args }) => index === args.docId,
+              update: ({ record, actorIndex, index }) => ({
+                ownerEdited: true,
+                tampered: record.tampered || !canEdit(actorIndex, index),
+              }),
+            },
+          },
+        }),
+      }),
+    });
+
+    const inst = Flow.init();
+    assert.equal(Flow.can(inst, "editOwn", { actorIndex: 0, args: { docId: 1 } }), false);
+    const next = Flow.step(inst, "editOwn", { actorIndex: 1, args: { docId: 1 } });
+    assert.equal(next.records.docs[1].ownerEdited, true);
+    assert.equal(next.records.docs[1].tampered, false);
+
+    const src = `
+      import { defineFlow } from "invar-ts";
+      const canEdit = (callerIdx: number, rowIdx: number) => callerIdx === rowIdx;
+      export const IndexAndHelperFlow = defineFlow({
+        name: "IndexAndHelperFlow",
+        states: ["active"],
+        actors: { user: { count: 2, initial: { lastTarget: 0 } } },
+        records: { docs: { count: 2, initial: { ownerEdited: false, tampered: false } } },
+        initial: () => ({ status: "active" as const }),
+        invariants: {
+          noTamper: ({ records }) => records.docs.every((d) => !d.tampered),
+          actorTargetInRange: ({ actors }) => actors.user.every((u) => u.lastTarget >= 0 && u.lastTarget < 2),
+        },
+        transitions: (t) => ({
+          editOwn: t.on({
+            from: ["active"],
+            actor: "user",
+            args: { docId: { type: "index", record: "docs" } },
+            guard: ({ actorIndex, args }) => canEdit(actorIndex, args.docId),
+            applyActor: ({ args }) => ({ lastTarget: args.docId }),
+            applyRecords: {
+              docs: {
+                where: ({ index, args }) => index === args.docId,
+                update: ({ record, actorIndex, index }) => ({
+                  ownerEdited: true,
+                  tampered: record.tampered || !canEdit(actorIndex, index),
+                }),
+              },
+            },
+          }),
+        }),
+      });
+    `;
+    const [report] = await verifyFlowSource(src, "<index-helper>.flow.ts");
+    // Both invariants prove by 1-induction (actorTargetInRange via automatic index-bound inference!)
+    assert.equal(report.results[0].status, "proven");
+    assert.equal(report.results[1].status, "proven");
+    assert.ok(report.reachability.every((r) => r.reachable));
+  });
+
+  it("replays scratch *.flow.ts files importing from \"invar-ts\" outside node_modules", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "invar-scratch-replay-"));
+    const scratchFile = path.join(tmpDir, "scratch.flow.ts");
+    try {
+      fs.writeFileSync(
+        scratchFile,
+        `import { defineFlow } from "invar-ts";
+export const ScratchBug = defineFlow({
+  name: "ScratchBug",
+  states: ["open"],
+  initial: () => ({ status: "open" as const, bad: false }),
+  invariants: { neverBad: ({ s }) => !s.bad },
+  transitions: { trip: { from: ["open"], apply: ({ s }) => ({ ...s, bad: true }) } },
+});
+`,
+        "utf8",
+      );
+      const [report] = await verifyFlowFiles([scratchFile], { replay: true });
+      assert.equal(report.results[0].status, "violated");
+      assert.equal(report.results[0].replay?.status, "confirmed");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { findFastReachableTransitions } from "./fast-reach.js";
 import { parseFlowsFromFile, parseFlowsFromSource, type ParsedFlow, type ParsedInvariant } from "./parser.js";
 import { createSmtEncoder, parseSmtInt, smtAnd, smtInt, smtLit, smtOr, type SmtSnapshotNames } from "./smt.js";
@@ -52,6 +53,7 @@ export interface VerifyOptions {
   checkReachability?: boolean;
   replay?: boolean;
   emitSmtDir?: string;
+  assume?: Record<string, string | number | boolean>;
 }
 export interface ReachabilityResult { transition: string; reachable: boolean; minSteps?: number; }
 export interface FlowVerificationReport {
@@ -165,11 +167,28 @@ export function replayTraceAgainstFlow(
 }
 
 async function tryLoadFlow(filePath: string, flowName: string): Promise<any | null> {
+  const findExport = (mod: any) =>
+    Object.values(mod).find((v: any) => v?.name === flowName && typeof v.stepUnchecked === "function") ?? null;
   try {
-    const mod = await import(pathToFileURL(filePath).href);
-    return Object.values(mod).find((v: any) => v?.name === flowName && typeof v.stepUnchecked === "function") ?? null;
+    return findExport(await import(pathToFileURL(filePath).href));
   } catch {
-    return null;
+    // Scratch *.flow.ts files outside node_modules often import from "invar-ts"; rewrite to local index.js for replay.
+    try {
+      const raw = fs.readFileSync(filePath, "utf8");
+      if (!/["']invar-ts["']/.test(raw)) return null;
+      const here = path.dirname(fileURLToPath(import.meta.url));
+      const indexUrl = pathToFileURL(path.resolve(here, "index.js")).href;
+      const rewritten = raw.replace(/(from\s+)(["'])invar-ts\2/g, `$1${JSON.stringify(indexUrl)}`);
+      const tmpFile = path.join(os.tmpdir(), `invar-replay-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.ts`);
+      fs.writeFileSync(tmpFile, rewritten, "utf8");
+      try {
+        return findExport(await import(pathToFileURL(tmpFile).href));
+      } finally {
+        fs.rmSync(tmpFile, { force: true });
+      }
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -180,18 +199,19 @@ function buildUnrolledSystem(
   prefix: string,
   allowStutter: boolean,
   includeInit = true,
+  assume?: Record<string, string | number | boolean>,
 ) {
   const numActions = enc.actionInstances.length;
   const pNames = enc.paramNames(prefix);
   const snaps: SmtSnapshotNames[] = [];
   const decls: string[] = [...enc.paramDecls(pNames)];
-  const asserts: string[] = [...enc.paramAssertions(pNames)];
+  const asserts: string[] = [...enc.paramAssertions(pNames), ...enc.paramAssumeAssertions(pNames, assume)];
 
   for (let k = 0; k <= depth; k++) {
     const sn = enc.snapshotNames(`${prefix}_${k}`);
     snaps.push(sn);
     decls.push(...enc.snapshotDecls(sn));
-    asserts.push(...enc.domainAssertions(sn), ...enc.immutableAssertions(sn, pNames));
+    asserts.push(...enc.domainAssertions(sn), ...enc.immutableAssertions(sn, pNames), ...enc.inferredBoundAssertions(sn));
   }
   if (includeInit) asserts.push(...enc.initialAssertions(snaps[0], pNames));
 
@@ -238,10 +258,11 @@ export async function verifyFlowSourceWithBackend(
   const checkReachability = options.checkReachability ?? true;
   const shouldReplay = options.replay ?? false;
   const emitSmtDir = options.emitSmtDir;
+  const assume = options.assume;
   if (emitSmtDir) fs.mkdirSync(emitSmtDir, { recursive: true });
   const reports: FlowVerificationReport[] = [];
   for (const flow of parseFlowsFromSource(source, filePath)) {
-    reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir }));
+    reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir, assume }));
   }
   return reports;
 }
@@ -263,13 +284,14 @@ export async function verifyFlowFiles(
   const checkReachability = options.checkReachability ?? true;
   const shouldReplay = options.replay ?? true;
   const emitSmtDir = options.emitSmtDir;
+  const assume = options.assume;
   if (emitSmtDir) fs.mkdirSync(emitSmtDir, { recursive: true });
 
   const backend = getSolverBackend();
   const reports: FlowVerificationReport[] = [];
   for (const filePath of filePaths) {
     for (const flow of parseFlowsFromFile(filePath)) {
-      reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir }));
+      reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir, assume }));
     }
   }
   return reports;
@@ -278,9 +300,9 @@ export async function verifyFlowFiles(
 async function verifySingleFlow(
   backend: SmtSolverBackend,
   flow: ParsedFlow,
-  opts: { maxDepth: number; kInduction: number; checkReachability: boolean; shouldReplay: boolean; emitSmtDir?: string },
+  opts: { maxDepth: number; kInduction: number; checkReachability: boolean; shouldReplay: boolean; emitSmtDir?: string; assume?: Record<string, string | number | boolean> },
 ): Promise<FlowVerificationReport> {
-  const { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir } = opts;
+  const { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir, assume } = opts;
   const flowStart = performance.now();
   const enc = createSmtEncoder(flow);
   const smtFiles: string[] = [];
@@ -288,16 +310,20 @@ async function verifySingleFlow(
   const pNames = enc.paramNames("v");
   const pre = enc.snapshotNames("pre");
   const post = enc.snapshotNames("post");
+  const assumeAsserts = enc.paramAssumeAssertions(pNames, assume);
   const sharedPreamble = [
     ...enc.paramDecls(pNames),
     ...enc.snapshotDecls(pre),
     ...enc.snapshotDecls(post),
     ...[
       ...enc.paramAssertions(pNames),
+      ...assumeAsserts,
       ...enc.domainAssertions(pre),
       ...enc.immutableAssertions(pre, pNames),
+      ...enc.inferredBoundAssertions(pre),
       ...enc.domainAssertions(post),
       ...enc.immutableAssertions(post, pNames),
+      ...enc.inferredBoundAssertions(post),
     ].map((a) => `(assert ${a})`),
   ];
 
@@ -433,7 +459,7 @@ async function verifySingleFlow(
 
     const findCounterexample = async (inv: ParsedInvariant) => {
       for (let depth = 1; depth <= maxDepth; depth++) {
-        const u = buildUnrolledSystem(enc, depth, `b${depth}`, false);
+        const u = buildUnrolledSystem(enc, depth, `b${depth}`, false, true, assume);
         const [res] = await backend.runBatch([], [{
           decls: u.decls,
           assertions: [...u.asserts, `(not ${enc.invariantExpr(inv, u.snaps[depth], u.pNames)})`],
@@ -466,7 +492,7 @@ async function verifySingleFlow(
       if (limit < 2) return null;
       const assumed = [...provenInvs, inv];
       for (let k = 2; k <= limit; k++) {
-        const u = buildUnrolledSystem(enc, k, `k${k}`, false, false);
+        const u = buildUnrolledSystem(enc, k, `k${k}`, false, false, assume);
         const hyp = Array.from({ length: k }, (_, step) =>
           assumed.map((a) => enc.invariantExpr(a, u.snaps[step], u.pNames)),
         ).flat();
@@ -538,7 +564,7 @@ async function verifySingleFlow(
   // Two-tier anti-vacuity reachability: ~0.08ms BFS first, Z3 stutter fallback only for unreached
   const reachability: ReachabilityResult[] = flow.transitions.map((t) => ({ transition: t.name, reachable: false }));
   if (checkReachability && flow.transitions.length > 0) {
-    const fast = findFastReachableTransitions(flow, enc.actionInstances, maxDepth);
+    const fast = findFastReachableTransitions(flow, enc.actionInstances, maxDepth, 128, assume);
     const unreached: number[] = [];
     flow.transitions.forEach((t, i) => {
       const steps = fast.get(t.name);
@@ -547,7 +573,7 @@ async function verifySingleFlow(
     });
 
     if (unreached.length > 0) {
-      const u = buildUnrolledSystem(enc, maxDepth, "r", true);
+      const u = buildUnrolledSystem(enc, maxDepth, "r", true, true, assume);
       const preamble = [...u.decls, ...u.asserts.map((a) => `(assert ${a})`)];
       const queries = unreached.map((tIdx) => {
         const name = flow.transitions[tIdx].name;

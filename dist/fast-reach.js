@@ -36,19 +36,51 @@ function evalExpr(expr, env) {
         if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression) && inner.expression.name.text === "filter") {
             const cb = unwrap(inner.arguments[0]);
             const v = cb.parameters[0].name.getText();
+            const idxName = cb.parameters[1]?.name.getText();
             const pred = arrowBody(cb);
-            return resolveCollection(inner.expression.expression, env).filter((item) => Boolean(evalExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [v]: item } }))).length;
+            return resolveCollection(inner.expression.expression, env).filter((item, i) => Boolean(evalExpr(pred, {
+                ...env,
+                actorLocals: { ...env.actorLocals, [v]: item },
+                ...(idxName ? { scalarLocals: { ...env.scalarLocals, [idxName]: i } } : {}),
+            }))).length;
         }
         return resolveCollection(inner, env).length;
+    }
+    if (ts.isCallExpression(e) && ts.isIdentifier(unwrap(e.expression))) {
+        const fnName = unwrap(e.expression).text;
+        const helper = env.helpers?.[fnName];
+        if (helper) {
+            const callScalars = {};
+            for (let i = 0; i < helper.params.length; i++) {
+                callScalars[helper.params[i]] = evalExpr(e.arguments[i], env);
+            }
+            const hEnv = withLocals(helper.fnBody.locals, {
+                bindings: {},
+                s: env.s,
+                p: env.p,
+                d: env.d,
+                actors: env.actors,
+                records: env.records,
+                consts: env.consts,
+                helpers: env.helpers,
+                scalarLocals: callScalars,
+            });
+            return evalExpr(helper.fnBody.returnExpr, hEnv);
+        }
     }
     if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
         const m = e.expression.name.text;
         if (m === "some" || m === "every") {
             const cb = unwrap(e.arguments[0]);
             const v = cb.parameters[0].name.getText();
+            const idxName = cb.parameters[1]?.name.getText();
             const pred = arrowBody(cb);
             const list = resolveCollection(e.expression.expression, env);
-            const check = (item) => Boolean(evalExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [v]: item } }));
+            const check = (item, i) => Boolean(evalExpr(pred, {
+                ...env,
+                actorLocals: { ...env.actorLocals, [v]: item },
+                ...(idxName ? { scalarLocals: { ...env.scalarLocals, [idxName]: i } } : {}),
+            }));
             return m === "some" ? list.some(check) : list.every(check);
         }
         if (m === "reduce") {
@@ -81,6 +113,10 @@ function evalExpr(expr, env) {
     }
     if (ts.isIdentifier(e) && env.scalarLocals && e.text in env.scalarLocals)
         return env.scalarLocals[e.text];
+    if (ts.isIdentifier(e) && env.bindings.index === e.text && env.currentRecordIndex !== undefined)
+        return env.currentRecordIndex;
+    if (ts.isIdentifier(e) && env.bindings.actorIndex === e.text && env.actorIndex !== undefined)
+        return env.actorIndex;
     if (ts.isIdentifier(e) && env.consts && e.text in env.consts)
         return env.consts[e.text];
     if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(unwrap(e.expression))) {
@@ -156,10 +192,18 @@ function sampleArgs(t, recordCounts) {
     return combos;
 }
 /** Sound ~0.1ms concrete BFS reachability witness search; misses fall back to Z3. */
-export function findFastReachableTransitions(flow, actionInstances, maxDepth, maxStates = 128) {
+export function findFastReachableTransitions(flow, actionInstances, maxDepth, maxStates = 128, assume) {
     const reached = new Map();
     const recordCounts = new Map(flow.records.map((r) => [r.name, r.count]));
     const p = Object.fromEntries(flow.params.map((param) => {
+        if (assume && param.name in assume) {
+            const raw = assume[param.name];
+            if (param.kind === "bool")
+                return [param.name, typeof raw === "boolean" ? raw : raw === "true"];
+            if (param.kind === "enum")
+                return [param.name, String(raw)];
+            return [param.name, Number(raw)];
+        }
         if (param.kind === "bool")
             return [param.name, true];
         if (param.kind === "enum")
@@ -171,7 +215,7 @@ export function findFastReachableTransitions(flow, actionInstances, maxDepth, ma
     const initS = {};
     for (const f of flow.fields) {
         initS[f.name] = f.initialExpr
-            ? evalExpr(f.initialExpr, { bindings: { p: flow.initialParamName ?? "p" }, s: initS, p, d: {}, actors: {}, records: {}, consts: flow.consts })
+            ? evalExpr(f.initialExpr, { bindings: { p: flow.initialParamName ?? "p" }, s: initS, p, d: {}, actors: {}, records: {}, consts: flow.consts, helpers: flow.helpers })
             : f.initialLiteral;
     }
     const initActors = Object.fromEntries(flow.actors.map((g) => [g.name, Array.from({ length: g.count }, () => Object.fromEntries(g.fields.map((f) => [f.name, f.initialLiteral])))]));
@@ -186,6 +230,7 @@ export function findFastReachableTransitions(flow, actionInstances, maxDepth, ma
                 actors: initActors,
                 records: {},
                 consts: flow.consts,
+                helpers: flow.helpers,
                 ...(r.indexParamName ? { scalarLocals: { [r.indexParamName]: idx } } : {}),
             };
             const rowEnv = withLocals(r.initialLocals, baseEnv);
@@ -209,14 +254,14 @@ export function findFastReachableTransitions(flow, actionInstances, maxDepth, ma
             const records = snap.records ?? {};
             const d = {};
             for (const der of flow.derived) {
-                d[der.name] = evalExpr(der.fnBody.returnExpr, withLocals(der.fnBody.locals, { bindings: der.bindings, s: snap.s, p, d, actors, records, consts: flow.consts }));
+                d[der.name] = evalExpr(der.fnBody.returnExpr, withLocals(der.fnBody.locals, { bindings: der.bindings, s: snap.s, p, d, actors, records, consts: flow.consts, helpers: flow.helpers }));
             }
             for (const { t, actorIndex } of actionInstances) {
                 if (!t.from.includes(String(snap.s.status)))
                     continue;
                 for (const args of argCache.get(t.name) ?? [{}]) {
                     const mkEnv = (bindings) => ({
-                        bindings, s: snap.s, p, d, actors, records, args, actorGroup: t.actorGroup, actorIndex, consts: flow.consts,
+                        bindings, s: snap.s, p, d, actors, records, args, actorGroup: t.actorGroup, actorIndex, consts: flow.consts, helpers: flow.helpers,
                     });
                     if (t.guard && !evalExpr(t.guard.fnBody.returnExpr, withLocals(t.guard.fnBody.locals, mkEnv(t.guard.bindings))))
                         continue;
@@ -267,7 +312,7 @@ export function findFastReachableTransitions(flow, actionInstances, maxDepth, ma
                             const { name: rName, mode, idx } = target;
                             const spec = t.applyRecords[rName];
                             const applyRow = (rowIdx) => {
-                                const ruEnv = withLocals(spec.update.locals, { ...mkEnv(spec.update.bindings), currentRecord: records[rName][rowIdx] });
+                                const ruEnv = withLocals(spec.update.locals, { ...mkEnv(spec.update.bindings), currentRecord: records[rName][rowIdx], currentRecordIndex: rowIdx });
                                 const updated = { ...nextRecords[rName][rowIdx] };
                                 for (const [k, expr] of Object.entries(spec.update.updates))
                                     updated[k] = evalExpr(expr, ruEnv);
@@ -279,7 +324,7 @@ export function findFastReachableTransitions(flow, actionInstances, maxDepth, ma
                             }
                             else if (mode === "where") {
                                 for (let rowIdx = 0; rowIdx < records[rName].length; rowIdx++) {
-                                    const wEnv = withLocals(spec.where.fnBody.locals, { ...mkEnv(spec.where.bindings), currentRecord: records[rName][rowIdx] });
+                                    const wEnv = withLocals(spec.where.fnBody.locals, { ...mkEnv(spec.where.bindings), currentRecord: records[rName][rowIdx], currentRecordIndex: rowIdx });
                                     if (evalExpr(spec.where.fnBody.returnExpr, wEnv))
                                         applyRow(rowIdx);
                                 }

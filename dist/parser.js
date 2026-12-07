@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as ts from "typescript";
-const CTX_KEYS = new Set(["s", "args", "p", "d", "actor", "others", "actors", "records", "record"]);
+const CTX_KEYS = new Set(["s", "args", "p", "d", "actor", "actorIndex", "others", "actors", "records", "record", "index"]);
 export function unwrap(expr) {
     let cur = expr;
     while (ts.isAsExpression(cur) ||
@@ -104,11 +104,11 @@ function parseUpdateBody(expr, selfBinding, expectedKey, label) {
     }
     throw new Error(`Unsupported return expression in ${label}: ${e.getText()}. Return an object literal, "${selfBinding ?? expectedKey}", or a conditional ternary.`);
 }
-function parseFnBody(fn, sf) {
-    if (!ts.isBlock(fn.body))
-        return { locals: [], returnExpr: unwrap(fn.body) };
+function parseFnBlockBody(body, sf, label) {
+    if (!ts.isBlock(body))
+        return { locals: [], returnExpr: unwrap(body) };
     const locals = [];
-    for (const stmt of fn.body.statements) {
+    for (const stmt of body.statements) {
         if (ts.isVariableStatement(stmt)) {
             for (const d of stmt.declarationList.declarations) {
                 if (!ts.isIdentifier(d.name) || !d.initializer)
@@ -123,7 +123,10 @@ function parseFnBody(fn, sf) {
             throw new Error(`Unsupported statement in proof block: ${stmt.getText(sf)}`);
         }
     }
-    throw new Error(`Missing return in proof block: ${fn.getText(sf)}`);
+    throw new Error(`Missing return in proof block: ${label}`);
+}
+function parseFnBody(fn, sf) {
+    return parseFnBlockBody(fn.body, sf, fn.getText(sf));
 }
 function parseLit(expr) {
     const e = unwrap(expr);
@@ -349,14 +352,43 @@ function finalizeEnumFieldValues(field, explicitValues, assignedExprs, namedEnum
 export function parseFlowsFromSource(sourceText, filePath) {
     const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
     const consts = {};
+    const helpers = {};
     for (const stmt of sf.statements) {
         if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
             for (const decl of stmt.declarationList.declarations) {
                 if (ts.isIdentifier(decl.name) && decl.initializer) {
                     const lit = tryLit(decl.initializer);
-                    if (lit !== undefined)
+                    if (lit !== undefined) {
                         consts[decl.name.text] = lit;
+                    }
+                    else {
+                        const init = unwrap(decl.initializer);
+                        if (ts.isArrowFunction(init) && init.parameters.every((p) => ts.isIdentifier(p.name))) {
+                            try {
+                                helpers[decl.name.text] = {
+                                    name: decl.name.text,
+                                    params: init.parameters.map((p) => p.name.text),
+                                    fnBody: parseFnBody(init, sf),
+                                };
+                            }
+                            catch {
+                                // Non-pure helper arrow function (not usable in proof expressions)
+                            }
+                        }
+                    }
                 }
+            }
+        }
+        else if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body && stmt.parameters.every((p) => ts.isIdentifier(p.name))) {
+            try {
+                helpers[stmt.name.text] = {
+                    name: stmt.name.text,
+                    params: stmt.parameters.map((p) => p.name.text),
+                    fnBody: parseFnBlockBody(stmt.body, sf, stmt.name.text),
+                };
+            }
+            catch {
+                // Non-pure function declaration
             }
         }
     }
@@ -368,7 +400,7 @@ export function parseFlowsFromSource(sourceText, filePath) {
                 const exportName = ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)
                     ? node.parent.name.text
                     : undefined;
-                flows.push(parseFlowObj(arg, filePath, sf, consts, exportName));
+                flows.push(parseFlowObj(arg, filePath, sf, consts, helpers, exportName));
             }
         }
         ts.forEachChild(node, visit);
@@ -379,7 +411,7 @@ export function parseFlowsFromSource(sourceText, filePath) {
 export function parseFlowsFromFile(filePath) {
     return parseFlowsFromSource(fs.readFileSync(filePath, "utf8"), filePath);
 }
-function parseFlowObj(obj, filePath, sf, consts, exportName) {
+function parseFlowObj(obj, filePath, sf, consts, helpers, exportName) {
     const props = objProps(obj, "defineFlow(...)");
     const name = props.get("name") ? String(parseLit(props.get("name"))) : "UnnamedFlow";
     const states = asArr(props.get("states"), `[${name}].states`).elements.map((e) => String(parseLit(e)));
@@ -629,6 +661,7 @@ function parseFlowObj(obj, filePath, sf, consts, exportName) {
         states,
         enums,
         consts,
+        helpers,
         params,
         actors,
         records,

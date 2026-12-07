@@ -32,10 +32,17 @@ export interface CtxBindings {
     p?: string;
     d?: string;
     actor?: string;
+    actorIndex?: string;
     others?: string;
     actors?: string;
     records?: string;
     record?: string;
+    index?: string;
+}
+export interface ParsedHelper {
+    name: string;
+    params: string[];
+    fnBody: ParsedFnBody;
 }
 export interface LocalBinding {
     name: string;
@@ -115,6 +122,7 @@ export interface ParsedFlow {
     states: string[];
     enums: Record<string, string[]>;
     consts: Record<string, string | number | boolean>;
+    helpers: Record<string, ParsedHelper>;
     params: ParamDef[];
     actors: ActorGroupSpec[];
     records: RecordGroupSpec[];

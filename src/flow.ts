@@ -110,6 +110,7 @@ export interface TransitionCtx<
   actors: ResolvedActors<NoInfer<A>>;
   records: ResolvedRecords<NoInfer<R>>;
   actor: ActorKey extends keyof A ? WidenRec<A[ActorKey]["initial"]> : undefined;
+  actorIndex: ActorKey extends keyof A ? number : undefined;
   others: ActorKey extends keyof A ? readonly WidenRec<A[ActorKey]["initial"]>[] : readonly never[];
 }
 export type RecordUpdateSpec<
@@ -123,10 +124,10 @@ export type RecordUpdateSpec<
   Rec extends Record<string, PrimitiveValue>,
 > = (
   | { at: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey>) => number; where?: undefined; all?: undefined }
-  | { where: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey> & { record: WidenRec<Rec> }) => boolean; at?: undefined; all?: undefined }
+  | { where: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey> & { record: WidenRec<Rec>; index: number }) => boolean; at?: undefined; all?: undefined }
   | { all: true; at?: undefined; where?: undefined }
 ) & {
-  update: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey> & { record: WidenRec<Rec> }) => WidenRec<Rec>;
+  update: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey> & { record: WidenRec<Rec>; index: number }) => WidenRec<Rec>;
 };
 export interface TransitionDef<
   State,
@@ -338,6 +339,7 @@ export function defineFlow<
       actors: inst.actors,
       records: (inst.records ?? {}) as ResolvedRecords<NoInfer<R>>,
       actor: (list ? list[idx] : undefined) as any,
+      actorIndex: (list ? idx : undefined) as any,
       others: (list ? list.filter((_, i) => i !== idx) : []) as any,
     };
   }
@@ -394,13 +396,15 @@ export function defineFlow<
     for (const target of recordTargets) {
       const { key, mode, idx, spec } = target;
       if (mode === "all") {
-        nextRecords[key] = recs[key].map((item) => ({ ...spec.update({ ...ctx, record: item }) }));
+        nextRecords[key] = recs[key].map((item, rowIdx) => ({ ...spec.update({ ...ctx, record: item, index: rowIdx }) }));
       } else if (mode === "where") {
-        nextRecords[key] = recs[key].map((item) =>
-          spec.where({ ...ctx, record: item }) ? { ...spec.update({ ...ctx, record: item }) } : item,
+        nextRecords[key] = recs[key].map((item, rowIdx) =>
+          spec.where({ ...ctx, record: item, index: rowIdx })
+            ? { ...spec.update({ ...ctx, record: item, index: rowIdx }) }
+            : item,
         );
       } else {
-        const updated = spec.update({ ...ctx, record: recs[key][idx!] });
+        const updated = spec.update({ ...ctx, record: recs[key][idx!], index: idx! });
         nextRecords[key] = recs[key].map((item, i) => (i === idx ? { ...updated } : item));
       }
     }

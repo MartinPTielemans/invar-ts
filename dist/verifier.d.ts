@@ -45,6 +45,7 @@ export interface VerifyOptions {
     checkReachability?: boolean;
     replay?: boolean;
     emitSmtDir?: string;
+    assume?: Record<string, string | number | boolean>;
 }
 export interface ReachabilityResult {
     transition: string;

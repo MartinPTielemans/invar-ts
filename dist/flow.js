@@ -99,6 +99,7 @@ export function defineFlow(config) {
             actors: inst.actors,
             records: (inst.records ?? {}),
             actor: (list ? list[idx] : undefined),
+            actorIndex: (list ? idx : undefined),
             others: (list ? list.filter((_, i) => i !== idx) : []),
         };
     }
@@ -158,13 +159,15 @@ export function defineFlow(config) {
         for (const target of recordTargets) {
             const { key, mode, idx, spec } = target;
             if (mode === "all") {
-                nextRecords[key] = recs[key].map((item) => ({ ...spec.update({ ...ctx, record: item }) }));
+                nextRecords[key] = recs[key].map((item, rowIdx) => ({ ...spec.update({ ...ctx, record: item, index: rowIdx }) }));
             }
             else if (mode === "where") {
-                nextRecords[key] = recs[key].map((item) => spec.where({ ...ctx, record: item }) ? { ...spec.update({ ...ctx, record: item }) } : item);
+                nextRecords[key] = recs[key].map((item, rowIdx) => spec.where({ ...ctx, record: item, index: rowIdx })
+                    ? { ...spec.update({ ...ctx, record: item, index: rowIdx }) }
+                    : item);
             }
             else {
-                const updated = spec.update({ ...ctx, record: recs[key][idx] });
+                const updated = spec.update({ ...ctx, record: recs[key][idx], index: idx });
                 nextRecords[key] = recs[key].map((item, i) => (i === idx ? { ...updated } : item));
             }
         }

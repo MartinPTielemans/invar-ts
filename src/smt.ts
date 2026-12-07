@@ -25,8 +25,10 @@ interface SmtEnv {
   actorGroup?: string;
   actorIndex?: number;
   currentRecord?: Record<string, string>;
+  currentRecordIndex?: number;
   actorLocals?: Record<string, Record<string, string>>;
   scalarLocals?: Record<string, string>;
+  helperDepth?: number;
 }
 
 const BIN_OPS: Partial<Record<ts.SyntaxKind, (l: string, r: string) => string>> = {
@@ -105,6 +107,34 @@ export function createSmtEncoder(flow: ParsedFlow) {
 
   const paramDecls = (pNames: Record<string, string>) =>
     flow.params.map((p) => `(declare-const ${pNames[p.name]} ${p.kind === "bool" ? "Bool" : "Int"})`);
+
+  const paramAssumeAssertions = (
+    pNames: Record<string, string>,
+    assume?: Record<string, string | number | boolean>,
+  ): string[] => {
+    if (!assume) return [];
+    const out: string[] = [];
+    for (const [k, rawVal] of Object.entries(assume)) {
+      const p = flow.params.find((x) => x.name === k);
+      if (!p) throw new Error(`Unknown param "${k}" in --assume (available: ${flow.params.map((x) => x.name).join(", ") || "none"})`);
+      if (p.kind === "bool") {
+        const b = typeof rawVal === "boolean" ? rawVal : rawVal === "true" ? true : rawVal === "false" ? false : undefined;
+        if (b === undefined) throw new Error(`Invalid bool value "${rawVal}" for --assume ${k}`);
+        out.push(`(= ${pNames[k]} ${smtBool(b)})`);
+      } else if (p.kind === "enum") {
+        const s = String(rawVal);
+        if (p.enumValues && !p.enumValues.includes(s)) {
+          throw new Error(`Invalid enum value "${s}" for --assume ${k} (allowed: ${p.enumValues.join(", ")})`);
+        }
+        out.push(`(= ${pNames[k]} ${smtInt(internSymbol(s))})`);
+      } else {
+        const n = Number(rawVal);
+        if (!Number.isInteger(n)) throw new Error(`Invalid integer value "${rawVal}" for --assume ${k}`);
+        out.push(`(= ${pNames[k]} ${smtInt(n)})`);
+      }
+    }
+    return out;
+  };
 
   const paramAssertions = (pNames: Record<string, string>) =>
     flow.params.flatMap((p) => {
@@ -245,13 +275,47 @@ export function createSmtEncoder(flow: ParsedFlow) {
       if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression) && inner.expression.name.text === "filter") {
         const cb = unwrap(inner.arguments[0]) as ts.ArrowFunction;
         const vName = cb.parameters[0].name.getText();
+        const idxName = cb.parameters[1]?.name.getText();
         const pred = arrowBody(cb);
         const terms = resolveCollection(inner.expression.expression, env).map(
-          (item) => `(ite ${compileExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [vName]: item } })} 1 0)`,
+          (item, i) =>
+            `(ite ${compileExpr(pred, {
+              ...env,
+              actorLocals: { ...env.actorLocals, [vName]: item },
+              ...(idxName ? { scalarLocals: { ...env.scalarLocals, [idxName]: smtInt(i) } } : {}),
+            })} 1 0)`,
         );
         return terms.length === 0 ? "0" : terms.length === 1 ? terms[0] : `(+ ${terms.join(" ")})`;
       }
       return smtInt(resolveCollection(inner, env).length);
+    }
+
+    if (ts.isCallExpression(e) && ts.isIdentifier(unwrap(e.expression))) {
+      const fnName = (unwrap(e.expression) as ts.Identifier).text;
+      const helper = flow.helpers[fnName];
+      if (helper) {
+        const depth = env.helperDepth ?? 0;
+        if (depth >= 8) throw new Error(`Helper recursion limit exceeded in "${fnName}"`);
+        if (e.arguments.length !== helper.params.length) {
+          throw new Error(`Helper "${fnName}" expects ${helper.params.length} args, got ${e.arguments.length}`);
+        }
+        const pairs: Array<[string, string]> = [];
+        const callScalars: Record<string, string> = {};
+        for (let i = 0; i < helper.params.length; i++) {
+          const sym = `__hp_${fnName}_${depth}_${i}`;
+          pairs.push([sym, compileExpr(e.arguments[i], env)]);
+          callScalars[helper.params[i]] = sym;
+        }
+        const helperEnv: SmtEnv = {
+          bindings: {},
+          snap: env.snap,
+          pNames: env.pNames,
+          scalarLocals: callScalars,
+          helperDepth: depth + 1,
+        };
+        const bodySmt = wrapLocals(helper.fnBody.locals, helperEnv, (he) => compileExpr(helper.fnBody.returnExpr, he));
+        return pairs.reduceRight((acc, [sym, v]) => `(let ((${sym} ${v})) ${acc})`, bodySmt);
+      }
     }
 
     if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
@@ -259,9 +323,14 @@ export function createSmtEncoder(flow: ParsedFlow) {
       if (m === "some" || m === "every") {
         const cb = unwrap(e.arguments[0]) as ts.ArrowFunction;
         const vName = cb.parameters[0].name.getText();
+        const idxName = cb.parameters[1]?.name.getText();
         const pred = arrowBody(cb);
-        const clauses = resolveCollection(e.expression.expression, env).map((item) =>
-          compileExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [vName]: item } }),
+        const clauses = resolveCollection(e.expression.expression, env).map((item, i) =>
+          compileExpr(pred, {
+            ...env,
+            actorLocals: { ...env.actorLocals, [vName]: item },
+            ...(idxName ? { scalarLocals: { ...env.scalarLocals, [idxName]: smtInt(i) } } : {}),
+          }),
         );
         return m === "some" ? smtOr(clauses) : smtAnd(clauses);
       }
@@ -311,6 +380,8 @@ export function createSmtEncoder(flow: ParsedFlow) {
 
     if (ts.isIdentifier(e)) {
       if (env.scalarLocals && e.text in env.scalarLocals) return env.scalarLocals[e.text];
+      if (env.bindings.index === e.text && env.currentRecordIndex !== undefined) return smtInt(env.currentRecordIndex);
+      if (env.bindings.actorIndex === e.text && env.actorIndex !== undefined) return smtInt(env.actorIndex);
       if (e.text in flow.consts) {
         const cv = flow.consts[e.text];
         if (typeof cv === "boolean") return smtBool(cv);
@@ -415,6 +486,174 @@ export function createSmtEncoder(flow: ParsedFlow) {
     ];
   }
 
+  // Static sound interval inference for int fields whose initial value and every transition write
+  // come solely from bounded literals, constants, index args, or bounded int args/params.
+  type Interval = [number, number];
+  const joinInterval = (a: Interval | null, b: Interval | null): Interval | null =>
+    a && b ? [Math.min(a[0], b[0]), Math.max(a[1], b[1])] : null;
+
+  function exprInterval(
+    expr: ts.Expression,
+    ctx: { bindings: CtxBindings; args: ParsedTransition["args"]; selfObj?: string; selfField?: string; indexRange?: Interval; actorIndexRange?: Interval },
+  ): Interval | null {
+    const e = unwrap(expr);
+    if (ts.isNumericLiteral(e)) { const n = Number(e.text); return [n, n]; }
+    if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(e.operand)) {
+      const n = -Number(e.operand.text); return [n, n];
+    }
+    if (ts.isIdentifier(e)) {
+      if (e.text in flow.consts && typeof flow.consts[e.text] === "number") {
+        const n = flow.consts[e.text] as number; return [n, n];
+      }
+      if (ctx.bindings.index === e.text && ctx.indexRange) return ctx.indexRange;
+      if (ctx.bindings.actorIndex === e.text && ctx.actorIndexRange) return ctx.actorIndexRange;
+      return null;
+    }
+    if (ts.isConditionalExpression(e)) {
+      return joinInterval(exprInterval(e.whenTrue, ctx), exprInterval(e.whenFalse, ctx));
+    }
+    if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(unwrap(e.expression))) {
+      const root = (unwrap(e.expression) as ts.Identifier).text;
+      const prop = e.name.text;
+      if (root === ctx.bindings.args) {
+        const a = ctx.args.find((x) => x.name === prop);
+        if (!a) return null;
+        if (a.kind === "index") {
+          const cnt = recordCountMap.get(a.record!);
+          return cnt !== undefined && cnt > 0 ? [0, cnt - 1] : null;
+        }
+        if (a.kind === "int" && a.min !== undefined && a.max !== undefined) return [a.min, a.max];
+        return null;
+      }
+      if (root === ctx.bindings.p) {
+        const p = flow.params.find((x) => x.name === prop);
+        if (p && p.kind === "int" && p.min !== undefined && p.max !== undefined) return [p.min, p.max];
+        return null;
+      }
+      // Self-read (e.g. `cond ? args.id : record.creator`) preserves the existing interval
+      if (ctx.selfObj && root === ctx.selfObj && prop === ctx.selfField) return [Infinity, -Infinity];
+    }
+    return null;
+  }
+
+  function mergeFieldWrites(
+    initInterval: Interval | null,
+    writes: Array<{ expr: ts.Expression; bindings: CtxBindings; args: ParsedTransition["args"]; selfObj?: string; selfField?: string; indexRange?: Interval; actorIndexRange?: Interval }>,
+  ): Interval | null {
+    if (!initInterval) return null;
+    let [lo, hi] = initInterval;
+    for (const w of writes) {
+      const iv = exprInterval(w.expr, w);
+      if (!iv) return null;
+      if (iv[0] <= iv[1]) {
+        lo = Math.min(lo, iv[0]);
+        hi = Math.max(hi, iv[1]);
+      }
+    }
+    return [lo, hi];
+  }
+
+  const stateFieldBounds = new Map<string, Interval>();
+  for (const f of flow.fields) {
+    if (f.kind !== "int" || !writtenStateFields.has(f.name)) continue;
+    const initIv: Interval | null = typeof f.initialLiteral === "number"
+      ? [f.initialLiteral, f.initialLiteral]
+      : f.initialExpr
+        ? exprInterval(f.initialExpr, { bindings: { p: flow.initialParamName ?? "p" }, args: [] })
+        : null;
+    const writes = flow.transitions
+      .filter((t) => f.name in t.apply.updates)
+      .map((t) => ({
+        expr: t.apply.updates[f.name],
+        bindings: t.apply.bindings,
+        args: t.args,
+        selfObj: t.apply.bindings.s,
+        selfField: f.name,
+        actorIndexRange: t.actorGroup ? ([0, (flow.actors.find((a) => a.name === t.actorGroup)?.count ?? 1) - 1] as Interval) : undefined,
+      }));
+    const b = mergeFieldWrites(initIv, writes);
+    if (b) stateFieldBounds.set(f.name, b);
+  }
+
+  const actorFieldBounds = new Map<string, Map<string, Interval>>();
+  for (const g of flow.actors) {
+    const m = new Map<string, Interval>();
+    for (const f of g.fields) {
+      if (f.kind !== "int" || !writtenActorFields.get(g.name)?.has(f.name)) continue;
+      const initIv: Interval | null = typeof f.initialLiteral === "number" ? [f.initialLiteral, f.initialLiteral] : null;
+      const writes = flow.transitions
+        .filter((t) => t.actorGroup === g.name && t.applyActor && f.name in t.applyActor.updates)
+        .map((t) => ({
+          expr: t.applyActor!.updates[f.name],
+          bindings: t.applyActor!.bindings,
+          args: t.args,
+          selfObj: t.applyActor!.bindings.actor,
+          selfField: f.name,
+          actorIndexRange: [0, g.count - 1] as Interval,
+        }));
+      const b = mergeFieldWrites(initIv, writes);
+      if (b) m.set(f.name, b);
+    }
+    actorFieldBounds.set(g.name, m);
+  }
+
+  const recordFieldBounds = new Map<string, Map<string, Interval>>();
+  for (const r of flow.records) {
+    const m = new Map<string, Interval>();
+    for (const f of r.fields) {
+      if (f.kind !== "int" || !writtenRecordFields.get(r.name)?.has(f.name)) continue;
+      const initIv: Interval | null = typeof f.initialLiteral === "number"
+        ? [f.initialLiteral, f.initialLiteral]
+        : f.initialExpr
+          ? exprInterval(f.initialExpr, {
+              bindings: r.indexParamName ? { index: r.indexParamName } : {},
+              args: [],
+              indexRange: [0, r.count - 1],
+            })
+          : null;
+      const writes = flow.transitions
+        .filter((t) => t.applyRecords?.[r.name] && f.name in t.applyRecords[r.name].update.updates)
+        .map((t) => ({
+          expr: t.applyRecords![r.name].update.updates[f.name],
+          bindings: t.applyRecords![r.name].update.bindings,
+          args: t.args,
+          selfObj: t.applyRecords![r.name].update.bindings.record,
+          selfField: f.name,
+          indexRange: [0, r.count - 1] as Interval,
+          actorIndexRange: t.actorGroup ? ([0, (flow.actors.find((a) => a.name === t.actorGroup)?.count ?? 1) - 1] as Interval) : undefined,
+        }));
+      const b = mergeFieldWrites(initIv, writes);
+      if (b) m.set(f.name, b);
+    }
+    recordFieldBounds.set(r.name, m);
+  }
+
+  function inferredBoundAssertions(snap: SmtSnapshotNames): string[] {
+    const out: string[] = [];
+    for (const [fName, [lo, hi]] of stateFieldBounds) {
+      out.push(`(>= ${snap.s[fName]} ${smtInt(lo)})`, `(<= ${snap.s[fName]} ${smtInt(hi)})`);
+    }
+    for (const g of flow.actors) {
+      const m = actorFieldBounds.get(g.name);
+      if (!m || m.size === 0) continue;
+      for (const av of snap.actors[g.name]) {
+        for (const [fName, [lo, hi]] of m) {
+          out.push(`(>= ${av[fName]} ${smtInt(lo)})`, `(<= ${av[fName]} ${smtInt(hi)})`);
+        }
+      }
+    }
+    for (const r of flow.records) {
+      const m = recordFieldBounds.get(r.name);
+      if (!m || m.size === 0) continue;
+      for (const rv of snap.records[r.name]) {
+        for (const [fName, [lo, hi]] of m) {
+          out.push(`(>= ${rv[fName]} ${smtInt(lo)})`, `(<= ${rv[fName]} ${smtInt(hi)})`);
+        }
+      }
+    }
+    return out;
+  }
+
   function immutableAssertions(snap: SmtSnapshotNames, pNames: Record<string, string>): string[] {
     return [
       ...flow.fields
@@ -511,7 +750,7 @@ export function createSmtEncoder(flow: ParsedFlow) {
           const buildRowUpdate = (i: number) =>
             wrapLocals(
               recSpec.update.locals,
-              { ...baseEnv(recSpec.update.bindings, derivedNames), currentRecord: pre.records[r.name][i] },
+              { ...baseEnv(recSpec.update.bindings, derivedNames), currentRecord: pre.records[r.name][i], currentRecordIndex: i },
               (e) =>
                 smtAnd(
                   r.fields.map((f) =>
@@ -530,7 +769,7 @@ export function createSmtEncoder(flow: ParsedFlow) {
             for (let i = 0; i < r.count; i++) {
               const pred = wrapLocals(
                 recSpec.where!.fnBody.locals,
-                { ...baseEnv(recSpec.where!.bindings, derivedNames), currentRecord: pre.records[r.name][i] },
+                { ...baseEnv(recSpec.where!.bindings, derivedNames), currentRecord: pre.records[r.name][i], currentRecordIndex: i },
                 (e) => compileExpr(recSpec.where!.fnBody.returnExpr, e),
               );
               conds.push(`(ite ${pred} ${buildRowUpdate(i)} ${buildRowSame(i)})`);
@@ -616,9 +855,9 @@ export function createSmtEncoder(flow: ParsedFlow) {
   });
 
   return {
-    stateIndex, symbolIndex, symbolTable, encodeValue, paramNames, paramDecls, paramAssertions,
+    stateIndex, symbolIndex, symbolTable, encodeValue, paramNames, paramDecls, paramAssertions, paramAssumeAssertions,
     snapshotNames, snapshotDecls, domainAssertions, argNames, argDecls, argAssertions,
-    initialAssertions, immutableAssertions, invariantExpr, allInvariantsExpr, transitionExpr, snapshotVarList,
+    initialAssertions, immutableAssertions, inferredBoundAssertions, invariantExpr, allInvariantsExpr, transitionExpr, snapshotVarList,
     decodeValuesToParams, decodeValuesToSnapshot, decodeValuesToArgs, actionInstances,
   };
 }

@@ -104,7 +104,17 @@ const nodeShimPlugin = {
             export function mkdirSync() {}
             export function realpathSync(p) { return p; }
             export function existsSync() { return false; }
-            export default { readFileSync, writeFileSync, mkdirSync, realpathSync, existsSync };
+            export function rmSync() {}
+            export default { readFileSync, writeFileSync, mkdirSync, realpathSync, existsSync, rmSync };
+          `,
+          loader: "js",
+        };
+      }
+      if (args.path === "os") {
+        return {
+          contents: `
+            export function tmpdir() { return "/tmp"; }
+            export default { tmpdir };
           `,
           loader: "js",
         };
@@ -113,7 +123,8 @@ const nodeShimPlugin = {
         return {
           contents: `
             export function pathToFileURL(p) { return { href: "file://" + p }; }
-            export default { pathToFileURL };
+            export function fileURLToPath(u) { return String(u).replace(/^file:\\/\\//, ""); }
+            export default { pathToFileURL, fileURLToPath };
           `,
           loader: "js",
         };

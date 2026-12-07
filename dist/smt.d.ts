@@ -5,7 +5,7 @@ export interface SmtSnapshotNames {
     records: Record<string, Record<string, string>[]>;
 }
 export declare const smtInt: (n: number) => string;
-export declare const smtBool: (b: boolean) => "false" | "true";
+export declare const smtBool: (b: boolean) => "true" | "false";
 export declare const smtAnd: (parts: string[]) => string;
 export declare const smtOr: (parts: string[]) => string;
 export declare const smtLit: (kind: "int" | "bool", v: number | boolean) => string;
@@ -20,6 +20,7 @@ export declare function createSmtEncoder(flow: ParsedFlow): {
     };
     paramDecls: (pNames: Record<string, string>) => string[];
     paramAssertions: (pNames: Record<string, string>) => string[];
+    paramAssumeAssertions: (pNames: Record<string, string>, assume?: Record<string, string | number | boolean>) => string[];
     snapshotNames: (prefix: string) => SmtSnapshotNames;
     snapshotDecls: (snap: SmtSnapshotNames) => string[];
     domainAssertions: (snap: SmtSnapshotNames) => string[];
@@ -30,6 +31,7 @@ export declare function createSmtEncoder(flow: ParsedFlow): {
     argAssertions: (t: ParsedTransition, aNames: Record<string, string>) => string[];
     initialAssertions: (snap: SmtSnapshotNames, pNames: Record<string, string>) => string[];
     immutableAssertions: (snap: SmtSnapshotNames, pNames: Record<string, string>) => string[];
+    inferredBoundAssertions: (snap: SmtSnapshotNames) => string[];
     invariantExpr: (inv: ParsedInvariant, snap: SmtSnapshotNames, pNames: Record<string, string>) => string;
     allInvariantsExpr: (snap: SmtSnapshotNames, pNames: Record<string, string>) => string;
     transitionExpr: (inst: ActionInstance, pre: SmtSnapshotNames, aNames: Record<string, string>, pNames: Record<string, string>, post: SmtSnapshotNames) => string;

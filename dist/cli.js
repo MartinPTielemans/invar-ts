@@ -8,13 +8,37 @@ import { formatSetupSummary, readBundledSkill, runSetup } from "./setup.js";
 import { diffFlowFiles, diffFlowSources, shutdownZ3, verifyFlowFiles, } from "./verifier.js";
 const c = { r: "\x1b[0m", b: "\x1b[1m", d: "\x1b[2m", g: "\x1b[32m", red: "\x1b[31m", y: "\x1b[33m", cy: "\x1b[36m", m: "\x1b[35m" };
 const fmtObj = (o) => `{ ${Object.entries(o).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ")} }`;
-const fmtSnap = (snap) => {
+const rowEq = (a, b) => {
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every((k) => a[k] === b[k]);
+};
+const fmtSnap = (snap, prev) => {
     const parts = [fmtObj(snap.s)];
     if (snap.actors) {
-        parts.push(`${c.d}${Object.entries(snap.actors).map(([g, l]) => `${g}=[${l.map((a, i) => `#${i}:${fmtObj(a)}`).join(", ")}]`).join(" ")}${c.r}`);
+        const groups = Object.entries(snap.actors)
+            .map(([g, l]) => {
+            const prevL = prev?.actors?.[g];
+            const rows = l
+                .map((a, i) => (!prevL || !prevL[i] || !rowEq(a, prevL[i]) ? `#${i}:${fmtObj(a)}` : null))
+                .filter((x) => x !== null);
+            return rows.length > 0 ? `${g}=[${rows.join(", ")}]` : null;
+        })
+            .filter((x) => x !== null);
+        if (groups.length > 0)
+            parts.push(`${c.d}${groups.join(" ")}${c.r}`);
     }
     if (snap.records) {
-        parts.push(`${c.d}${Object.entries(snap.records).map(([r, l]) => `${r}=[${l.map((row, i) => `[${i}]:${fmtObj(row)}`).join(", ")}]`).join(" ")}${c.r}`);
+        const tables = Object.entries(snap.records)
+            .map(([r, l]) => {
+            const prevL = prev?.records?.[r];
+            const rows = l
+                .map((row, i) => (!prevL || !prevL[i] || !rowEq(row, prevL[i]) ? `[${i}]:${fmtObj(row)}` : null))
+                .filter((x) => x !== null);
+            return rows.length > 0 ? `${r}=[${rows.join(", ")}]` : null;
+        })
+            .filter((x) => x !== null);
+        if (tables.length > 0)
+            parts.push(`${c.d}${tables.join(" ")}${c.r}`);
     }
     return parts.join(" ");
 };
@@ -41,8 +65,9 @@ function printReport(r, quiet = false) {
                 const pTxt = Object.keys(res.trace.params).length ? ` with params ${fmtObj(res.trace.params)}` : "";
                 console.log(`    ${c.red}Counterexample found by Z3${pTxt}:${c.r}\n      0. init → ${fmtSnap(res.trace.initial)}`);
                 res.trace.steps.forEach((st, i) => {
+                    const prevSnap = i === 0 ? res.trace.initial : res.trace.steps[i - 1].snapshot;
                     const mark = i === res.trace.steps.length - 1 ? ` ${c.red}← BREAKS ${res.name}${c.r}` : "";
-                    console.log(`      ${i + 1}. ${fmtCall(st.action, st.actorLabel, st.args)} → ${fmtSnap(st.snapshot)}${mark}`);
+                    console.log(`      ${i + 1}. ${fmtCall(st.action, st.actorLabel, st.args)} → ${fmtSnap(st.snapshot, prevSnap)}${mark}`);
                 });
             }
             if (res.replay?.status === "confirmed")
@@ -198,13 +223,26 @@ async function runWatch(files, opts) {
 async function main() {
     const raw = process.argv.slice(2);
     if (!raw.length || raw.includes("--help") || raw.includes("-h")) {
-        console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
+        console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--assume k=v] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
         process.exit(0);
     }
     let json = false, markdown = false, quiet = false, checkReachability = true, replay = true, writeSetup = false, printSkill = false, maxDepth = 6, kInduction = 3;
     let emitSmtDir;
     let emitTestsDir;
     let testRunner = "vitest";
+    const assume = {};
+    const parseAssumePairs = (rawSpec) => {
+        for (const pair of rawSpec.split(",").filter(Boolean)) {
+            const eq = pair.indexOf("=");
+            if (eq <= 0) {
+                console.error(`Invalid --assume "${pair}". Expected key=value (e.g. --assume fixEnabled=true).`);
+                process.exit(1);
+            }
+            const k = pair.slice(0, eq).trim();
+            const v = pair.slice(eq + 1).trim();
+            assume[k] = v === "true" ? true : v === "false" ? false : /^-?\d+$/.test(v) ? Number(v) : v;
+        }
+    };
     const pos = [];
     for (let i = 0; i < raw.length; i++) {
         const a = raw[i];
@@ -222,6 +260,10 @@ async function main() {
             writeSetup = true;
         else if (a === "--skill")
             printSkill = true;
+        else if (a === "--assume")
+            parseAssumePairs(raw[++i] ?? "");
+        else if (a.startsWith("--assume="))
+            parseAssumePairs(a.slice("--assume=".length));
         else if (a === "--emit-smt")
             emitSmtDir = path.resolve(process.cwd(), raw[++i]);
         else if (a === "--emit-tests")
@@ -245,6 +287,7 @@ async function main() {
         else
             pos.push(a);
     }
+    const assumeOpt = Object.keys(assume).length > 0 ? assume : undefined;
     const [cmd, ...rest] = pos;
     if (cmd === "mcp") {
         await runMcpServer();
@@ -303,10 +346,10 @@ async function main() {
         process.exit(1);
     }
     if (cmd === "watch") {
-        await runWatch(files, { maxDepth, kInduction, checkReachability, replay, quiet });
+        await runWatch(files, { maxDepth, kInduction, checkReachability, replay, quiet, assume: assumeOpt });
         return;
     }
-    const reports = await verifyFlowFiles(files, { maxDepth, kInduction, checkReachability, replay, emitSmtDir });
+    const reports = await verifyFlowFiles(files, { maxDepth, kInduction, checkReachability, replay, emitSmtDir, assume: assumeOpt });
     const emittedTests = emitTestsDir ? writeCounterexampleTests(reports, emitTestsDir, { runner: testRunner }) : [];
     if (json)
         console.log(JSON.stringify(emitTestsDir ? { reports, emittedTests } : reports, null, 2));

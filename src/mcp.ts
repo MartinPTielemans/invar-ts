@@ -34,6 +34,7 @@ const TOOLS = [
         maxDepth: { type: "number", description: "Max BMC counterexample depth (default 6)." },
         kInduction: { type: "number", description: "Max k-induction depth (default 3)." },
         checkReachability: { type: "boolean", description: "Run anti-vacuity transition reachability (default true)." },
+        assume: { type: "object", description: "Optional parameter pin map (e.g. { fixEnabled: true }) to verify under fixed config assumptions." },
       },
     },
   },
@@ -106,6 +107,7 @@ async function handleToolCall(name: string, args: Record<string, any> = {}) {
       maxDepth: typeof args.maxDepth === "number" ? args.maxDepth : 6,
       kInduction: typeof args.kInduction === "number" ? args.kInduction : 3,
       checkReachability: args.checkReachability !== false,
+      ...(args.assume && typeof args.assume === "object" ? { assume: args.assume as Record<string, string | number | boolean> } : {}),
     };
     const reports = typeof args.source === "string"
       ? await verifyFlowSource(args.source, path.join(cwd, "<inline>.flow.ts"), { ...opts, replay: false })
