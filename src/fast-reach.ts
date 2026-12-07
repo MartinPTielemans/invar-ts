@@ -1,51 +1,53 @@
 import * as ts from "typescript";
-import type {
-  ActionInstance,
-  CtxBindings,
-  DecodedSnapshot,
-  LocalBinding,
-  ParsedFlow,
-  ParsedTransition,
-} from "./verifier.js";
+import {
+  unwrap,
+  type ActionInstance,
+  type CtxBindings,
+  type LocalBinding,
+  type ParsedFlow,
+  type ParsedTransition,
+} from "./parser.js";
+import type { DecodedSnapshot } from "./verifier.js";
 
-function unwrap(expr: ts.Expression): ts.Expression {
-  let cur = expr;
-  while (
-    ts.isAsExpression(cur) ||
-    ts.isSatisfiesExpression(cur) ||
-    ts.isParenthesizedExpression(cur) ||
-    ts.isTypeAssertionExpression(cur)
-  ) {
-    cur = cur.expression;
-  }
-  return cur;
-}
-
+type Val = string | number | boolean;
 interface EvalEnv {
   bindings: CtxBindings;
-  s: Record<string, string | number | boolean>;
+  s: Record<string, Val>;
   p: Record<string, number | boolean>;
   d: Record<string, number | boolean>;
-  actors: Record<string, Record<string, string | number | boolean>[]>;
+  actors: Record<string, Record<string, Val>[]>;
   args?: Record<string, number | boolean>;
   actorGroup?: string;
   actorIndex?: number;
-  actorLocals?: Record<string, Record<string, string | number | boolean>>;
-  scalarLocals?: Record<string, string | number | boolean>;
+  actorLocals?: Record<string, Record<string, Val>>;
+  scalarLocals?: Record<string, Val>;
 }
 
-function resolveActors(target: ts.Expression, env: EvalEnv): Record<string, string | number | boolean>[] {
+const JS_BIN: Partial<Record<ts.SyntaxKind, (l: any, r: any) => any>> = {
+  [ts.SyntaxKind.PlusToken]: (l, r) => Number(l) + Number(r),
+  [ts.SyntaxKind.MinusToken]: (l, r) => Number(l) - Number(r),
+  [ts.SyntaxKind.AsteriskToken]: (l, r) => Number(l) * Number(r),
+  [ts.SyntaxKind.LessThanToken]: (l, r) => Number(l) < Number(r),
+  [ts.SyntaxKind.LessThanEqualsToken]: (l, r) => Number(l) <= Number(r),
+  [ts.SyntaxKind.GreaterThanToken]: (l, r) => Number(l) > Number(r),
+  [ts.SyntaxKind.GreaterThanEqualsToken]: (l, r) => Number(l) >= Number(r),
+  [ts.SyntaxKind.EqualsEqualsEqualsToken]: (l, r) => l === r,
+  [ts.SyntaxKind.EqualsEqualsToken]: (l, r) => l === r,
+  [ts.SyntaxKind.ExclamationEqualsEqualsToken]: (l, r) => l !== r,
+  [ts.SyntaxKind.ExclamationEqualsToken]: (l, r) => l !== r,
+};
+
+function arrowBody(cb: ts.ArrowFunction): ts.Expression {
+  return ts.isBlock(cb.body) ? unwrap(cb.body.statements.find(ts.isReturnStatement)!.expression!) : unwrap(cb.body);
+}
+
+function resolveActors(target: ts.Expression, env: EvalEnv): Record<string, Val>[] {
   const t = unwrap(target);
-  if (ts.isIdentifier(t) && env.bindings.others && t.text === env.bindings.others) {
-    return env.actors[env.actorGroup!].filter((_, i) => i !== env.actorIndex);
+  if (ts.isIdentifier(t) && env.bindings.others === t.text) return env.actors[env.actorGroup!].filter((_, i) => i !== env.actorIndex);
+  if (ts.isPropertyAccessExpression(t) && ts.isIdentifier(unwrap(t.expression)) && (unwrap(t.expression) as ts.Identifier).text === env.bindings.actors) {
+    return env.actors[t.name.text];
   }
-  if (ts.isPropertyAccessExpression(t)) {
-    const obj = unwrap(t.expression);
-    if (ts.isIdentifier(obj) && env.bindings.actors && obj.text === env.bindings.actors) {
-      return env.actors[t.name.text];
-    }
-  }
-  throw new Error(`Cannot eval actor array: ${target.getText()}`);
+  throw new Error(`Unsupported actor array: ${target.getText()}`);
 }
 
 function evalExpr(expr: ts.Expression, env: EvalEnv): any {
@@ -53,159 +55,64 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
 
   if (ts.isPropertyAccessExpression(e) && e.name.text === "length") {
     const inner = unwrap(e.expression);
-    if (
-      ts.isCallExpression(inner) &&
-      ts.isPropertyAccessExpression(inner.expression) &&
-      inner.expression.name.text === "filter" &&
-      inner.arguments.length === 1
-    ) {
-      const items = resolveActors(inner.expression.expression, env);
+    if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression) && inner.expression.name.text === "filter") {
       const cb = unwrap(inner.arguments[0]) as ts.ArrowFunction;
-      const itemVar = cb.parameters[0].name.getText();
-      const predBody = ts.isBlock(cb.body)
-        ? unwrap(cb.body.statements.find(ts.isReturnStatement)!.expression!)
-        : unwrap(cb.body);
-      let count = 0;
-      for (const item of items) {
-        if (
-          evalExpr(predBody, {
-            ...env,
-            actorLocals: { ...(env.actorLocals ?? {}), [itemVar]: item },
-          })
-        ) {
-          count++;
-        }
-      }
-      return count;
+      const v = cb.parameters[0].name.getText();
+      const pred = arrowBody(cb);
+      return resolveActors(inner.expression.expression, env).filter((item) =>
+        Boolean(evalExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [v]: item } })),
+      ).length;
     }
   }
 
-  if (
-    ts.isCallExpression(e) &&
-    ts.isPropertyAccessExpression(e.expression) &&
-    (e.expression.name.text === "some" || e.expression.name.text === "every") &&
-    e.arguments.length === 1
-  ) {
-    const method = e.expression.name.text;
-    const items = resolveActors(e.expression.expression, env);
-    const cb = unwrap(e.arguments[0]) as ts.ArrowFunction;
-    const itemVar = cb.parameters[0].name.getText();
-    const predBody = ts.isBlock(cb.body)
-      ? unwrap(cb.body.statements.find(ts.isReturnStatement)!.expression!)
-      : unwrap(cb.body);
-    if (method === "some") {
-      return items.some((item) =>
-        Boolean(
-          evalExpr(predBody, {
-            ...env,
-            actorLocals: { ...(env.actorLocals ?? {}), [itemVar]: item },
-          }),
-        ),
-      );
+  if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
+    const m = e.expression.name.text;
+    if (m === "some" || m === "every") {
+      const cb = unwrap(e.arguments[0]) as ts.ArrowFunction;
+      const v = cb.parameters[0].name.getText();
+      const pred = arrowBody(cb);
+      const list = resolveActors(e.expression.expression, env);
+      const check = (item: Record<string, Val>) => Boolean(evalExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [v]: item } }));
+      return m === "some" ? list.some(check) : list.every(check);
     }
-    return items.every((item) =>
-      Boolean(
-        evalExpr(predBody, {
-          ...env,
-          actorLocals: { ...(env.actorLocals ?? {}), [itemVar]: item },
-        }),
-      ),
-    );
-  }
-
-  if (
-    ts.isCallExpression(e) &&
-    ts.isPropertyAccessExpression(e.expression) &&
-    ts.isIdentifier(e.expression.expression) &&
-    e.expression.expression.text === "Math" &&
-    (e.expression.name.text === "max" || e.expression.name.text === "min") &&
-    e.arguments.length === 2
-  ) {
-    const a = Number(evalExpr(e.arguments[0], env));
-    const b = Number(evalExpr(e.arguments[1], env));
-    return e.expression.name.text === "max" ? Math.max(a, b) : Math.min(a, b);
-  }
-
-  if (ts.isIdentifier(e)) {
-    if (env.scalarLocals && Object.prototype.hasOwnProperty.call(env.scalarLocals, e.text)) {
-      return env.scalarLocals[e.text];
+    if (ts.isIdentifier(e.expression.expression) && e.expression.expression.text === "Math" && (m === "max" || m === "min")) {
+      return Math[m](Number(evalExpr(e.arguments[0], env)), Number(evalExpr(e.arguments[1], env)));
     }
-    throw new Error(`Unknown identifier: ${e.text}`);
   }
 
-  if (ts.isPropertyAccessExpression(e)) {
-    const obj = unwrap(e.expression);
-    const prop = e.name.text;
-    if (ts.isIdentifier(obj)) {
-      const name = obj.text;
-      if (env.actorLocals?.[name]) return env.actorLocals[name][prop];
-      if (env.bindings.s && name === env.bindings.s) return env.s[prop];
-      if (env.bindings.p && name === env.bindings.p) return env.p[prop];
-      if (env.bindings.d && name === env.bindings.d) return env.d[prop];
-      if (env.bindings.args && name === env.bindings.args) return env.args?.[prop];
-      if (env.bindings.actor && name === env.bindings.actor) {
-        return env.actors[env.actorGroup!][env.actorIndex!][prop];
-      }
-    }
-    throw new Error(`Unsupported property access: ${e.getText()}`);
+  if (ts.isIdentifier(e) && env.scalarLocals && e.text in env.scalarLocals) return env.scalarLocals[e.text];
+  if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(unwrap(e.expression))) {
+    const name = (unwrap(e.expression) as ts.Identifier).text;
+    const map =
+      env.actorLocals?.[name] ??
+      (name === env.bindings.s ? env.s : undefined) ??
+      (name === env.bindings.p ? env.p : undefined) ??
+      (name === env.bindings.d ? env.d : undefined) ??
+      (name === env.bindings.args ? env.args : undefined) ??
+      (name === env.bindings.actor ? env.actors[env.actorGroup!][env.actorIndex!] : undefined);
+    if (map) return map[e.name.text];
   }
-
   if (ts.isNumericLiteral(e)) return Number(e.text);
   if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
   if (e.kind === ts.SyntaxKind.TrueKeyword) return true;
   if (e.kind === ts.SyntaxKind.FalseKeyword) return false;
-
   if (ts.isPrefixUnaryExpression(e)) {
-    const inner = evalExpr(e.operand, env);
-    if (e.operator === ts.SyntaxKind.ExclamationToken) return !inner;
-    if (e.operator === ts.SyntaxKind.MinusToken) return -Number(inner);
+    const v = evalExpr(e.operand, env);
+    return e.operator === ts.SyntaxKind.ExclamationToken ? !v : -Number(v);
   }
-
-  if (ts.isConditionalExpression(e)) {
-    return evalExpr(e.condition, env)
-      ? evalExpr(e.whenTrue, env)
-      : evalExpr(e.whenFalse, env);
-  }
-
+  if (ts.isConditionalExpression(e)) return evalExpr(e.condition, env) ? evalExpr(e.whenTrue, env) : evalExpr(e.whenFalse, env);
   if (ts.isBinaryExpression(e)) {
-    switch (e.operatorToken.kind) {
-      case ts.SyntaxKind.AmpersandAmpersandToken:
-        return Boolean(evalExpr(e.left, env)) && Boolean(evalExpr(e.right, env));
-      case ts.SyntaxKind.BarBarToken:
-        return Boolean(evalExpr(e.left, env)) || Boolean(evalExpr(e.right, env));
-    }
-    const l = evalExpr(e.left, env);
-    const r = evalExpr(e.right, env);
-    switch (e.operatorToken.kind) {
-      case ts.SyntaxKind.PlusToken:
-        return Number(l) + Number(r);
-      case ts.SyntaxKind.MinusToken:
-        return Number(l) - Number(r);
-      case ts.SyntaxKind.AsteriskToken:
-        return Number(l) * Number(r);
-      case ts.SyntaxKind.LessThanToken:
-        return Number(l) < Number(r);
-      case ts.SyntaxKind.LessThanEqualsToken:
-        return Number(l) <= Number(r);
-      case ts.SyntaxKind.GreaterThanToken:
-        return Number(l) > Number(r);
-      case ts.SyntaxKind.GreaterThanEqualsToken:
-        return Number(l) >= Number(r);
-      case ts.SyntaxKind.EqualsEqualsEqualsToken:
-      case ts.SyntaxKind.EqualsEqualsToken:
-        return l === r;
-      case ts.SyntaxKind.ExclamationEqualsEqualsToken:
-      case ts.SyntaxKind.ExclamationEqualsToken:
-        return l !== r;
-    }
+    if (e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return Boolean(evalExpr(e.left, env)) && Boolean(evalExpr(e.right, env));
+    if (e.operatorToken.kind === ts.SyntaxKind.BarBarToken) return Boolean(evalExpr(e.left, env)) || Boolean(evalExpr(e.right, env));
+    const fn = JS_BIN[e.operatorToken.kind];
+    if (fn) return fn(evalExpr(e.left, env), evalExpr(e.right, env));
   }
-
-  throw new Error(`Unsupported expr in fast evaluator: ${e.getText()}`);
+  throw new Error(`Unsupported expr in fast-reach: ${e.getText()}`);
 }
 
-function evalLocals(locals: LocalBinding[], env: EvalEnv): EvalEnv {
+function withLocals(locals: LocalBinding[], env: EvalEnv): EvalEnv {
   if (locals.length === 0) return env;
-  const scalarLocals = { ...(env.scalarLocals ?? {}) };
+  const scalarLocals = { ...env.scalarLocals };
   let cur = { ...env, scalarLocals };
   for (const l of locals) {
     scalarLocals[l.name] = evalExpr(l.init, cur);
@@ -214,49 +121,20 @@ function evalLocals(locals: LocalBinding[], env: EvalEnv): EvalEnv {
   return cur;
 }
 
-function computeDerived(
-  flow: ParsedFlow,
-  s: Record<string, string | number | boolean>,
-  p: Record<string, number | boolean>,
-  actors: Record<string, Record<string, string | number | boolean>[]>,
-): Record<string, number | boolean> {
-  const d: Record<string, number | boolean> = {};
-  for (const der of flow.derived) {
-    const env = evalLocals(der.fnBody.locals, { bindings: der.bindings, s, p, d, actors });
-    d[der.name] = evalExpr(der.fnBody.returnExpr, env);
-  }
-  return d;
-}
-
-function sampleArgCombos(t: ParsedTransition): Record<string, number | boolean>[] {
+function sampleArgs(t: ParsedTransition): Record<string, number | boolean>[] {
   if (t.args.length === 0) return [{}];
   if (t.args.length === 1) {
     const a = t.args[0];
-    if (a.kind === "bool") return [{ [a.name]: true }, { [a.name]: false }];
-    return [1, 2, 5, 10].map((v) => ({ [a.name]: v }));
+    return (a.kind === "bool" ? [true, false] : [1, 2, 5, 10]).map((v) => ({ [a.name]: v }));
   }
-  // Small cartesian product for multi-arg transitions
   let combos: Record<string, number | boolean>[] = [{}];
   for (const a of t.args) {
-    const vals = a.kind === "bool" ? [true, false] : [1, 5];
-    const next: Record<string, number | boolean>[] = [];
-    for (const c of combos) {
-      for (const v of vals) next.push({ ...c, [a.name]: v });
-    }
-    combos = next.slice(0, 8);
+    combos = combos.flatMap((c) => (a.kind === "bool" ? [true, false] : [1, 5]).map((v) => ({ ...c, [a.name]: v }))).slice(0, 8);
   }
   return combos;
 }
 
-function stateKey(snap: DecodedSnapshot): string {
-  return JSON.stringify(snap);
-}
-
-/**
- * Ultra-fast (~0.1ms) sound existential reachability prover via bounded concrete BFS.
- * Any transition fired by a valid concrete trace from `init` is mathematically guaranteed
- * to be reachable; any transition NOT reached here falls back to Z3 for exact verification.
- */
+/** Sound ~0.1ms concrete BFS reachability witness search; misses fall back to Z3. */
 export function findFastReachableTransitions(
   flow: ParsedFlow,
   actionInstances: ActionInstance[],
@@ -264,140 +142,81 @@ export function findFastReachableTransitions(
   maxStates = 128,
 ): Map<string, number> {
   const reached = new Map<string, number>();
-
-  // Pick a clean valid param assignment respecting min/max bounds
-  const p: Record<string, number | boolean> = {};
-  for (const param of flow.params) {
-    if (param.kind === "bool") {
-      p[param.name] = true;
-    } else {
+  const p = Object.fromEntries(
+    flow.params.map((param) => {
+      if (param.kind === "bool") return [param.name, true];
       const lo = param.min ?? 0;
       const hi = param.max ?? lo + 100;
-      p[param.name] = Math.min(hi, Math.max(lo, lo > 0 ? Math.min(hi, lo + 9) : 10));
-    }
-  }
+      return [param.name, Math.min(hi, Math.max(lo, lo > 0 ? Math.min(hi, lo + 9) : 10))];
+    }),
+  ) as Record<string, number | boolean>;
 
-  const initS: Record<string, string | number | boolean> = {};
+  const initS: Record<string, Val> = {};
   for (const f of flow.fields) {
-    if (f.initialExpr) {
-      initS[f.name] = evalExpr(f.initialExpr, {
-        bindings: { p: flow.initialParamName ?? "p" },
-        s: initS,
-        p,
-        d: {},
-        actors: {},
-      });
-    } else {
-      initS[f.name] = f.initialLiteral!;
-    }
+    initS[f.name] = f.initialExpr
+      ? evalExpr(f.initialExpr, { bindings: { p: flow.initialParamName ?? "p" }, s: initS, p, d: {}, actors: {} })
+      : f.initialLiteral!;
   }
+  const initActors = Object.fromEntries(
+    flow.actors.map((g) => [g.name, Array.from({ length: g.count }, () => Object.fromEntries(g.fields.map((f) => [f.name, f.initialLiteral!])))]),
+  );
+  const initSnap: DecodedSnapshot = flow.actors.length > 0 ? { s: initS, actors: initActors } : { s: initS };
 
-  const initActors: Record<string, Record<string, string | number | boolean>[]> = {};
-  for (const g of flow.actors) {
-    initActors[g.name] = Array.from({ length: g.count }, () => {
-      const obj: Record<string, string | number | boolean> = {};
-      for (const f of g.fields) obj[f.name] = f.initialLiteral!;
-      return obj;
-    });
-  }
-
-  const initSnap: DecodedSnapshot =
-    flow.actors.length > 0 ? { s: initS, actors: initActors } : { s: initS };
-
-  const visited = new Set<string>([stateKey(initSnap)]);
+  const visited = new Set([JSON.stringify(initSnap)]);
   const queue: Array<{ snap: DecodedSnapshot; depth: number }> = [{ snap: initSnap, depth: 0 }];
-  const argCache = new Map(flow.transitions.map((t) => [t.name, sampleArgCombos(t)]));
+  const argCache = new Map(flow.transitions.map((t) => [t.name, sampleArgs(t)]));
 
   try {
     while (queue.length > 0 && reached.size < flow.transitions.length && visited.size < maxStates) {
       const { snap, depth } = queue.shift()!;
       if (depth >= maxDepth) continue;
       const actors = snap.actors ?? {};
-      const d = computeDerived(flow, snap.s, p, actors);
+      const d: Record<string, number | boolean> = {};
+      for (const der of flow.derived) {
+        d[der.name] = evalExpr(der.fnBody.returnExpr, withLocals(der.fnBody.locals, { bindings: der.bindings, s: snap.s, p, d, actors }));
+      }
 
-      for (const inst of actionInstances) {
-        const { t, actorIndex } = inst;
+      for (const { t, actorIndex } of actionInstances) {
         if (!t.from.includes(String(snap.s.status))) continue;
-        const combos = argCache.get(t.name) ?? [{}];
-
-        for (const args of combos) {
-          if (t.guard) {
-            const gEnv = evalLocals(t.guard.fnBody.locals, {
-              bindings: t.guard.bindings,
-              s: snap.s,
-              p,
-              d,
-              actors,
-              args,
-              actorGroup: t.actorGroup,
-              actorIndex,
-            });
-            if (!evalExpr(t.guard.fnBody.returnExpr, gEnv)) continue;
-          }
+        for (const args of argCache.get(t.name) ?? [{}]) {
+          const mkEnv = (bindings: CtxBindings): EvalEnv => ({
+            bindings, s: snap.s, p, d, actors, args, actorGroup: t.actorGroup, actorIndex,
+          });
+          if (t.guard && !evalExpr(t.guard.fnBody.returnExpr, withLocals(t.guard.fnBody.locals, mkEnv(t.guard.bindings)))) continue;
 
           if (!reached.has(t.name)) {
             reached.set(t.name, depth + 1);
             if (reached.size === flow.transitions.length) return reached;
           }
 
-          // Advance state for BFS
-          const aEnv = evalLocals(t.apply.locals, {
-            bindings: t.apply.bindings,
-            s: snap.s,
-            p,
-            d,
-            actors,
-            args,
-            actorGroup: t.actorGroup,
-            actorIndex,
-          });
-          const nextS: Record<string, string | number | boolean> = { ...snap.s };
-          for (const [k, expr] of Object.entries(t.apply.updates)) {
-            nextS[k] = evalExpr(expr, aEnv);
-          }
+          const aEnv = withLocals(t.apply.locals, mkEnv(t.apply.bindings));
+          const nextS: Record<string, Val> = { ...snap.s };
+          for (const [k, expr] of Object.entries(t.apply.updates)) nextS[k] = evalExpr(expr, aEnv);
           if (t.to !== undefined) nextS.status = t.to;
 
-          let nextActors: Record<string, Record<string, string | number | boolean>[]> | undefined;
+          let nextActors: Record<string, Record<string, Val>[]> | undefined;
           if (flow.actors.length > 0) {
-            nextActors = {};
-            for (const g of flow.actors) {
-              nextActors[g.name] = actors[g.name].map((a) => ({ ...a }));
-            }
+            nextActors = Object.fromEntries(flow.actors.map((g) => [g.name, actors[g.name].map((a) => ({ ...a }))]));
             if (t.actorGroup && actorIndex !== undefined && t.applyActor) {
-              const aaEnv = evalLocals(t.applyActor.locals, {
-                bindings: t.applyActor.bindings,
-                s: snap.s,
-                p,
-                d,
-                actors,
-                args,
-                actorGroup: t.actorGroup,
-                actorIndex,
-              });
+              const aaEnv = withLocals(t.applyActor.locals, mkEnv(t.applyActor.bindings));
               const updated = { ...nextActors[t.actorGroup][actorIndex] };
-              for (const [k, expr] of Object.entries(t.applyActor.updates)) {
-                updated[k] = evalExpr(expr, aaEnv);
-              }
+              for (const [k, expr] of Object.entries(t.applyActor.updates)) updated[k] = evalExpr(expr, aaEnv);
               nextActors[t.actorGroup][actorIndex] = updated;
             }
           }
 
-          const nextSnap: DecodedSnapshot = nextActors
-            ? { s: nextS, actors: nextActors }
-            : { s: nextS };
-          const key = stateKey(nextSnap);
+          const nextSnap: DecodedSnapshot = nextActors ? { s: nextS, actors: nextActors } : { s: nextS };
+          const key = JSON.stringify(nextSnap);
           if (!visited.has(key) && visited.size < maxStates) {
             visited.add(key);
             queue.push({ snap: nextSnap, depth: depth + 1 });
           }
-          // One firing per action instance per state is enough for fast reachability expansion
           break;
         }
       }
     }
   } catch {
-    // Any unsupported edge case falls back cleanly to Z3 reachability
+    // Fall back to Z3 for any unsupported expression edge case
   }
-
   return reached;
 }

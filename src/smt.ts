@@ -1,19 +1,20 @@
 import * as ts from "typescript";
-import type {
-  ActionInstance,
-  CtxBindings,
-  LocalBinding,
-  ParsedFlow,
-  ParsedInvariant,
-  ParsedTransition,
-} from "./verifier.js";
+import {
+  unwrap,
+  type ActionInstance,
+  type CtxBindings,
+  type LocalBinding,
+  type ParsedFlow,
+  type ParsedInvariant,
+  type ParsedTransition,
+} from "./parser.js";
 
 export interface SmtSnapshotNames {
   s: Record<string, string>;
   actors: Record<string, Record<string, string>[]>;
 }
 
-export interface SmtEnv {
+interface SmtEnv {
   bindings: CtxBindings;
   snap: SmtSnapshotNames;
   pNames: Record<string, string>;
@@ -25,425 +26,229 @@ export interface SmtEnv {
   scalarLocals?: Record<string, string>;
 }
 
-export function smtInt(n: number): string {
-  return n < 0 ? `(- ${Math.abs(n)})` : String(n);
+const BIN_OPS: Partial<Record<ts.SyntaxKind, (l: string, r: string) => string>> = {
+  [ts.SyntaxKind.PlusToken]: (l, r) => `(+ ${l} ${r})`,
+  [ts.SyntaxKind.MinusToken]: (l, r) => `(- ${l} ${r})`,
+  [ts.SyntaxKind.AsteriskToken]: (l, r) => `(* ${l} ${r})`,
+  [ts.SyntaxKind.LessThanToken]: (l, r) => `(< ${l} ${r})`,
+  [ts.SyntaxKind.LessThanEqualsToken]: (l, r) => `(<= ${l} ${r})`,
+  [ts.SyntaxKind.GreaterThanToken]: (l, r) => `(> ${l} ${r})`,
+  [ts.SyntaxKind.GreaterThanEqualsToken]: (l, r) => `(>= ${l} ${r})`,
+  [ts.SyntaxKind.EqualsEqualsEqualsToken]: (l, r) => `(= ${l} ${r})`,
+  [ts.SyntaxKind.EqualsEqualsToken]: (l, r) => `(= ${l} ${r})`,
+  [ts.SyntaxKind.ExclamationEqualsEqualsToken]: (l, r) => `(not (= ${l} ${r}))`,
+  [ts.SyntaxKind.ExclamationEqualsToken]: (l, r) => `(not (= ${l} ${r}))`,
+  [ts.SyntaxKind.AmpersandAmpersandToken]: (l, r) => `(and ${l} ${r})`,
+  [ts.SyntaxKind.BarBarToken]: (l, r) => `(or ${l} ${r})`,
+};
+
+export const smtInt = (n: number) => (n < 0 ? `(- ${Math.abs(n)})` : String(n));
+export const smtBool = (b: boolean) => (b ? "true" : "false");
+export const smtAnd = (parts: string[]) => (parts.length === 0 ? "true" : parts.length === 1 ? parts[0] : `(and ${parts.join(" ")})`);
+export const smtOr = (parts: string[]) => (parts.length === 0 ? "false" : parts.length === 1 ? parts[0] : `(or ${parts.join(" ")})`);
+export const smtLit = (kind: "int" | "bool", v: number | boolean) => (kind === "bool" ? smtBool(Boolean(v)) : smtInt(Number(v)));
+
+export function parseSmtInt(raw: string): number {
+  const s = raw.trim();
+  const neg = s.match(/^\(\s*-\s*(\d+)\s*\)$/);
+  return neg ? -Number(neg[1]) : Number(s);
 }
 
-export function smtBool(b: boolean): string {
-  return b ? "true" : "false";
-}
-
-export function smtAnd(parts: string[]): string {
-  if (parts.length === 0) return "true";
-  if (parts.length === 1) return parts[0];
-  return `(and ${parts.join(" ")})`;
-}
-
-export function smtOr(parts: string[]): string {
-  if (parts.length === 0) return "false";
-  if (parts.length === 1) return parts[0];
-  return `(or ${parts.join(" ")})`;
-}
-
-function unwrap(expr: ts.Expression): ts.Expression {
-  let cur = expr;
-  while (
-    ts.isAsExpression(cur) ||
-    ts.isSatisfiesExpression(cur) ||
-    ts.isParenthesizedExpression(cur) ||
-    ts.isTypeAssertionExpression(cur)
-  ) {
-    cur = cur.expression;
-  }
-  return cur;
+function arrowBody(cb: ts.ArrowFunction): ts.Expression {
+  return ts.isBlock(cb.body)
+    ? unwrap(cb.body.statements.find(ts.isReturnStatement)!.expression!)
+    : unwrap(cb.body);
 }
 
 export function createSmtEncoder(flow: ParsedFlow) {
-  const stateIndex = new Map<string, number>();
-  flow.states.forEach((st, i) => stateIndex.set(st, i));
+  const stateIndex = new Map(flow.states.map((st, i) => [st, i]));
 
-  function paramNames(prefix: string): Record<string, string> {
-    const out: Record<string, string> = {};
-    for (const p of flow.params) out[p.name] = `${prefix}_p_${p.name}`;
-    return out;
-  }
+  const paramNames = (prefix: string) =>
+    Object.fromEntries(flow.params.map((p) => [p.name, `${prefix}_p_${p.name}`]));
 
-  function paramDecls(pNames: Record<string, string>): string[] {
-    return flow.params.map(
-      (p) => `(declare-const ${pNames[p.name]} ${p.kind === "bool" ? "Bool" : "Int"})`,
+  const paramDecls = (pNames: Record<string, string>) =>
+    flow.params.map((p) => `(declare-const ${pNames[p.name]} ${p.kind === "bool" ? "Bool" : "Int"})`);
+
+  const paramAssertions = (pNames: Record<string, string>) =>
+    flow.params.flatMap((p) =>
+      p.kind !== "int"
+        ? []
+        : [
+            ...(p.min !== undefined ? [`(>= ${pNames[p.name]} ${smtInt(p.min)})`] : []),
+            ...(p.max !== undefined ? [`(<= ${pNames[p.name]} ${smtInt(p.max)})`] : []),
+          ],
     );
-  }
-
-  function paramAssertions(pNames: Record<string, string>): string[] {
-    const out: string[] = [];
-    for (const p of flow.params) {
-      if (p.kind === "int") {
-        if (p.min !== undefined) out.push(`(>= ${pNames[p.name]} ${smtInt(p.min)})`);
-        if (p.max !== undefined) out.push(`(<= ${pNames[p.name]} ${smtInt(p.max)})`);
-      }
-    }
-    return out;
-  }
 
   function snapshotNames(prefix: string): SmtSnapshotNames {
-    const s: Record<string, string> = {};
-    for (const f of flow.fields) s[f.name] = `${prefix}_${f.name}`;
-    const actors: Record<string, Record<string, string>[]> = {};
-    for (const g of flow.actors) {
-      actors[g.name] = [];
-      for (let i = 0; i < g.count; i++) {
-        const av: Record<string, string> = {};
-        for (const f of g.fields) av[f.name] = `${prefix}_a_${g.name}_${i}_${f.name}`;
-        actors[g.name].push(av);
-      }
-    }
+    const s = Object.fromEntries(flow.fields.map((f) => [f.name, `${prefix}_${f.name}`]));
+    const actors = Object.fromEntries(
+      flow.actors.map((g) => [
+        g.name,
+        Array.from({ length: g.count }, (_, i) =>
+          Object.fromEntries(g.fields.map((f) => [f.name, `${prefix}_a_${g.name}_${i}_${f.name}`])),
+        ),
+      ]),
+    );
     return { s, actors };
   }
 
   function snapshotDecls(snap: SmtSnapshotNames): string[] {
-    const out: string[] = [];
-    for (const f of flow.fields) {
-      out.push(`(declare-const ${snap.s[f.name]} ${f.kind === "bool" ? "Bool" : "Int"})`);
-    }
-    for (const g of flow.actors) {
-      for (let i = 0; i < g.count; i++) {
-        for (const f of g.fields) {
-          out.push(
-            `(declare-const ${snap.actors[g.name][i][f.name]} ${f.kind === "bool" ? "Bool" : "Int"})`,
-          );
-        }
-      }
-    }
-    return out;
-  }
-
-  function domainAssertions(snap: SmtSnapshotNames): string[] {
     return [
-      `(>= ${snap.s.status} 0)`,
-      `(< ${snap.s.status} ${flow.states.length})`,
+      ...flow.fields.map((f) => `(declare-const ${snap.s[f.name]} ${f.kind === "bool" ? "Bool" : "Int"})`),
+      ...flow.actors.flatMap((g) =>
+        snap.actors[g.name].flatMap((av) =>
+          g.fields.map((f) => `(declare-const ${av[f.name]} ${f.kind === "bool" ? "Bool" : "Int"})`),
+        ),
+      ),
     ];
   }
 
-  function argNames(t: ParsedTransition, prefix: string): Record<string, string> {
-    const out: Record<string, string> = {};
-    for (const a of t.args) out[a.name] = `${prefix}_${a.name}`;
-    return out;
-  }
+  const domainAssertions = (snap: SmtSnapshotNames) => [
+    `(>= ${snap.s.status} 0)`,
+    `(< ${snap.s.status} ${flow.states.length})`,
+  ];
 
-  function argDecls(t: ParsedTransition, aNames: Record<string, string>): string[] {
-    return t.args.map(
-      (a) => `(declare-const ${aNames[a.name]} ${a.kind === "bool" ? "Bool" : "Int"})`,
-    );
-  }
+  const argNames = (t: ParsedTransition, prefix: string) =>
+    Object.fromEntries(t.args.map((a) => [a.name, `${prefix}_${a.name}`]));
 
-  function resolveActorArray(target: ts.Expression, env: SmtEnv): Record<string, string>[] {
+  const argDecls = (t: ParsedTransition, aNames: Record<string, string>) =>
+    t.args.map((a) => `(declare-const ${aNames[a.name]} ${a.kind === "bool" ? "Bool" : "Int"})`);
+
+  function resolveActors(target: ts.Expression, env: SmtEnv): Record<string, string>[] {
     const t = unwrap(target);
-    if (ts.isIdentifier(t) && env.bindings.others && t.text === env.bindings.others) {
-      if (!env.actorGroup || env.actorIndex === undefined) {
-        throw new Error(`Referenced "others" outside an actor transition`);
-      }
-      return env.snap.actors[env.actorGroup].filter((_, i) => i !== env.actorIndex);
+    if (ts.isIdentifier(t) && env.bindings.others === t.text) {
+      return env.snap.actors[env.actorGroup!].filter((_, i) => i !== env.actorIndex);
     }
-    if (ts.isPropertyAccessExpression(t)) {
-      const obj = unwrap(t.expression);
-      if (ts.isIdentifier(obj) && env.bindings.actors && obj.text === env.bindings.actors) {
-        const list = env.snap.actors[t.name.text];
-        if (!list) throw new Error(`Unknown actor group "${t.name.text}"`);
-        return list;
-      }
+    if (ts.isPropertyAccessExpression(t) && ts.isIdentifier(unwrap(t.expression)) && (unwrap(t.expression) as ts.Identifier).text === env.bindings.actors) {
+      return env.snap.actors[t.name.text];
     }
     throw new Error(`Expected actors.<group> or others, got: ${target.getText()}`);
   }
 
-  function wrapLocals(
-    locals: LocalBinding[],
-    env: SmtEnv,
-    compileBody: (innerEnv: SmtEnv) => string,
-  ): string {
-    if (locals.length === 0) return compileBody(env);
-    let curEnv = env;
-    const wrappers: Array<[string, string]> = [];
+  function wrapLocals(locals: LocalBinding[], env: SmtEnv, bodyFn: (e: SmtEnv) => string): string {
+    if (locals.length === 0) return bodyFn(env);
+    let cur = env;
+    const pairs: Array<[string, string]> = [];
     for (let i = 0; i < locals.length; i++) {
-      const l = locals[i];
-      const sym = `__loc_${l.name}_${i}`;
-      const valExpr = compileExpr(l.init, curEnv);
-      wrappers.push([sym, valExpr]);
-      curEnv = {
-        ...curEnv,
-        scalarLocals: { ...(curEnv.scalarLocals ?? {}), [l.name]: sym },
-      };
+      const sym = `__loc_${locals[i].name}_${i}`;
+      pairs.push([sym, compileExpr(locals[i].init, cur)]);
+      cur = { ...cur, scalarLocals: { ...(cur.scalarLocals ?? {}), [locals[i].name]: sym } };
     }
-    let body = compileBody(curEnv);
-    for (let i = wrappers.length - 1; i >= 0; i--) {
-      body = `(let ((${wrappers[i][0]} ${wrappers[i][1]})) ${body})`;
-    }
-    return body;
+    return pairs.reduceRight((acc, [sym, v]) => `(let ((${sym} ${v})) ${acc})`, bodyFn(cur));
   }
 
-  function wrapDerived(
-    snap: SmtSnapshotNames,
-    pNames: Record<string, string>,
-    compileBody: (derivedNames: Record<string, string>) => string,
-  ): string {
-    if (flow.derived.length === 0) return compileBody({});
+  function wrapDerived(snap: SmtSnapshotNames, pNames: Record<string, string>, bodyFn: (d: Record<string, string>) => string): string {
+    if (flow.derived.length === 0) return bodyFn({});
     const derivedNames: Record<string, string> = {};
-    const bindings: Array<[string, string]> = [];
+    const pairs: Array<[string, string]> = [];
     for (const d of flow.derived) {
       const sym = `__der_${d.name}`;
-      const expr = wrapLocals(
-        d.fnBody.locals,
-        { bindings: d.bindings, snap, pNames, derivedNames },
-        (e) => compileExpr(d.fnBody.returnExpr, e),
-      );
-      bindings.push([sym, expr]);
+      pairs.push([sym, wrapLocals(d.fnBody.locals, { bindings: d.bindings, snap, pNames, derivedNames }, (e) => compileExpr(d.fnBody.returnExpr, e))]);
       derivedNames[d.name] = sym;
     }
-    let body = compileBody(derivedNames);
-    for (let i = bindings.length - 1; i >= 0; i--) {
-      body = `(let ((${bindings[i][0]} ${bindings[i][1]})) ${body})`;
-    }
-    return body;
+    return pairs.reduceRight((acc, [sym, v]) => `(let ((${sym} ${v})) ${acc})`, bodyFn(derivedNames));
   }
 
   function compileExpr(expr: ts.Expression, env: SmtEnv): string {
     const e = unwrap(expr);
 
-    // `.filter((x) => pred).length`
     if (ts.isPropertyAccessExpression(e) && e.name.text === "length") {
       const inner = unwrap(e.expression);
-      if (
-        ts.isCallExpression(inner) &&
-        ts.isPropertyAccessExpression(inner.expression) &&
-        inner.expression.name.text === "filter" &&
-        inner.arguments.length === 1
-      ) {
-        const items = resolveActorArray(inner.expression.expression, env);
-        const cb = unwrap(inner.arguments[0]);
-        if (!ts.isArrowFunction(cb)) throw new Error(`Expected arrow in .filter()`);
-        const itemVarName = cb.parameters[0].name.getText();
-        const predBody = ts.isBlock(cb.body)
-          ? unwrap(cb.body.statements.find(ts.isReturnStatement)!.expression!)
-          : unwrap(cb.body);
-        if (items.length === 0) return "0";
-        const terms = items.map((item) => {
-          const pred = compileExpr(predBody, {
-            ...env,
-            actorLocals: { ...(env.actorLocals ?? {}), [itemVarName]: item },
-          });
-          return `(ite ${pred} 1 0)`;
-        });
-        return terms.length === 1 ? terms[0] : `(+ ${terms.join(" ")})`;
+      if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression) && inner.expression.name.text === "filter") {
+        const cb = unwrap(inner.arguments[0]) as ts.ArrowFunction;
+        const vName = cb.parameters[0].name.getText();
+        const pred = arrowBody(cb);
+        const terms = resolveActors(inner.expression.expression, env).map(
+          (item) => `(ite ${compileExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [vName]: item } })} 1 0)`,
+        );
+        return terms.length === 0 ? "0" : terms.length === 1 ? terms[0] : `(+ ${terms.join(" ")})`;
       }
     }
 
-    // `.some((x) => pred)` / `.every((x) => pred)`
-    if (
-      ts.isCallExpression(e) &&
-      ts.isPropertyAccessExpression(e.expression) &&
-      (e.expression.name.text === "some" || e.expression.name.text === "every") &&
-      e.arguments.length === 1
-    ) {
-      const method = e.expression.name.text;
-      const items = resolveActorArray(e.expression.expression, env);
-      const cb = unwrap(e.arguments[0]);
-      if (!ts.isArrowFunction(cb)) throw new Error(`Expected arrow in .${method}()`);
-      const itemVarName = cb.parameters[0].name.getText();
-      const predBody = ts.isBlock(cb.body)
-        ? unwrap(cb.body.statements.find(ts.isReturnStatement)!.expression!)
-        : unwrap(cb.body);
-      const clauses = items.map((item) =>
-        compileExpr(predBody, {
-          ...env,
-          actorLocals: { ...(env.actorLocals ?? {}), [itemVarName]: item },
-        }),
-      );
-      return method === "some" ? smtOr(clauses) : smtAnd(clauses);
-    }
-
-    // `Math.max(a, b)` / `Math.min(a, b)`
-    if (
-      ts.isCallExpression(e) &&
-      ts.isPropertyAccessExpression(e.expression) &&
-      ts.isIdentifier(e.expression.expression) &&
-      e.expression.expression.text === "Math" &&
-      (e.expression.name.text === "max" || e.expression.name.text === "min") &&
-      e.arguments.length === 2
-    ) {
-      const a = compileExpr(e.arguments[0], env);
-      const b = compileExpr(e.arguments[1], env);
-      return e.expression.name.text === "max"
-        ? `(let ((__ma ${a}) (__mb ${b})) (ite (>= __ma __mb) __ma __mb))`
-        : `(let ((__ma ${a}) (__mb ${b})) (ite (<= __ma __mb) __ma __mb))`;
+    if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
+      const m = e.expression.name.text;
+      if (m === "some" || m === "every") {
+        const cb = unwrap(e.arguments[0]) as ts.ArrowFunction;
+        const vName = cb.parameters[0].name.getText();
+        const pred = arrowBody(cb);
+        const clauses = resolveActors(e.expression.expression, env).map((item) =>
+          compileExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [vName]: item } }),
+        );
+        return m === "some" ? smtOr(clauses) : smtAnd(clauses);
+      }
+      if (ts.isIdentifier(e.expression.expression) && e.expression.expression.text === "Math" && (m === "max" || m === "min")) {
+        const op = m === "max" ? ">=" : "<=";
+        return `(let ((__ma ${compileExpr(e.arguments[0], env)}) (__mb ${compileExpr(e.arguments[1], env)})) (ite (${op} __ma __mb) __ma __mb))`;
+      }
     }
 
     if (ts.isIdentifier(e)) {
-      if (env.scalarLocals && Object.prototype.hasOwnProperty.call(env.scalarLocals, e.text)) {
-        return env.scalarLocals[e.text];
-      }
-      throw new Error(`Unknown identifier in proof expression: "${e.text}"`);
+      if (env.scalarLocals && e.text in env.scalarLocals) return env.scalarLocals[e.text];
+      throw new Error(`Unknown identifier: "${e.text}"`);
     }
 
-    if (ts.isPropertyAccessExpression(e)) {
-      const obj = unwrap(e.expression);
+    if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(unwrap(e.expression))) {
+      const name = (unwrap(e.expression) as ts.Identifier).text;
       const prop = e.name.text;
-      if (ts.isIdentifier(obj)) {
-        const name = obj.text;
-        if (env.actorLocals && env.actorLocals[name]) {
-          const v = env.actorLocals[name][prop];
-          if (!v) throw new Error(`Unknown actor field "${prop}"`);
-          return v;
-        }
-        if (env.bindings.s && name === env.bindings.s) {
-          const v = env.snap.s[prop];
-          if (!v) throw new Error(`Unknown state field "${prop}"`);
-          return v;
-        }
-        if (env.bindings.p && name === env.bindings.p) {
-          const v = env.pNames[prop];
-          if (!v) throw new Error(`Unknown param "${prop}"`);
-          return v;
-        }
-        if (env.bindings.d && name === env.bindings.d) {
-          const v = env.derivedNames?.[prop];
-          if (!v) throw new Error(`Unknown derived field "${prop}"`);
-          return v;
-        }
-        if (env.bindings.args && name === env.bindings.args) {
-          const v = env.argNames?.[prop];
-          if (!v) throw new Error(`Unknown arg "${prop}"`);
-          return v;
-        }
-        if (env.bindings.actor && name === env.bindings.actor) {
-          if (!env.actorGroup || env.actorIndex === undefined) {
-            throw new Error(`Referenced actor outside an actor transition`);
-          }
-          const v = env.snap.actors[env.actorGroup][env.actorIndex][prop];
-          if (!v) throw new Error(`Unknown actor field "${prop}"`);
-          return v;
-        }
-      }
+      const map =
+        env.actorLocals?.[name] ??
+        (name === env.bindings.s ? env.snap.s : undefined) ??
+        (name === env.bindings.p ? env.pNames : undefined) ??
+        (name === env.bindings.d ? env.derivedNames : undefined) ??
+        (name === env.bindings.args ? env.argNames : undefined) ??
+        (name === env.bindings.actor ? env.snap.actors[env.actorGroup!][env.actorIndex!] : undefined);
+      if (map?.[prop]) return map[prop];
       throw new Error(`Unsupported property access: ${e.getText()}`);
     }
 
     if (ts.isNumericLiteral(e)) return smtInt(Number(e.text));
-
-    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) {
-      const idx = stateIndex.get(e.text);
-      if (idx === undefined) throw new Error(`Unknown state literal "${e.text}"`);
-      return smtInt(idx);
-    }
-
+    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return smtInt(stateIndex.get(e.text)!);
     if (e.kind === ts.SyntaxKind.TrueKeyword) return "true";
     if (e.kind === ts.SyntaxKind.FalseKeyword) return "false";
-
     if (ts.isPrefixUnaryExpression(e)) {
       const inner = compileExpr(e.operand, env);
-      if (e.operator === ts.SyntaxKind.ExclamationToken) return `(not ${inner})`;
-      if (e.operator === ts.SyntaxKind.MinusToken) return `(- 0 ${inner})`;
-      throw new Error(`Unsupported unary op: ${e.getText()}`);
+      return e.operator === ts.SyntaxKind.ExclamationToken ? `(not ${inner})` : `(- 0 ${inner})`;
     }
-
     if (ts.isConditionalExpression(e)) {
       return `(ite ${compileExpr(e.condition, env)} ${compileExpr(e.whenTrue, env)} ${compileExpr(e.whenFalse, env)})`;
     }
-
-    if (ts.isBinaryExpression(e)) {
-      const l = compileExpr(e.left, env);
-      const r = compileExpr(e.right, env);
-      switch (e.operatorToken.kind) {
-        case ts.SyntaxKind.PlusToken:
-          return `(+ ${l} ${r})`;
-        case ts.SyntaxKind.MinusToken:
-          return `(- ${l} ${r})`;
-        case ts.SyntaxKind.AsteriskToken:
-          return `(* ${l} ${r})`;
-        case ts.SyntaxKind.LessThanToken:
-          return `(< ${l} ${r})`;
-        case ts.SyntaxKind.LessThanEqualsToken:
-          return `(<= ${l} ${r})`;
-        case ts.SyntaxKind.GreaterThanToken:
-          return `(> ${l} ${r})`;
-        case ts.SyntaxKind.GreaterThanEqualsToken:
-          return `(>= ${l} ${r})`;
-        case ts.SyntaxKind.EqualsEqualsEqualsToken:
-        case ts.SyntaxKind.EqualsEqualsToken:
-          return `(= ${l} ${r})`;
-        case ts.SyntaxKind.ExclamationEqualsEqualsToken:
-        case ts.SyntaxKind.ExclamationEqualsToken:
-          return `(not (= ${l} ${r}))`;
-        case ts.SyntaxKind.AmpersandAmpersandToken:
-          return `(and ${l} ${r})`;
-        case ts.SyntaxKind.BarBarToken:
-          return `(or ${l} ${r})`;
-        default:
-          throw new Error(`Unsupported binary op: ${e.operatorToken.getText()}`);
-      }
+    if (ts.isBinaryExpression(e) && BIN_OPS[e.operatorToken.kind]) {
+      return BIN_OPS[e.operatorToken.kind]!(compileExpr(e.left, env), compileExpr(e.right, env));
     }
-
-    throw new Error(`Unsupported expression in proof DSL: ${e.getText()}`);
+    throw new Error(`Unsupported proof expression: ${e.getText()}`);
   }
 
   function initialAssertions(snap: SmtSnapshotNames, pNames: Record<string, string>): string[] {
-    const out: string[] = [];
-    for (const f of flow.fields) {
-      if (f.initialExpr) {
-        const rhs = compileExpr(f.initialExpr, {
-          bindings: { p: flow.initialParamName ?? "p" },
-          snap,
-          pNames,
-        });
-        out.push(`(= ${snap.s[f.name]} ${rhs})`);
-      } else if (f.kind === "state") {
-        out.push(`(= ${snap.s[f.name]} ${smtInt(stateIndex.get(String(f.initialLiteral))!)})`);
-      } else if (f.kind === "bool") {
-        out.push(`(= ${snap.s[f.name]} ${smtBool(Boolean(f.initialLiteral))})`);
-      } else {
-        out.push(`(= ${snap.s[f.name]} ${smtInt(Number(f.initialLiteral))})`);
-      }
-    }
-    for (const g of flow.actors) {
-      for (let i = 0; i < g.count; i++) {
-        for (const f of g.fields) {
-          out.push(
-            `(= ${snap.actors[g.name][i][f.name]} ${
-              f.kind === "bool"
-                ? smtBool(Boolean(f.initialLiteral))
-                : smtInt(Number(f.initialLiteral))
-            })`,
-          );
-        }
-      }
-    }
-    return out;
-  }
-
-  function invariantExpr(
-    inv: ParsedInvariant,
-    snap: SmtSnapshotNames,
-    pNames: Record<string, string>,
-  ): string {
-    return wrapDerived(snap, pNames, (derivedNames) =>
-      wrapLocals(
-        inv.fnBody.locals,
-        { bindings: inv.bindings, snap, pNames, derivedNames },
-        (env) => compileExpr(inv.fnBody.returnExpr, env),
+    return [
+      ...flow.fields.map((f) => {
+        const rhs = f.initialExpr
+          ? compileExpr(f.initialExpr, { bindings: { p: flow.initialParamName ?? "p" }, snap, pNames })
+          : f.kind === "state"
+            ? smtInt(stateIndex.get(String(f.initialLiteral))!)
+            : smtLit(f.kind, f.initialLiteral as number | boolean);
+        return `(= ${snap.s[f.name]} ${rhs})`;
+      }),
+      ...flow.actors.flatMap((g) =>
+        snap.actors[g.name].flatMap((av) =>
+          g.fields.map((f) => `(= ${av[f.name]} ${smtLit(f.kind as "int" | "bool", f.initialLiteral as number | boolean)})`),
+        ),
       ),
-    );
+    ];
   }
 
-  function allInvariantsExpr(snap: SmtSnapshotNames, pNames: Record<string, string>): string {
-    return wrapDerived(snap, pNames, (derivedNames) =>
+  const invariantExpr = (inv: ParsedInvariant, snap: SmtSnapshotNames, pNames: Record<string, string>) =>
+    wrapDerived(snap, pNames, (derivedNames) =>
+      wrapLocals(inv.fnBody.locals, { bindings: inv.bindings, snap, pNames, derivedNames }, (e) => compileExpr(inv.fnBody.returnExpr, e)),
+    );
+
+  const allInvariantsExpr = (snap: SmtSnapshotNames, pNames: Record<string, string>) =>
+    wrapDerived(snap, pNames, (derivedNames) =>
       smtAnd(
         flow.invariants.map((inv) =>
-          wrapLocals(
-            inv.fnBody.locals,
-            { bindings: inv.bindings, snap, pNames, derivedNames },
-            (env) => compileExpr(inv.fnBody.returnExpr, env),
-          ),
+          wrapLocals(inv.fnBody.locals, { bindings: inv.bindings, snap, pNames, derivedNames }, (e) => compileExpr(inv.fnBody.returnExpr, e)),
         ),
       ),
     );
-  }
 
   function transitionExpr(
     inst: ActionInstance,
@@ -453,215 +258,100 @@ export function createSmtEncoder(flow: ParsedFlow) {
     post: SmtSnapshotNames,
   ): string {
     const { t, actorIndex } = inst;
+    const baseEnv = (bindings: CtxBindings, derivedNames: Record<string, string>): SmtEnv => ({
+      bindings, snap: pre, pNames, derivedNames, argNames: aNames, actorGroup: t.actorGroup, actorIndex,
+    });
+
     return wrapDerived(pre, pNames, (derivedNames) => {
-      const conds: string[] = [];
-      conds.push(
-        smtOr(t.from.map((st) => `(= ${pre.s.status} ${smtInt(stateIndex.get(st)!)})`)),
-      );
-
+      const conds = [smtOr(t.from.map((st) => `(= ${pre.s.status} ${smtInt(stateIndex.get(st)!)})`))];
       if (t.guard) {
-        conds.push(
-          wrapLocals(
-            t.guard.fnBody.locals,
-            {
-              bindings: t.guard.bindings,
-              snap: pre,
-              pNames,
-              derivedNames,
-              argNames: aNames,
-              actorGroup: t.actorGroup,
-              actorIndex,
-            },
-            (env) => compileExpr(t.guard!.fnBody.returnExpr, env),
-          ),
-        );
+        conds.push(wrapLocals(t.guard.fnBody.locals, baseEnv(t.guard.bindings, derivedNames), (e) => compileExpr(t.guard!.fnBody.returnExpr, e)));
       }
-
       conds.push(
-        wrapLocals(
-          t.apply.locals,
-          {
-            bindings: t.apply.bindings,
-            snap: pre,
-            pNames,
-            derivedNames,
-            argNames: aNames,
-            actorGroup: t.actorGroup,
-            actorIndex,
-          },
-          (env) => {
-            const eqs: string[] = [];
-            for (const f of flow.fields) {
-              if (f.name === "status" && t.to !== undefined) {
-                eqs.push(`(= ${post.s.status} ${smtInt(stateIndex.get(t.to)!)})`);
-              } else if (t.apply.updates[f.name]) {
-                eqs.push(`(= ${post.s[f.name]} ${compileExpr(t.apply.updates[f.name], env)})`);
-              } else {
-                eqs.push(`(= ${post.s[f.name]} ${pre.s[f.name]})`);
-              }
-            }
-            return smtAnd(eqs);
-          },
+        wrapLocals(t.apply.locals, baseEnv(t.apply.bindings, derivedNames), (e) =>
+          smtAnd(
+            flow.fields.map((f) =>
+              f.name === "status" && t.to !== undefined
+                ? `(= ${post.s.status} ${smtInt(stateIndex.get(t.to)!)})`
+                : t.apply.updates[f.name]
+                  ? `(= ${post.s[f.name]} ${compileExpr(t.apply.updates[f.name], e)})`
+                  : `(= ${post.s[f.name]} ${pre.s[f.name]})`,
+            ),
+          ),
         ),
       );
-
-      if (flow.actors.length > 0) {
-        const actorEqs: string[] = [];
-        for (const g of flow.actors) {
-          for (let i = 0; i < g.count; i++) {
-            const isTarget = t.actorGroup === g.name && actorIndex === i && t.applyActor;
-            if (isTarget) {
-              actorEqs.push(
-                wrapLocals(
-                  t.applyActor!.locals,
-                  {
-                    bindings: t.applyActor!.bindings,
-                    snap: pre,
-                    pNames,
-                    derivedNames,
-                    argNames: aNames,
-                    actorGroup: t.actorGroup,
-                    actorIndex,
-                  },
-                  (env) => {
-                    const eqs: string[] = [];
-                    for (const f of g.fields) {
-                      if (t.applyActor!.updates[f.name]) {
-                        eqs.push(
-                          `(= ${post.actors[g.name][i][f.name]} ${compileExpr(t.applyActor!.updates[f.name], env)})`,
-                        );
-                      } else {
-                        eqs.push(
-                          `(= ${post.actors[g.name][i][f.name]} ${pre.actors[g.name][i][f.name]})`,
-                        );
-                      }
-                    }
-                    return smtAnd(eqs);
-                  },
+      for (const g of flow.actors) {
+        for (let i = 0; i < g.count; i++) {
+          if (t.actorGroup === g.name && actorIndex === i && t.applyActor) {
+            conds.push(
+              wrapLocals(t.applyActor.locals, baseEnv(t.applyActor.bindings, derivedNames), (e) =>
+                smtAnd(
+                  g.fields.map((f) =>
+                    t.applyActor!.updates[f.name]
+                      ? `(= ${post.actors[g.name][i][f.name]} ${compileExpr(t.applyActor!.updates[f.name], e)})`
+                      : `(= ${post.actors[g.name][i][f.name]} ${pre.actors[g.name][i][f.name]})`,
+                  ),
                 ),
-              );
-            } else {
-              for (const f of g.fields) {
-                actorEqs.push(
-                  `(= ${post.actors[g.name][i][f.name]} ${pre.actors[g.name][i][f.name]})`,
-                );
-              }
-            }
+              ),
+            );
+          } else {
+            for (const f of g.fields) conds.push(`(= ${post.actors[g.name][i][f.name]} ${pre.actors[g.name][i][f.name]})`);
           }
         }
-        conds.push(smtAnd(actorEqs));
       }
-
       return smtAnd(conds);
     });
   }
 
-  function snapshotVarList(snap: SmtSnapshotNames): string[] {
-    const out: string[] = flow.fields.map((f) => snap.s[f.name]);
-    for (const g of flow.actors) {
-      for (let i = 0; i < g.count; i++) {
-        for (const f of g.fields) out.push(snap.actors[g.name][i][f.name]);
-      }
-    }
-    return out;
-  }
+  const snapshotVarList = (snap: SmtSnapshotNames) => [
+    ...flow.fields.map((f) => snap.s[f.name]),
+    ...flow.actors.flatMap((g) => snap.actors[g.name].flatMap((av) => g.fields.map((f) => av[f.name]))),
+  ];
 
-  function decodeValuesToParams(
-    vals: Map<string, string>,
-    pNames: Record<string, string>,
-  ): Record<string, number | boolean> {
-    const out: Record<string, number | boolean> = {};
-    for (const p of flow.params) {
-      const raw = vals.get(pNames[p.name]) ?? "0";
-      out[p.name] = p.kind === "bool" ? raw === "true" : parseSmtInt(raw);
-    }
-    return out;
-  }
+  const decodeScalar = (kind: "int" | "bool", raw: string | undefined) =>
+    kind === "bool" ? raw === "true" : parseSmtInt(raw ?? "0");
 
-  function decodeValuesToSnapshot(
-    vals: Map<string, string>,
-    snap: SmtSnapshotNames,
-  ) {
-    const s: Record<string, string | number | boolean> = {};
-    for (const f of flow.fields) {
-      const raw = vals.get(snap.s[f.name]) ?? "0";
-      if (f.kind === "state") {
-        const idx = parseSmtInt(raw);
-        s[f.name] = flow.states[idx] ?? `?(${idx})`;
-      } else if (f.kind === "bool") {
-        s[f.name] = raw === "true";
-      } else {
-        s[f.name] = parseSmtInt(raw);
-      }
-    }
+  const decodeValuesToParams = (vals: Map<string, string>, pNames: Record<string, string>) =>
+    Object.fromEntries(flow.params.map((p) => [p.name, decodeScalar(p.kind, vals.get(pNames[p.name]))]));
+
+  function decodeValuesToSnapshot(vals: Map<string, string>, snap: SmtSnapshotNames) {
+    const s = Object.fromEntries(
+      flow.fields.map((f) => {
+        const raw = vals.get(snap.s[f.name]);
+        return [
+          f.name,
+          f.kind === "state" ? (flow.states[parseSmtInt(raw ?? "0")] ?? `?`) : decodeScalar(f.kind, raw),
+        ];
+      }),
+    );
     if (flow.actors.length === 0) return { s };
-    const actors: Record<string, Record<string, string | number | boolean>[]> = {};
-    for (const g of flow.actors) {
-      actors[g.name] = [];
-      for (let i = 0; i < g.count; i++) {
-        const a: Record<string, string | number | boolean> = {};
-        for (const f of g.fields) {
-          const raw = vals.get(snap.actors[g.name][i][f.name]) ?? "0";
-          a[f.name] = f.kind === "bool" ? raw === "true" : parseSmtInt(raw);
-        }
-        actors[g.name].push(a);
-      }
-    }
+    const actors = Object.fromEntries(
+      flow.actors.map((g) => [
+        g.name,
+        snap.actors[g.name].map((av) =>
+          Object.fromEntries(g.fields.map((f) => [f.name, decodeScalar(f.kind as "int" | "bool", vals.get(av[f.name]))])),
+        ),
+      ]),
+    );
     return { s, actors };
   }
 
-  function decodeValuesToArgs(
-    vals: Map<string, string>,
-    t: ParsedTransition,
-    aNames: Record<string, string>,
-  ) {
-    if (t.args.length === 0) return undefined;
-    const out: Record<string, number | boolean> = {};
-    for (const a of t.args) {
-      const raw = vals.get(aNames[a.name]) ?? "0";
-      out[a.name] = a.kind === "bool" ? raw === "true" : parseSmtInt(raw);
-    }
-    return out;
-  }
+  const decodeValuesToArgs = (vals: Map<string, string>, t: ParsedTransition, aNames: Record<string, string>) =>
+    t.args.length === 0
+      ? undefined
+      : Object.fromEntries(t.args.map((a) => [a.name, decodeScalar(a.kind, vals.get(aNames[a.name]))]));
 
-  const actionInstances: ActionInstance[] = [];
-  for (const t of flow.transitions) {
-    if (t.actorGroup) {
-      const group = flow.actors.find((g) => g.name === t.actorGroup);
-      if (!group) throw new Error(`Transition "${t.name}" references unknown actor "${t.actorGroup}"`);
-      for (let i = 0; i < group.count; i++) {
-        actionInstances.push({ t, actorIndex: i, label: `${group.name}#${i}` });
-      }
-    } else {
-      actionInstances.push({ t, label: "" });
-    }
-  }
+  const actionInstances: ActionInstance[] = flow.transitions.flatMap((t) => {
+    if (!t.actorGroup) return [{ t, label: "" }];
+    const g = flow.actors.find((a) => a.name === t.actorGroup);
+    if (!g) throw new Error(`Transition "${t.name}" references unknown actor "${t.actorGroup}"`);
+    return Array.from({ length: g.count }, (_, i) => ({ t, actorIndex: i, label: `${g.name}#${i}` }));
+  });
 
   return {
-    stateIndex,
-    paramNames,
-    paramDecls,
-    paramAssertions,
-    snapshotNames,
-    snapshotDecls,
-    domainAssertions,
-    argNames,
-    argDecls,
-    initialAssertions,
-    invariantExpr,
-    allInvariantsExpr,
-    transitionExpr,
-    snapshotVarList,
-    decodeValuesToParams,
-    decodeValuesToSnapshot,
-    decodeValuesToArgs,
+    stateIndex, paramNames, paramDecls, paramAssertions, snapshotNames, snapshotDecls,
+    domainAssertions, argNames, argDecls, initialAssertions, invariantExpr, allInvariantsExpr,
+    transitionExpr, snapshotVarList, decodeValuesToParams, decodeValuesToSnapshot, decodeValuesToArgs,
     actionInstances,
   };
-}
-
-export function parseSmtInt(raw: string): number {
-  const s = raw.trim();
-  const neg = s.match(/^\(\s*-\s*(\d+)\s*\)$/);
-  if (neg) return -Number(neg[1]);
-  return Number(s);
 }
