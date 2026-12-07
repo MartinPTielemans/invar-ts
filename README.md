@@ -4,6 +4,8 @@
 
 Write critical app flows (payment ledgers, concurrent row locks, job leases, permissions, sync engines) **once** in pure TypeScript. Run that exact code in production—and mathematically prove its invariants across **every possible input, timeline, and concurrent actor** using Z3 in **~2 ms**.
 
+**[Try the live Z3 WASM Playground →](https://martinptielemans.github.io/invar-ts/)** (runs real TypeScript AST → SMT-LIB2 → Z3 WebAssembly 100% in your browser, with counterexample traces & Vitest export).
+
 ---
 
 ## Why

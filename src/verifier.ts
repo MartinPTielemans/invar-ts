@@ -212,8 +212,9 @@ function buildUnrolledSystem(
   return { pNames, snaps, decls, asserts, actNames, argGrid, valVars };
 }
 
-export async function verifyFlowSource(
+export async function verifyFlowSourceWithBackend(
   source: string,
+  backend: SmtSolverBackend,
   filePath = "<inline>.flow.ts",
   options: VerifyOptions = {},
 ): Promise<FlowVerificationReport[]> {
@@ -223,12 +224,19 @@ export async function verifyFlowSource(
   const shouldReplay = options.replay ?? false;
   const emitSmtDir = options.emitSmtDir;
   if (emitSmtDir) fs.mkdirSync(emitSmtDir, { recursive: true });
-  const backend = getSolverBackend();
   const reports: FlowVerificationReport[] = [];
   for (const flow of parseFlowsFromSource(source, filePath)) {
     reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir }));
   }
   return reports;
+}
+
+export async function verifyFlowSource(
+  source: string,
+  filePath = "<inline>.flow.ts",
+  options: VerifyOptions = {},
+): Promise<FlowVerificationReport[]> {
+  return verifyFlowSourceWithBackend(source, getSolverBackend(), filePath, options);
 }
 
 export async function verifyFlowFiles(

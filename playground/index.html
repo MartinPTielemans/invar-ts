@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>invar-ts Playground — Formal Invariant Verification for TypeScript</title>
+    <meta
+      name="description"
+      content="Run real Z3 WASM formal verification on TypeScript state machines and multi-actor concurrency flows directly in your browser."
+    />
+    <link rel="stylesheet" href="./styles.css" />
+    <script src="./coi-serviceworker.js"></script>
+    <script src="./z3-built.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <span class="brand-mark">∀</span>
+        <div>
+          <h1>invar-ts <span class="subtitle">Z3 WASM Playground</span></h1>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span id="z3-status" class="pill"><span class="dot"></span><span id="z3-status-text">Initializing Z3 WASM…</span></span>
+        <button id="share-btn" class="secondary" type="button">Copy Share Link</button>
+        <a class="header-link" href="https://github.com/MartinPTielemans/invar-ts" target="_blank" rel="noreferrer">GitHub</a>
+        <a class="header-link" href="https://www.npmjs.com/package/invar-ts" target="_blank" rel="noreferrer">npm</a>
+      </div>
+    </header>
+
+    <div class="toolbar">
+      <div id="example-buttons" class="examples"></div>
+      <div class="controls">
+        <label class="select-label">
+          k-induction
+          <select id="k-select">
+            <option value="1">k = 1</option>
+            <option value="2">k = 2</option>
+            <option value="3" selected>k = 3</option>
+            <option value="5">k = 5</option>
+          </select>
+        </label>
+        <button id="verify-btn" class="primary" type="button">
+          Verify with Z3 <span class="kbd">⌘↵</span>
+        </button>
+      </div>
+    </div>
+
+    <main>
+      <section class="pane editor-pane">
+        <div class="pane-header">
+          <span id="file-label" class="pane-title">medusa-concurrent-capture.buggy.flow.ts</span>
+          <span>100% client-side · TS AST → SMT-LIB2 → Z3 WASM</span>
+        </div>
+        <div class="editor-wrap">
+          <textarea id="editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+        </div>
+      </section>
+
+      <section class="pane results-pane">
+        <div class="pane-header">
+          <div class="tabs">
+            <button id="tab-proof" class="tab-btn active" type="button">Verification</button>
+            <button id="tab-test" class="tab-btn" type="button">Generated Test</button>
+          </div>
+          <span id="timing-label"></span>
+        </div>
+        <div id="results-body" class="results-body">
+          <div class="empty-state">Loading Z3 WebAssembly solver…</div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

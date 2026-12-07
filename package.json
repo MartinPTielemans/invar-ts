@@ -38,6 +38,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "build:playground": "node playground/build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
     "verify:examples": "node dist/cli.js verify examples/medusa-payment-ledger.flow.ts examples/medusa-concurrent-capture.fixed.flow.ts examples/bullmq-job-lease.flow.ts"
@@ -57,7 +58,8 @@
     "z3-solver": "^4.14.1"
   },
   "devDependencies": {
-    "@types/node": "^22.13.0"
+    "@types/node": "^22.13.0",
+    "esbuild": "^0.28.2"
   },
   "engines": {
     "node": ">=20"
