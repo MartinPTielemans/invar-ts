@@ -60,7 +60,15 @@ export function defineFlow(config) {
             }
             else if (typeof spec === "object" && spec !== null) {
                 const sSpec = spec;
-                if (sSpec.type === "index") {
+                if (sSpec.type === "bool") {
+                    if (typeof val !== "boolean")
+                        return `Arg "${aName}" must be boolean`;
+                }
+                else if (sSpec.type === "enum") {
+                    if (typeof val !== "string" || !sSpec.enum.includes(val))
+                        return `Invalid enum arg "${aName}"=${JSON.stringify(val)}`;
+                }
+                else if (sSpec.type === "index") {
                     const table = recs[sSpec.record];
                     if (typeof val !== "number" || !Number.isInteger(val) || !table || val < 0 || val >= table.length) {
                         return `Arg "${aName}"=${val} out of bounds for record "${sSpec.record}"`;
@@ -103,11 +111,24 @@ export function defineFlow(config) {
             if (!spec)
                 continue;
             const list = recs[k];
-            const idx = spec.at(ctx);
-            if (!list || typeof idx !== "number" || !Number.isInteger(idx) || idx < 0 || idx >= list.length) {
-                return `Record update index ${idx} out of bounds for "${k}"`;
+            if (!list)
+                return `Unknown record table "${k}"`;
+            if (spec.all) {
+                out.push({ key: k, mode: "all", spec });
             }
-            out.push({ key: k, idx, spec });
+            else if (spec.where) {
+                out.push({ key: k, mode: "where", spec });
+            }
+            else if (spec.at) {
+                const idx = spec.at(ctx);
+                if (typeof idx !== "number" || !Number.isInteger(idx) || idx < 0 || idx >= list.length) {
+                    return `Record update index ${idx} out of bounds for "${k}"`;
+                }
+                out.push({ key: k, mode: "at", idx, spec });
+            }
+            else {
+                return `Record update for "${k}" must specify at, where, or all: true`;
+            }
         }
         return out;
     }
@@ -134,9 +155,18 @@ export function defineFlow(config) {
         }
         const recs = (inst.records ?? {});
         const nextRecords = { ...recs };
-        for (const { key, idx, spec } of recordTargets) {
-            const updated = spec.update({ ...ctx, record: recs[key][idx] });
-            nextRecords[key] = recs[key].map((item, i) => (i === idx ? { ...updated } : item));
+        for (const target of recordTargets) {
+            const { key, mode, idx, spec } = target;
+            if (mode === "all") {
+                nextRecords[key] = recs[key].map((item) => ({ ...spec.update({ ...ctx, record: item }) }));
+            }
+            else if (mode === "where") {
+                nextRecords[key] = recs[key].map((item) => spec.where({ ...ctx, record: item }) ? { ...spec.update({ ...ctx, record: item }) } : item);
+            }
+            else {
+                const updated = spec.update({ ...ctx, record: recs[key][idx] });
+                nextRecords[key] = recs[key].map((item, i) => (i === idx ? { ...updated } : item));
+            }
         }
         return { s: { ...applied, status: t.to ?? applied.status }, p: inst.p, actors: nextActors, records: nextRecords };
     }

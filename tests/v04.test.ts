@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -7,7 +8,7 @@ import { defineFlow } from "../dist/index.js";
 import { createConformanceTracker, ConformanceError } from "../dist/test.js";
 import { discoverFlowFiles } from "../dist/mcp.js";
 import { runSetup } from "../dist/setup.js";
-import { evaluateCasesInZ3, shutdownZ3, verifyFlowFiles, verifyFlowSource } from "../dist/verifier.js";
+import { evaluateCasesInZ3, parseFlowsFromSource, shutdownZ3, verifyFlowFiles, verifyFlowSource } from "../dist/verifier.js";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -207,11 +208,12 @@ describe("invar-ts v0.4 — starter audit templates, differential check, and set
     "lost-update-rmw.flow.ts",
     "preview-rollback-authz.flow.ts",
     "checkout-capture-ledger.flow.ts",
+    "revocation-ordering-race.flow.ts",
   ].map((f) => path.join(templatesDir, f));
 
-  it("verifies all 4 starter audit templates catch their bugs with confirmed JS replay and zero dead transitions", async () => {
+  it("verifies all 5 starter audit templates catch their bugs with confirmed JS replay and zero dead transitions", async () => {
     const reports = await verifyFlowFiles(templateFiles, { maxDepth: 6, replay: true });
-    assert.equal(reports.length, 4);
+    assert.equal(reports.length, 5);
     for (const r of reports) {
       assert.ok(r.reachability.every((x) => x.reachable), `Dead transition in ${r.flowName}`);
       const violated = r.results.filter((x) => x.status === "violated");
@@ -264,6 +266,7 @@ describe("invar-ts v0.4 — starter audit templates, differential check, and set
           "lost-update-rmw.flow.ts",
           "preview-rollback-authz.flow.ts",
           "checkout-capture-ledger.flow.ts",
+          "revocation-ordering-race.flow.ts",
         ]) {
           assert.ok(
             fs.existsSync(path.join(tmp, dir, "skills", "invar-audit", "templates", f)),
@@ -276,5 +279,210 @@ describe("invar-ts v0.4 — starter audit templates, differential check, and set
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe("invar-ts v0.4.1 — soundness fixes, bulk applyRecords, immutability framing, and CLI polish", () => {
+  it("lowers whole-object ternaries in apply/applyRecords.update instead of silently turning them into no-ops", async () => {
+    const src = `
+      import { defineFlow } from "invar-ts";
+      const ALLOW_BYPASS = true;
+      export const TernaryUpdateFlow = defineFlow({
+        name: "TernaryUpdateFlow",
+        states: ["active"],
+        records: {
+          rows: { count: 2, initial: { count: 0, flagged: false } },
+        },
+        initial: { status: "active" as const },
+        invariants: {
+          neverFlagged: ({ records }) => records.rows.every((r) => !r.flagged),
+        },
+        transitions: (t) => ({
+          touch: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "rows" }, trigger: { type: "bool" } },
+            applyRecords: {
+              rows: {
+                at: ({ args }) => args.id,
+                update: ({ record, args }) =>
+                  ALLOW_BYPASS && args.trigger ? { ...record, flagged: true } : record,
+              },
+            },
+          }),
+        }),
+      });
+    `;
+    const [report] = await verifyFlowSource(src, "<ternary-update>.flow.ts");
+    assert.equal(report.results[0].status, "violated");
+    assert.equal(report.results[0].trace?.steps[0].args?.trigger, true);
+    assert.ok(report.reachability.every((r) => r.reachable));
+  });
+
+  it("rejects conditional spreads in invariants/transitions and unsupported return shapes loudly", () => {
+    const spreadSrc = `
+      import { defineFlow } from "invar-ts";
+      const X = true;
+      export const BadSpread = defineFlow({
+        name: "BadSpread",
+        states: ["a"],
+        initial: { status: "a" as const },
+        invariants: { ...(X ? { ok: () => true } : {}) },
+        transitions: {},
+      });
+    `;
+    assert.throws(() => parseFlowsFromSource(spreadSrc, "<bad-spread>.flow.ts"), /Unsupported spread/);
+
+    const badReturnSrc = `
+      import { defineFlow } from "invar-ts";
+      export const BadReturn = defineFlow({
+        name: "BadReturn",
+        states: ["a"],
+        initial: { status: "a" as const, n: 0 },
+        invariants: { ok: () => true },
+        transitions: {
+          go: { from: ["a"], apply: ({ s }) => helper(s) },
+        },
+      });
+    `;
+    assert.throws(() => parseFlowsFromSource(badReturnSrc, "<bad-return>.flow.ts"), /Unsupported return expression/);
+  });
+
+  it("automatically frames unwritten immutable record fields so 1-induction succeeds without boilerplate lemmas", async () => {
+    const src = `
+      import { defineFlow } from "invar-ts";
+      export const ImmutableRecordField = defineFlow({
+        name: "ImmutableRecordField",
+        states: ["active"],
+        records: {
+          users: {
+            count: 2,
+            initial: (i) => ({
+              tenant: i,
+              role: (i === 0 ? "admin" : "member") as "admin" | "member",
+              touched: false,
+            }),
+          },
+        },
+        initial: { status: "active" as const },
+        invariants: {
+          adminIsTenantZero: ({ records }) => records.users[0].tenant === 0 && records.users[0].role === "admin",
+          memberIsTenantOne: ({ records }) => records.users[1].tenant === 1 && records.users[1].role === "member",
+        },
+        transitions: (t) => ({
+          touch: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "users" } },
+            applyRecords: {
+              users: {
+                at: ({ args }) => args.id,
+                update: ({ record }) => ({ ...record, touched: true }),
+              },
+            },
+          }),
+        }),
+      });
+    `;
+    const [report] = await verifyFlowSource(src, "<immutable-record>.flow.ts");
+    assert.equal(report.results[0].status, "proven");
+    assert.equal(report.results[1].status, "proven");
+    assert.ok(report.reachability.every((r) => r.reachable));
+  });
+
+  it("supports bulk applyRecords with where and all: true in runtime and Z3", async () => {
+    const Flow = defineFlow({
+      name: "BulkSessionRevoke",
+      states: ["active"] as const,
+      records: {
+        sessions: {
+          count: 3,
+          initial: (i) => ({ userId: i < 2 ? 0 : 1, alive: true }),
+        },
+      },
+      initial: () => ({ status: "active" as const, user0Revoked: false }),
+      invariants: {
+        revokedUserHasNoLiveSession: ({ s, records }) =>
+          !s.user0Revoked || records.sessions.every((row) => row.userId !== 0 || !row.alive),
+      },
+      transitions: (t) => ({
+        revokeUser0: t.on({
+          from: ["active"],
+          apply: ({ s }) => ({ ...s, user0Revoked: true }),
+          applyRecords: {
+            sessions: {
+              where: ({ record }) => record.userId === 0,
+              update: ({ record }) => ({ ...record, alive: false }),
+            },
+          },
+        }),
+        revokeAll: t.on({
+          from: ["active"],
+          apply: ({ s }) => ({ ...s, user0Revoked: true }),
+          applyRecords: {
+            sessions: {
+              all: true,
+              update: ({ record }) => ({ ...record, alive: false }),
+            },
+          },
+        }),
+      }),
+    });
+
+    const inst = Flow.init();
+    const afterU0 = Flow.step(inst, "revokeUser0");
+    assert.deepEqual(afterU0.records.sessions.map((r) => r.alive), [false, false, true]);
+    const afterAll = Flow.step(inst, "revokeAll");
+    assert.deepEqual(afterAll.records.sessions.map((r) => r.alive), [false, false, false]);
+
+    const src = `
+      import { defineFlow } from "invar-ts";
+      export const BulkSessionRevoke = defineFlow({
+        name: "BulkSessionRevoke",
+        states: ["active"],
+        records: {
+          sessions: { count: 3, initial: (i) => ({ userId: i < 2 ? 0 : 1, alive: true }) },
+        },
+        initial: () => ({ status: "active" as const, user0Revoked: false }),
+        invariants: {
+          revokedUserHasNoLiveSession: ({ s, records }) =>
+            !s.user0Revoked || records.sessions.every((row) => row.userId !== 0 || !row.alive),
+        },
+        transitions: (t) => ({
+          revokeUser0: t.on({
+            from: ["active"],
+            apply: ({ s }) => ({ ...s, user0Revoked: true }),
+            applyRecords: {
+              sessions: {
+                where: ({ record }) => record.userId === 0,
+                update: ({ record }) => ({ ...record, alive: false }),
+              },
+            },
+          }),
+          revokeAll: t.on({
+            from: ["active"],
+            apply: ({ s }) => ({ ...s, user0Revoked: true }),
+            applyRecords: {
+              sessions: {
+                all: true,
+                update: ({ record }) => ({ ...record, alive: false }),
+              },
+            },
+          }),
+        }),
+      });
+    `;
+    const [report] = await verifyFlowSource(src, "<bulk-revoke>.flow.ts");
+    assert.equal(report.results[0].status, "proven");
+    assert.ok(report.reachability.every((r) => r.reachable));
+  });
+
+  it("rejects unknown CLI flags with a clear error instead of ENOENT", () => {
+    assert.throws(
+      () =>
+        execFileSync(process.execPath, [path.join(ROOT, "dist", "cli.js"), "verify", "--verbose"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        }),
+      (err: any) => /Unknown option "--verbose"/.test(String(err.stderr)),
+    );
   });
 });

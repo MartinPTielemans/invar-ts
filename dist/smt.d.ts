@@ -29,6 +29,7 @@ export declare function createSmtEncoder(flow: ParsedFlow): {
     argDecls: (t: ParsedTransition, aNames: Record<string, string>) => string[];
     argAssertions: (t: ParsedTransition, aNames: Record<string, string>) => string[];
     initialAssertions: (snap: SmtSnapshotNames, pNames: Record<string, string>) => string[];
+    immutableAssertions: (snap: SmtSnapshotNames, pNames: Record<string, string>) => string[];
     invariantExpr: (inv: ParsedInvariant, snap: SmtSnapshotNames, pNames: Record<string, string>) => string;
     allInvariantsExpr: (snap: SmtSnapshotNames, pNames: Record<string, string>) => string;
     transitionExpr: (inst: ActionInstance, pre: SmtSnapshotNames, aNames: Record<string, string>, pNames: Record<string, string>, post: SmtSnapshotNames) => string;

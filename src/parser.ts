@@ -68,7 +68,9 @@ export interface ArgFieldSpec {
   max?: number;
 }
 export interface ParsedRecordUpdate {
-  at: { bindings: CtxBindings; fnBody: ParsedFnBody };
+  mode: "at" | "where" | "all";
+  at?: { bindings: CtxBindings; fnBody: ParsedFnBody };
+  where?: { bindings: CtxBindings; fnBody: ParsedFnBody };
   update: { bindings: CtxBindings; locals: LocalBinding[]; updates: Record<string, ts.Expression> };
 }
 export interface ParsedTransition {
@@ -93,6 +95,7 @@ export interface ParsedFlow {
   filePath: string;
   states: string[];
   enums: Record<string, string[]>;
+  consts: Record<string, string | number | boolean>;
   params: ParamDef[];
   actors: ActorGroupSpec[];
   records: RecordGroupSpec[];
@@ -142,23 +145,88 @@ function asArrow(expr: ts.Expression | undefined, label: string): ts.ArrowFuncti
   return e;
 }
 
-function objProps(obj: ts.ObjectLiteralExpression): Map<string, ts.Expression> {
+function objProps(obj: ts.ObjectLiteralExpression, label = "object"): Map<string, ts.Expression> {
   const m = new Map<string, ts.Expression>();
   for (const p of obj.properties) {
     if (ts.isPropertyAssignment(p)) m.set(propName(p.name), p.initializer);
     else if (ts.isShorthandPropertyAssignment(p)) m.set(p.name.text, p.name);
+    else if (ts.isSpreadAssignment(p)) {
+      throw new Error(`Unsupported spread in ${label}: ${p.getText()}. Write properties explicitly so invar-ts cannot silently drop rules or fields.`);
+    } else {
+      throw new Error(`Unsupported property in ${label}: ${p.getText()}`);
+    }
   }
   return m;
 }
 
-function objUpdates(obj: ts.ObjectLiteralExpression): Record<string, ts.Expression> {
+function objUpdates(
+  obj: ts.ObjectLiteralExpression,
+  selfBinding: string | undefined,
+  label: string,
+): Record<string, ts.Expression> {
   const out: Record<string, ts.Expression> = {};
   for (const p of obj.properties) {
-    if (ts.isSpreadAssignment(p)) continue;
+    if (ts.isSpreadAssignment(p)) {
+      const target = unwrap(p.expression);
+      if (!ts.isIdentifier(target) || !selfBinding || target.text !== selfBinding) {
+        throw new Error(
+          `Unsupported spread "...${p.expression.getText()}" in ${label}. Only "...${selfBinding ?? "s"}" is supported.`,
+        );
+      }
+      continue;
+    }
     if (ts.isPropertyAssignment(p)) out[propName(p.name)] = unwrap(p.initializer);
     else if (ts.isShorthandPropertyAssignment(p)) out[p.name.text] = p.name;
+    else throw new Error(`Unsupported property in ${label}: ${p.getText()}`);
   }
   return out;
+}
+
+function parseUpdateBody(
+  expr: ts.Expression,
+  selfBinding: string | undefined,
+  expectedKey: string,
+  label: string,
+): Record<string, ts.Expression> {
+  const e = unwrap(expr);
+  if (ts.isIdentifier(e)) {
+    if (selfBinding && e.text === selfBinding) return {};
+    throw new Error(
+      `Unsupported return identifier "${e.text}" in ${label}. Return an object literal, "${selfBinding ?? expectedKey}", or a conditional ternary.`,
+    );
+  }
+  if (ts.isObjectLiteralExpression(e)) {
+    return objUpdates(e, selfBinding, label);
+  }
+  if (ts.isConditionalExpression(e)) {
+    const tUpdates = parseUpdateBody(e.whenTrue, selfBinding, expectedKey, `${label} (then)`);
+    const fUpdates = parseUpdateBody(e.whenFalse, selfBinding, expectedKey, `${label} (else)`);
+    const allFields = new Set([...Object.keys(tUpdates), ...Object.keys(fUpdates)]);
+    const out: Record<string, ts.Expression> = {};
+    for (const field of allFields) {
+      const fallback = () => {
+        if (!selfBinding) {
+          throw new Error(
+            `Partial conditional update for "${field}" in ${label} requires destructuring "${expectedKey}" in the callback parameters.`,
+          );
+        }
+        return ts.factory.createPropertyAccessExpression(ts.factory.createIdentifier(selfBinding), field);
+      };
+      const tVal = tUpdates[field] ?? fallback();
+      const fVal = fUpdates[field] ?? fallback();
+      out[field] = ts.factory.createConditionalExpression(
+        unwrap(e.condition),
+        ts.factory.createToken(ts.SyntaxKind.QuestionToken),
+        tVal,
+        ts.factory.createToken(ts.SyntaxKind.ColonToken),
+        fVal,
+      );
+    }
+    return out;
+  }
+  throw new Error(
+    `Unsupported return expression in ${label}: ${e.getText()}. Return an object literal, "${selfBinding ?? expectedKey}", or a conditional ternary.`,
+  );
 }
 
 function parseFnBody(fn: ts.ArrowFunction, sf: ts.SourceFile): ParsedFnBody {
@@ -309,8 +377,14 @@ function parseArgSpec(aName: string, expr: ts.Expression): ArgFieldSpec {
     return { name: aName, kind: "enum", enumValues: vals };
   }
   if (ts.isObjectLiteralExpression(u)) {
-    const sp = objProps(u);
-    const kind = sp.has("type") ? String(parseLit(sp.get("type")!)) : "int";
+    const sp = objProps(u, `args.${aName}`);
+    const kind = sp.has("type") ? String(parseLit(sp.get("type")!)) : sp.has("enum") ? "enum" : "int";
+    if (kind === "bool") return { name: aName, kind: "bool" };
+    if (kind === "enum") {
+      const vals = Array.from(new Set(asArr(sp.get("enum"), `args.${aName}.enum`).elements.map((el) => String(parseLit(el)))));
+      if (vals.length === 0) throw new Error(`Enum arg "${aName}" must have at least one value`);
+      return { name: aName, kind: "enum", enumValues: vals };
+    }
     if (kind === "index") {
       const record = String(parseLit(sp.get("record")!));
       return { name: aName, kind: "index", record };
@@ -386,6 +460,17 @@ function finalizeEnumFieldValues(
 
 export function parseFlowsFromSource(sourceText: string, filePath: string): ParsedFlow[] {
   const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
+  const consts: Record<string, string | number | boolean> = {};
+  for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.initializer) {
+          const lit = tryLit(decl.initializer);
+          if (lit !== undefined) consts[decl.name.text] = lit;
+        }
+      }
+    }
+  }
   const flows: ParsedFlow[] = [];
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "defineFlow" && node.arguments[0]) {
@@ -395,7 +480,7 @@ export function parseFlowsFromSource(sourceText: string, filePath: string): Pars
           ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)
             ? node.parent.name.text
             : undefined;
-        flows.push(parseFlowObj(arg, filePath, sf, exportName));
+        flows.push(parseFlowObj(arg, filePath, sf, consts, exportName));
       }
     }
     ts.forEachChild(node, visit);
@@ -408,8 +493,14 @@ export function parseFlowsFromFile(filePath: string): ParsedFlow[] {
   return parseFlowsFromSource(fs.readFileSync(filePath, "utf8"), filePath);
 }
 
-function parseFlowObj(obj: ts.ObjectLiteralExpression, filePath: string, sf: ts.SourceFile, exportName?: string): ParsedFlow {
-  const props = objProps(obj);
+function parseFlowObj(
+  obj: ts.ObjectLiteralExpression,
+  filePath: string,
+  sf: ts.SourceFile,
+  consts: Record<string, string | number | boolean>,
+  exportName?: string,
+): ParsedFlow {
+  const props = objProps(obj, "defineFlow(...)");
   const name = props.get("name") ? String(parseLit(props.get("name")!)) : "UnnamedFlow";
   const states = asArr(props.get("states"), `[${name}].states`).elements.map((e) => String(parseLit(e)));
 
@@ -574,37 +665,59 @@ function parseFlowObj(obj: ts.ObjectLiteralExpression, filePath: string, sf: ts.
     const apply = tp.has("apply")
       ? (() => {
           const applyFn = asArrow(tp.get("apply"), `${tName}.apply`);
+          const bindings = parseBindings(applyFn, sf);
           const applyParsed = parseFnBody(applyFn, sf);
-          const ret = unwrap(applyParsed.returnExpr);
-          const updates = ts.isObjectLiteralExpression(ret) ? objUpdates(ret) : {};
-          return { bindings: parseBindings(applyFn, sf), locals: applyParsed.locals, updates };
+          const updates = parseUpdateBody(applyParsed.returnExpr, bindings.s, "s", `${tName}.apply`);
+          return { bindings, locals: applyParsed.locals, updates };
         })()
       : { bindings: {}, locals: [], updates: {} };
 
     const applyActor = tp.has("applyActor")
       ? (() => {
           const fn = asArrow(tp.get("applyActor"), `${tName}.applyActor`);
+          const bindings = parseBindings(fn, sf);
           const parsed = parseFnBody(fn, sf);
-          const ret = unwrap(parsed.returnExpr);
-          const updates = ts.isObjectLiteralExpression(ret) ? objUpdates(ret) : {};
-          return { bindings: parseBindings(fn, sf), locals: parsed.locals, updates };
+          const updates = parseUpdateBody(parsed.returnExpr, bindings.actor, "actor", `${tName}.applyActor`);
+          return { bindings, locals: parsed.locals, updates };
         })()
       : undefined;
 
     const applyRecords = tp.has("applyRecords")
       ? (() => {
           const out: Record<string, ParsedRecordUpdate> = {};
-          for (const [rName, rUpdExpr] of objProps(asObj(tp.get("applyRecords"), `${tName}.applyRecords`))) {
-            const rp = objProps(asObj(rUpdExpr, `${tName}.applyRecords.${rName}`));
-            const atFn = asArrow(rp.get("at"), `${tName}.applyRecords.${rName}.at`);
+          for (const [rName, rUpdExpr] of objProps(asObj(tp.get("applyRecords"), `${tName}.applyRecords`), `${tName}.applyRecords`)) {
+            const rp = objProps(asObj(rUpdExpr, `${tName}.applyRecords.${rName}`), `${tName}.applyRecords.${rName}`);
+            const hasAt = rp.has("at");
+            const hasWhere = rp.has("where");
+            const hasAll = rp.has("all") && parseLit(rp.get("all")!) === true;
+            const modeCount = Number(hasAt) + Number(hasWhere) + Number(hasAll);
+            if (modeCount !== 1) {
+              throw new Error(`${tName}.applyRecords.${rName} must specify exactly one of "at", "where", or "all: true".`);
+            }
             const updFn = asArrow(rp.get("update"), `${tName}.applyRecords.${rName}.update`);
+            const updBindings = parseBindings(updFn, sf);
             const updParsed = parseFnBody(updFn, sf);
-            const ret = unwrap(updParsed.returnExpr);
-            const updates = ts.isObjectLiteralExpression(ret) ? objUpdates(ret) : {};
-            out[rName] = {
-              at: { bindings: parseBindings(atFn, sf), fnBody: parseFnBody(atFn, sf) },
-              update: { bindings: parseBindings(updFn, sf), locals: updParsed.locals, updates },
-            };
+            const updates = parseUpdateBody(updParsed.returnExpr, updBindings.record, "record", `${tName}.applyRecords.${rName}.update`);
+            if (hasAt) {
+              const atFn = asArrow(rp.get("at"), `${tName}.applyRecords.${rName}.at`);
+              out[rName] = {
+                mode: "at",
+                at: { bindings: parseBindings(atFn, sf), fnBody: parseFnBody(atFn, sf) },
+                update: { bindings: updBindings, locals: updParsed.locals, updates },
+              };
+            } else if (hasWhere) {
+              const whereFn = asArrow(rp.get("where"), `${tName}.applyRecords.${rName}.where`);
+              out[rName] = {
+                mode: "where",
+                where: { bindings: parseBindings(whereFn, sf), fnBody: parseFnBody(whereFn, sf) },
+                update: { bindings: updBindings, locals: updParsed.locals, updates },
+              };
+            } else {
+              out[rName] = {
+                mode: "all",
+                update: { bindings: updBindings, locals: updParsed.locals, updates },
+              };
+            }
           }
           return out;
         })()
@@ -647,6 +760,7 @@ function parseFlowObj(obj: ts.ObjectLiteralExpression, filePath: string, sf: ts.
     filePath,
     states,
     enums,
+    consts,
     params,
     actors,
     records,

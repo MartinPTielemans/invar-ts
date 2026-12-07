@@ -23,20 +23,31 @@ export interface BoundedIntArgSpec {
   readonly min?: number;
   readonly max?: number;
 }
+export interface BoolArgSpec {
+  readonly type: "bool";
+}
+export interface EnumArgSpec {
+  readonly type: "enum";
+  readonly enum: readonly string[];
+}
 export type ArgFieldType<R extends RecordsSchema = RecordsSchema> =
   | "int"
   | "bool"
   | readonly string[]
   | IndexArgSpec<R>
-  | BoundedIntArgSpec;
+  | BoundedIntArgSpec
+  | BoolArgSpec
+  | EnumArgSpec;
 export type ArgsSchema<R extends RecordsSchema = RecordsSchema> = Record<string, ArgFieldType<R>>;
 export type ResolvedArgs<M extends ArgsSchema<any> | undefined> = M extends ArgsSchema<any>
   ? {
-      readonly [K in keyof M]: M[K] extends "bool"
+      readonly [K in keyof M]: M[K] extends "bool" | BoolArgSpec
         ? boolean
         : M[K] extends readonly (infer E extends string)[]
           ? E
-          : number;
+          : M[K] extends { readonly enum: readonly (infer E extends string)[] }
+            ? E
+            : number;
     }
   : Record<string, never>;
 export interface ActorDef<A extends Record<string, PrimitiveValue> = Record<string, PrimitiveValue>> {
@@ -101,7 +112,7 @@ export interface TransitionCtx<
   actor: ActorKey extends keyof A ? WidenRec<A[ActorKey]["initial"]> : undefined;
   others: ActorKey extends keyof A ? readonly WidenRec<A[ActorKey]["initial"]>[] : readonly never[];
 }
-export interface RecordUpdateSpec<
+export type RecordUpdateSpec<
   State,
   P extends ParamsSchema,
   A extends ActorsSchema,
@@ -110,10 +121,13 @@ export interface RecordUpdateSpec<
   M extends ArgsSchema<R> | undefined,
   ActorKey extends keyof A | undefined,
   Rec extends Record<string, PrimitiveValue>,
-> {
-  at: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey>) => number;
+> = (
+  | { at: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey>) => number; where?: undefined; all?: undefined }
+  | { where: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey> & { record: WidenRec<Rec> }) => boolean; at?: undefined; all?: undefined }
+  | { all: true; at?: undefined; where?: undefined }
+) & {
   update: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey> & { record: WidenRec<Rec> }) => WidenRec<Rec>;
-}
+};
 export interface TransitionDef<
   State,
   S extends string,
@@ -128,13 +142,13 @@ export interface TransitionDef<
   to?: S;
   actor?: ActorKey;
   args?: M;
-  guard?: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey>) => boolean;
-  apply?: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey>) => NoInfer<State>;
+  guard?: (ctx: TransitionCtx<WidenRec<State>, P, A, R, D, M, ActorKey>) => boolean;
+  apply?: (ctx: TransitionCtx<WidenRec<State>, P, A, R, D, M, ActorKey>) => WidenRec<NoInfer<State>>;
   applyActor?: ActorKey extends keyof A
-    ? (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey>) => WidenRec<A[ActorKey]["initial"]>
+    ? (ctx: TransitionCtx<WidenRec<State>, P, A, R, D, M, ActorKey>) => WidenRec<A[ActorKey]["initial"]>
     : never;
   applyRecords?: {
-    [K in keyof R]?: RecordUpdateSpec<State, P, A, R, D, M, ActorKey, R[K]>;
+    [K in keyof R]?: RecordUpdateSpec<WidenRec<State>, P, A, R, D, M, ActorKey, R[K]>;
   };
 }
 export interface TransitionBuilder<
@@ -287,8 +301,12 @@ export function defineFlow<
       } else if (spec === "int") {
         if (typeof val !== "number" || !Number.isInteger(val)) return `Arg "${aName}" must be integer`;
       } else if (typeof spec === "object" && spec !== null) {
-        const sSpec = spec as IndexArgSpec<R> | BoundedIntArgSpec;
-        if (sSpec.type === "index") {
+        const sSpec = spec as IndexArgSpec<R> | BoundedIntArgSpec | BoolArgSpec | EnumArgSpec;
+        if (sSpec.type === "bool") {
+          if (typeof val !== "boolean") return `Arg "${aName}" must be boolean`;
+        } else if (sSpec.type === "enum") {
+          if (typeof val !== "string" || !sSpec.enum.includes(val)) return `Invalid enum arg "${aName}"=${JSON.stringify(val)}`;
+        } else if (sSpec.type === "index") {
           const table = recs[sSpec.record];
           if (typeof val !== "number" || !Number.isInteger(val) || !table || val < 0 || val >= table.length) {
             return `Arg "${aName}"=${val} out of bounds for record "${sSpec.record}"`;
@@ -313,7 +331,7 @@ export function defineFlow<
     const idx = opts?.actorIndex ?? 0;
     if (list && (idx < 0 || idx >= list.length)) throw new Error(`[${config.name}] Invalid actorIndex ${idx}`);
     return {
-      s: inst.s,
+      s: inst.s as WidenRec<State>,
       args: opts?.args ?? {},
       p: inst.p,
       d: derive(inst),
@@ -328,18 +346,27 @@ export function defineFlow<
     inst: FlowInstanceState<State, P, A, R>,
     t: TransitionDef<State, S, P, A, R, D, any, any>,
     ctx: any,
-  ): Array<{ key: string; idx: number; spec: any }> | string {
+  ): Array<{ key: string; mode: "at" | "where" | "all"; idx?: number; spec: any }> | string {
     if (!t.applyRecords) return [];
     const recs = (inst.records ?? {}) as Record<string, any[]>;
-    const out: Array<{ key: string; idx: number; spec: any }> = [];
+    const out: Array<{ key: string; mode: "at" | "where" | "all"; idx?: number; spec: any }> = [];
     for (const [k, spec] of Object.entries(t.applyRecords)) {
       if (!spec) continue;
       const list = recs[k];
-      const idx = spec.at(ctx);
-      if (!list || typeof idx !== "number" || !Number.isInteger(idx) || idx < 0 || idx >= list.length) {
-        return `Record update index ${idx} out of bounds for "${k}"`;
+      if (!list) return `Unknown record table "${k}"`;
+      if (spec.all) {
+        out.push({ key: k, mode: "all", spec });
+      } else if (spec.where) {
+        out.push({ key: k, mode: "where", spec });
+      } else if (spec.at) {
+        const idx = spec.at(ctx);
+        if (typeof idx !== "number" || !Number.isInteger(idx) || idx < 0 || idx >= list.length) {
+          return `Record update index ${idx} out of bounds for "${k}"`;
+        }
+        out.push({ key: k, mode: "at", idx, spec });
+      } else {
+        return `Record update for "${k}" must specify at, where, or all: true`;
       }
-      out.push({ key: k, idx, spec });
     }
     return out;
   }
@@ -364,9 +391,18 @@ export function defineFlow<
     }
     const recs = (inst.records ?? {}) as Record<string, any[]>;
     const nextRecords: Record<string, any[]> = { ...recs };
-    for (const { key, idx, spec } of recordTargets) {
-      const updated = spec.update({ ...ctx, record: recs[key][idx] });
-      nextRecords[key] = recs[key].map((item, i) => (i === idx ? { ...updated } : item));
+    for (const target of recordTargets) {
+      const { key, mode, idx, spec } = target;
+      if (mode === "all") {
+        nextRecords[key] = recs[key].map((item) => ({ ...spec.update({ ...ctx, record: item }) }));
+      } else if (mode === "where") {
+        nextRecords[key] = recs[key].map((item) =>
+          spec.where({ ...ctx, record: item }) ? { ...spec.update({ ...ctx, record: item }) } : item,
+        );
+      } else {
+        const updated = spec.update({ ...ctx, record: recs[key][idx!] });
+        nextRecords[key] = recs[key].map((item, i) => (i === idx ? { ...updated } : item));
+      }
     }
     return { s: { ...applied, status: t.to ?? applied.status }, p: inst.p, actors: nextActors, records: nextRecords } as unknown as FlowInstanceState<State, P, A, R>;
   }

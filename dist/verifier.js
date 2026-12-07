@@ -92,7 +92,7 @@ function buildUnrolledSystem(enc, depth, prefix, allowStutter, includeInit = tru
         const sn = enc.snapshotNames(`${prefix}_${k}`);
         snaps.push(sn);
         decls.push(...enc.snapshotDecls(sn));
-        asserts.push(...enc.domainAssertions(sn));
+        asserts.push(...enc.domainAssertions(sn), ...enc.immutableAssertions(sn, pNames));
     }
     if (includeInit)
         asserts.push(...enc.initialAssertions(snaps[0], pNames));
@@ -169,7 +169,13 @@ async function verifySingleFlow(backend, flow, opts) {
         ...enc.paramDecls(pNames),
         ...enc.snapshotDecls(pre),
         ...enc.snapshotDecls(post),
-        ...[...enc.paramAssertions(pNames), ...enc.domainAssertions(pre), ...enc.domainAssertions(post)].map((a) => `(assert ${a})`),
+        ...[
+            ...enc.paramAssertions(pNames),
+            ...enc.domainAssertions(pre),
+            ...enc.immutableAssertions(pre, pNames),
+            ...enc.domainAssertions(post),
+            ...enc.immutableAssertions(post, pNames),
+        ].map((a) => `(assert ${a})`),
     ];
     const allInvPre = enc.allInvariantsExpr(pre, pNames);
     const allInvPost = enc.allInvariantsExpr(post, pNames);
@@ -201,7 +207,7 @@ async function verifySingleFlow(backend, flow, opts) {
                 write(inv.name, inst.label ? `inductive_${inst.t.name}_${inst.label}` : `inductive_${inst.t.name}`, indRes.status === "unsat" ? "unsat" : "sat", [
                     ...indDecls, ...enc.argDecls(inst.t, actionArgNames[i]),
                 ], [
-                    ...enc.paramAssertions(pNames), ...enc.domainAssertions(pre), ...enc.domainAssertions(post), allInvPre, actionTransExprs[i], `(not ${enc.invariantExpr(inv, post, pNames)})`,
+                    ...enc.paramAssertions(pNames), ...enc.domainAssertions(pre), ...enc.immutableAssertions(pre, pNames), ...enc.domainAssertions(post), ...enc.immutableAssertions(post, pNames), allInvPre, actionTransExprs[i], `(not ${enc.invariantExpr(inv, post, pNames)})`,
                 ]);
             }
         }

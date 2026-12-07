@@ -311,6 +311,12 @@ export function createSmtEncoder(flow: ParsedFlow) {
 
     if (ts.isIdentifier(e)) {
       if (env.scalarLocals && e.text in env.scalarLocals) return env.scalarLocals[e.text];
+      if (e.text in flow.consts) {
+        const cv = flow.consts[e.text];
+        if (typeof cv === "boolean") return smtBool(cv);
+        if (typeof cv === "string") return smtInt(internSymbol(cv));
+        return smtInt(cv);
+      }
       throw new Error(`Unknown identifier: "${e.text}"`);
     }
 
@@ -346,35 +352,90 @@ export function createSmtEncoder(flow: ParsedFlow) {
     throw new Error(`Unsupported proof expression: ${e.getText()}`);
   }
 
+  // Track which fields are ever written by any transition so unwritten fields get automatic
+  // immutability invariants in inductive proofs (prevents spurious NOT INDUCTIVE pre-states).
+  const writtenStateFields = new Set<string>();
+  const writtenActorFields = new Map<string, Set<string>>();
+  const writtenRecordFields = new Map<string, Set<string>>();
+  for (const t of flow.transitions) {
+    if (t.to !== undefined) writtenStateFields.add("status");
+    for (const k of Object.keys(t.apply.updates)) writtenStateFields.add(k);
+    if (t.actorGroup && t.applyActor) {
+      let set = writtenActorFields.get(t.actorGroup);
+      if (!set) { set = new Set(); writtenActorFields.set(t.actorGroup, set); }
+      for (const k of Object.keys(t.applyActor.updates)) set.add(k);
+    }
+    for (const [rName, rSpec] of Object.entries(t.applyRecords ?? {})) {
+      let set = writtenRecordFields.get(rName);
+      if (!set) { set = new Set(); writtenRecordFields.set(rName, set); }
+      for (const k of Object.keys(rSpec.update.updates)) set.add(k);
+    }
+  }
+
+  function initialFieldRhs(
+    f: ParsedFlow["fields"][number],
+    snap: SmtSnapshotNames,
+    pNames: Record<string, string>,
+  ): string {
+    return f.initialExpr
+      ? compileExpr(f.initialExpr, { bindings: { p: flow.initialParamName ?? "p" }, snap, pNames })
+      : encodeValue(f.kind, f.initialLiteral!);
+  }
+
+  function initialRecordFieldRhs(
+    r: ParsedFlow["records"][number],
+    f: ParsedFlow["records"][number]["fields"][number],
+    idx: number,
+    snap: SmtSnapshotNames,
+    pNames: Record<string, string>,
+  ): string {
+    if (!f.initialExpr) return encodeValue(f.kind, f.initialLiteral!);
+    const baseRowEnv: SmtEnv = {
+      bindings: {},
+      snap,
+      pNames,
+      ...(r.indexParamName ? { scalarLocals: { [r.indexParamName]: smtInt(idx) } } : {}),
+    };
+    return wrapLocals(r.initialLocals, baseRowEnv, (e) => compileExpr(f.initialExpr!, e));
+  }
+
   function initialAssertions(snap: SmtSnapshotNames, pNames: Record<string, string>): string[] {
     return [
-      ...flow.fields.map((f) => {
-        const rhs = f.initialExpr
-          ? compileExpr(f.initialExpr, { bindings: { p: flow.initialParamName ?? "p" }, snap, pNames })
-          : encodeValue(f.kind, f.initialLiteral!);
-        return `(= ${snap.s[f.name]} ${rhs})`;
-      }),
+      ...flow.fields.map((f) => `(= ${snap.s[f.name]} ${initialFieldRhs(f, snap, pNames)})`),
       ...flow.actors.flatMap((g) =>
         snap.actors[g.name].flatMap((av) =>
           g.fields.map((f) => `(= ${av[f.name]} ${encodeValue(f.kind, f.initialLiteral!)})`),
         ),
       ),
       ...flow.records.flatMap((r) =>
-        snap.records[r.name].flatMap((rv, idx) => {
-          const baseRowEnv: SmtEnv = {
-            bindings: {},
-            snap,
-            pNames,
-            ...(r.indexParamName ? { scalarLocals: { [r.indexParamName]: smtInt(idx) } } : {}),
-          };
-          return r.fields.map((f) => {
-            const rhs = f.initialExpr
-              ? wrapLocals(r.initialLocals, baseRowEnv, (e) => compileExpr(f.initialExpr!, e))
-              : encodeValue(f.kind, f.initialLiteral!);
-            return `(= ${rv[f.name]} ${rhs})`;
-          });
-        }),
+        snap.records[r.name].flatMap((rv, idx) =>
+          r.fields.map((f) => `(= ${rv[f.name]} ${initialRecordFieldRhs(r, f, idx, snap, pNames)})`),
+        ),
       ),
+    ];
+  }
+
+  function immutableAssertions(snap: SmtSnapshotNames, pNames: Record<string, string>): string[] {
+    return [
+      ...flow.fields
+        .filter((f) => !writtenStateFields.has(f.name))
+        .map((f) => `(= ${snap.s[f.name]} ${initialFieldRhs(f, snap, pNames)})`),
+      ...flow.actors.flatMap((g) => {
+        const w = writtenActorFields.get(g.name);
+        return snap.actors[g.name].flatMap((av) =>
+          g.fields
+            .filter((f) => !w?.has(f.name))
+            .map((f) => `(= ${av[f.name]} ${encodeValue(f.kind, f.initialLiteral!)})`),
+        );
+      }),
+      ...flow.records.flatMap((r) => {
+        const w = writtenRecordFields.get(r.name);
+        return snap.records[r.name].flatMap((rv, idx) =>
+          r.fields
+            .filter((f) => !w?.has(f.name))
+            .map((f) => `(= ${rv[f.name]} ${initialRecordFieldRhs(r, f, idx, snap, pNames)})`),
+        );
+      }),
     ];
   }
 
@@ -447,13 +508,8 @@ export function createSmtEncoder(flow: ParsedFlow) {
       for (const r of flow.records) {
         const recSpec = t.applyRecords?.[r.name];
         if (recSpec) {
-          const idxSym = `__ridx_${r.name}`;
-          const idxExpr = wrapLocals(recSpec.at.fnBody.locals, baseEnv(recSpec.at.bindings, derivedNames), (e) =>
-            compileExpr(recSpec.at.fnBody.returnExpr, e),
-          );
-          const rowClauses: string[] = [`(>= ${idxSym} 0)`, `(< ${idxSym} ${smtInt(r.count)})`];
-          for (let i = 0; i < r.count; i++) {
-            const upd = wrapLocals(
+          const buildRowUpdate = (i: number) =>
+            wrapLocals(
               recSpec.update.locals,
               { ...baseEnv(recSpec.update.bindings, derivedNames), currentRecord: pre.records[r.name][i] },
               (e) =>
@@ -465,10 +521,31 @@ export function createSmtEncoder(flow: ParsedFlow) {
                   ),
                 ),
             );
-            const same = smtAnd(r.fields.map((f) => `(= ${post.records[r.name][i][f.name]} ${pre.records[r.name][i][f.name]})`));
-            rowClauses.push(`(ite (= ${idxSym} ${smtInt(i)}) ${upd} ${same})`);
+          const buildRowSame = (i: number) =>
+            smtAnd(r.fields.map((f) => `(= ${post.records[r.name][i][f.name]} ${pre.records[r.name][i][f.name]})`));
+
+          if (recSpec.mode === "all") {
+            for (let i = 0; i < r.count; i++) conds.push(buildRowUpdate(i));
+          } else if (recSpec.mode === "where") {
+            for (let i = 0; i < r.count; i++) {
+              const pred = wrapLocals(
+                recSpec.where!.fnBody.locals,
+                { ...baseEnv(recSpec.where!.bindings, derivedNames), currentRecord: pre.records[r.name][i] },
+                (e) => compileExpr(recSpec.where!.fnBody.returnExpr, e),
+              );
+              conds.push(`(ite ${pred} ${buildRowUpdate(i)} ${buildRowSame(i)})`);
+            }
+          } else {
+            const idxSym = `__ridx_${r.name}`;
+            const idxExpr = wrapLocals(recSpec.at!.fnBody.locals, baseEnv(recSpec.at!.bindings, derivedNames), (e) =>
+              compileExpr(recSpec.at!.fnBody.returnExpr, e),
+            );
+            const rowClauses: string[] = [`(>= ${idxSym} 0)`, `(< ${idxSym} ${smtInt(r.count)})`];
+            for (let i = 0; i < r.count; i++) {
+              rowClauses.push(`(ite (= ${idxSym} ${smtInt(i)}) ${buildRowUpdate(i)} ${buildRowSame(i)})`);
+            }
+            conds.push(`(let ((${idxSym} ${idxExpr})) ${smtAnd(rowClauses)})`);
           }
-          conds.push(`(let ((${idxSym} ${idxExpr})) ${smtAnd(rowClauses)})`);
         } else {
           for (let i = 0; i < r.count; i++) {
             for (const f of r.fields) conds.push(`(= ${post.records[r.name][i][f.name]} ${pre.records[r.name][i][f.name]})`);
@@ -541,7 +618,7 @@ export function createSmtEncoder(flow: ParsedFlow) {
   return {
     stateIndex, symbolIndex, symbolTable, encodeValue, paramNames, paramDecls, paramAssertions,
     snapshotNames, snapshotDecls, domainAssertions, argNames, argDecls, argAssertions,
-    initialAssertions, invariantExpr, allInvariantsExpr, transitionExpr, snapshotVarList,
+    initialAssertions, immutableAssertions, invariantExpr, allInvariantsExpr, transitionExpr, snapshotVarList,
     decodeValuesToParams, decodeValuesToSnapshot, decodeValuesToArgs, actionInstances,
   };
 }

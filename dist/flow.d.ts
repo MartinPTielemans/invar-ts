@@ -22,10 +22,19 @@ export interface BoundedIntArgSpec {
     readonly min?: number;
     readonly max?: number;
 }
-export type ArgFieldType<R extends RecordsSchema = RecordsSchema> = "int" | "bool" | readonly string[] | IndexArgSpec<R> | BoundedIntArgSpec;
+export interface BoolArgSpec {
+    readonly type: "bool";
+}
+export interface EnumArgSpec {
+    readonly type: "enum";
+    readonly enum: readonly string[];
+}
+export type ArgFieldType<R extends RecordsSchema = RecordsSchema> = "int" | "bool" | readonly string[] | IndexArgSpec<R> | BoundedIntArgSpec | BoolArgSpec | EnumArgSpec;
 export type ArgsSchema<R extends RecordsSchema = RecordsSchema> = Record<string, ArgFieldType<R>>;
 export type ResolvedArgs<M extends ArgsSchema<any> | undefined> = M extends ArgsSchema<any> ? {
-    readonly [K in keyof M]: M[K] extends "bool" ? boolean : M[K] extends readonly (infer E extends string)[] ? E : number;
+    readonly [K in keyof M]: M[K] extends "bool" | BoolArgSpec ? boolean : M[K] extends readonly (infer E extends string)[] ? E : M[K] extends {
+        readonly enum: readonly (infer E extends string)[];
+    } ? E : number;
 } : Record<string, never>;
 export interface ActorDef<A extends Record<string, PrimitiveValue> = Record<string, PrimitiveValue>> {
     count: number;
@@ -80,22 +89,35 @@ export interface TransitionCtx<State, P extends ParamsSchema, A extends ActorsSc
     actor: ActorKey extends keyof A ? WidenRec<A[ActorKey]["initial"]> : undefined;
     others: ActorKey extends keyof A ? readonly WidenRec<A[ActorKey]["initial"]>[] : readonly never[];
 }
-export interface RecordUpdateSpec<State, P extends ParamsSchema, A extends ActorsSchema, R extends RecordsSchema, D extends DerivedValues, M extends ArgsSchema<R> | undefined, ActorKey extends keyof A | undefined, Rec extends Record<string, PrimitiveValue>> {
+export type RecordUpdateSpec<State, P extends ParamsSchema, A extends ActorsSchema, R extends RecordsSchema, D extends DerivedValues, M extends ArgsSchema<R> | undefined, ActorKey extends keyof A | undefined, Rec extends Record<string, PrimitiveValue>> = ({
     at: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey>) => number;
+    where?: undefined;
+    all?: undefined;
+} | {
+    where: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey> & {
+        record: WidenRec<Rec>;
+    }) => boolean;
+    at?: undefined;
+    all?: undefined;
+} | {
+    all: true;
+    at?: undefined;
+    where?: undefined;
+}) & {
     update: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey> & {
         record: WidenRec<Rec>;
     }) => WidenRec<Rec>;
-}
+};
 export interface TransitionDef<State, S extends string, P extends ParamsSchema, A extends ActorsSchema, R extends RecordsSchema, D extends DerivedValues, M extends ArgsSchema<R> | undefined = undefined, ActorKey extends keyof A | undefined = undefined> {
     from: readonly S[];
     to?: S;
     actor?: ActorKey;
     args?: M;
-    guard?: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey>) => boolean;
-    apply?: (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey>) => NoInfer<State>;
-    applyActor?: ActorKey extends keyof A ? (ctx: TransitionCtx<State, P, A, R, D, M, ActorKey>) => WidenRec<A[ActorKey]["initial"]> : never;
+    guard?: (ctx: TransitionCtx<WidenRec<State>, P, A, R, D, M, ActorKey>) => boolean;
+    apply?: (ctx: TransitionCtx<WidenRec<State>, P, A, R, D, M, ActorKey>) => WidenRec<NoInfer<State>>;
+    applyActor?: ActorKey extends keyof A ? (ctx: TransitionCtx<WidenRec<State>, P, A, R, D, M, ActorKey>) => WidenRec<A[ActorKey]["initial"]> : never;
     applyRecords?: {
-        [K in keyof R]?: RecordUpdateSpec<State, P, A, R, D, M, ActorKey, R[K]>;
+        [K in keyof R]?: RecordUpdateSpec<WidenRec<State>, P, A, R, D, M, ActorKey, R[K]>;
     };
 }
 export interface TransitionBuilder<State, S extends string, P extends ParamsSchema, A extends ActorsSchema, R extends RecordsSchema, D extends DerivedValues> {

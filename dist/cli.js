@@ -19,7 +19,7 @@ const fmtSnap = (snap) => {
     return parts.join(" ");
 };
 const fmtCall = (action, actor, args) => `${actor ? `[${actor}] ` : ""}${action}(${args ? Object.entries(args).map(([k, v]) => `${k}=${typeof v === "string" ? JSON.stringify(v) : v}`).join(",") : ""})`;
-function printReport(r) {
+function printReport(r, quiet = false) {
     const rel = path.relative(process.cwd(), r.filePath);
     const meta = [
         `${r.stateCount} states`, `${r.transitionCount} transitions`,
@@ -33,10 +33,10 @@ function printReport(r) {
     for (const res of r.results) {
         if (res.status === "proven") {
             const kTag = res.proofMethod === "k-induction" ? ` · ${res.kInductionDepth}-induction` : "";
-            console.log(`  ${c.g}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.d}(∀ params/inputs, ∞ steps${kTag} · ${res.durationMs}ms)${c.r}\n    ${c.d}rule: ${res.source}${c.r}`);
+            console.log(`  ${c.g}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.d}(∀ params/inputs, ∞ steps${kTag} · ${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
         }
         else if (res.status === "violated") {
-            console.log(`  ${c.red}✗ VIOLATED${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${res.durationMs}ms)${c.r}\n    ${c.d}rule: ${res.source}${c.r}`);
+            console.log(`  ${c.red}✗ VIOLATED${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
             if (res.trace) {
                 const pTxt = Object.keys(res.trace.params).length ? ` with params ${fmtObj(res.trace.params)}` : "";
                 console.log(`    ${c.red}Counterexample found by Z3${pTxt}:${c.r}\n      0. init → ${fmtSnap(res.trace.initial)}`);
@@ -177,7 +177,7 @@ async function runWatch(files, opts) {
             console.log(`\n${c.d}[${new Date().toLocaleTimeString()}] Changed ${path.relative(process.cwd(), trigger)} — re-verifying...${c.r}`);
         try {
             const reports = await verifyFlowFiles(files, opts);
-            reports.forEach(printReport);
+            reports.forEach((r) => printReport(r, opts.quiet));
             console.log(`${c.d}Watching ${files.length} flow file(s) (${Math.round(performance.now() - t0)}ms) · Ctrl+C to exit${c.r}`);
         }
         catch (err) {
@@ -198,10 +198,10 @@ async function runWatch(files, opts) {
 async function main() {
     const raw = process.argv.slice(2);
     if (!raw.length || raw.includes("--help") || raw.includes("-h")) {
-        console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--no-reachability] [--no-replay] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
+        console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
         process.exit(0);
     }
-    let json = false, markdown = false, checkReachability = true, replay = true, writeSetup = false, printSkill = false, maxDepth = 6, kInduction = 3;
+    let json = false, markdown = false, quiet = false, checkReachability = true, replay = true, writeSetup = false, printSkill = false, maxDepth = 6, kInduction = 3;
     let emitSmtDir;
     let emitTestsDir;
     let testRunner = "vitest";
@@ -212,6 +212,8 @@ async function main() {
             json = true;
         else if (a === "--markdown")
             markdown = true;
+        else if (a === "--quiet" || a === "-q")
+            quiet = true;
         else if (a === "--no-reachability")
             checkReachability = false;
         else if (a === "--no-replay")
@@ -236,6 +238,10 @@ async function main() {
             maxDepth = Number(raw[++i]);
         else if (a === "--k-induction")
             kInduction = Number(raw[++i]);
+        else if (a.startsWith("-")) {
+            console.error(`Unknown option "${a}". Run "invar --help" to see supported flags.`);
+            process.exit(1);
+        }
         else
             pos.push(a);
     }
@@ -297,7 +303,7 @@ async function main() {
         process.exit(1);
     }
     if (cmd === "watch") {
-        await runWatch(files, { maxDepth, kInduction, checkReachability, replay });
+        await runWatch(files, { maxDepth, kInduction, checkReachability, replay, quiet });
         return;
     }
     const reports = await verifyFlowFiles(files, { maxDepth, kInduction, checkReachability, replay, emitSmtDir });
@@ -307,7 +313,7 @@ async function main() {
     else if (markdown)
         console.log(formatVerifyMarkdown(reports));
     else {
-        reports.forEach(printReport);
+        reports.forEach((r) => printReport(r, quiet));
         if (emittedTests.length > 0) {
             console.log(`\n  ${c.cy}⎙ TESTS${c.r}  Generated ${emittedTests.length} counterexample test file(s):`);
             emittedTests.forEach((f) => console.log(`    ${c.d}${path.relative(process.cwd(), f)}${c.r}`));

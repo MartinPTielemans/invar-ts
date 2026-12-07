@@ -66,7 +66,12 @@ export interface ArgFieldSpec {
     max?: number;
 }
 export interface ParsedRecordUpdate {
-    at: {
+    mode: "at" | "where" | "all";
+    at?: {
+        bindings: CtxBindings;
+        fnBody: ParsedFnBody;
+    };
+    where?: {
         bindings: CtxBindings;
         fnBody: ParsedFnBody;
     };
@@ -109,6 +114,7 @@ export interface ParsedFlow {
     filePath: string;
     states: string[];
     enums: Record<string, string[]>;
+    consts: Record<string, string | number | boolean>;
     params: ParamDef[];
     actors: ActorGroupSpec[];
     records: RecordGroupSpec[];
