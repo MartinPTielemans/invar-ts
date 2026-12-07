@@ -117,7 +117,7 @@ async function handleToolCall(name: string, args: Record<string, any> = {}) {
             : discoverFlowFiles(cwd),
           opts,
         );
-    const ok = reports.every((r) => r.results.every((x) => x.status === "proven") && r.reachability.every((x) => x.reachable));
+    const ok = reports.every((r) => r.results.every((x) => x.status === "proven") && r.reachability.every((x) => x.reachable || x.disabledByAssume));
     return { ok, reports };
   }
 

@@ -107,7 +107,7 @@ async function handleToolCall(name, args = {}) {
             : await verifyFlowFiles(Array.isArray(args.files) && args.files.length > 0
                 ? args.files.map((f) => path.resolve(cwd, f))
                 : discoverFlowFiles(cwd), opts);
-        const ok = reports.every((r) => r.results.every((x) => x.status === "proven") && r.reachability.every((x) => x.reachable));
+        const ok = reports.every((r) => r.results.every((x) => x.status === "proven") && r.reachability.every((x) => x.reachable || x.disabledByAssume));
         return { ok, reports };
     }
     if (name === "invar_diff") {

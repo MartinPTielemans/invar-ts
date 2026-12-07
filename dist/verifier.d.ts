@@ -51,6 +51,7 @@ export interface ReachabilityResult {
     transition: string;
     reachable: boolean;
     minSteps?: number;
+    disabledByAssume?: boolean;
 }
 export interface FlowVerificationReport {
     flowName: string;

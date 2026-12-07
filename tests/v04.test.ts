@@ -612,3 +612,86 @@ export const ScratchBug = defineFlow({
     }
   });
 });
+
+describe("invar-ts v0.4.3 — enum soundness fixes (aliases, ternary literals, cross-table copies), modulo, and --assume reachability", () => {
+  it("resolves top-level string-union type aliases and collects all ternary branch literals without short-circuiting", async () => {
+    const src = `
+      import { defineFlow } from "invar-ts";
+      type Stage = "idle" | "read" | "oldMarked";
+      export const AliasTernarySoundness = defineFlow({
+        name: "AliasTernarySoundness",
+        states: ["active"],
+        params: { atomic: { type: "bool" } },
+        actors: { worker: { count: 1, initial: { stage: "idle" as Stage } } },
+        initial: () => ({ status: "active" as const, bad: false }),
+        invariants: { neverBad: ({ s }) => !s.bad },
+        transitions: (t) => ({
+          step1: t.on({
+            from: ["active"],
+            actor: "worker",
+            guard: ({ actor }) => actor.stage === "idle",
+            applyActor: ({ actor }) => ({ ...actor, stage: "read" as Stage }),
+          }),
+          step2: t.on({
+            from: ["active"],
+            actor: "worker",
+            guard: ({ actor }) => actor.stage === "read",
+            applyActor: ({ p, actor }) => ({ ...actor, stage: (p.atomic ? "idle" : "oldMarked") as Stage }),
+          }),
+          step3: t.on({
+            from: ["active"],
+            actor: "worker",
+            guard: ({ actor }) => actor.stage === "oldMarked",
+            apply: ({ s }) => ({ ...s, bad: true }),
+            applyActor: ({ actor }) => ({ ...actor, stage: "idle" as Stage }),
+          }),
+        }),
+      });
+    `;
+    const [buggy] = await verifyFlowSource(src, "<alias-ternary>.flow.ts", { assume: { atomic: false } });
+    assert.equal(buggy.results[0].status, "violated");
+    assert.equal(buggy.results[0].trace?.steps.length, 3);
+
+    // Under atomic=true, step3 is legitimately gated off by --assume (not a genuinely dead transition!)
+    const [fixed] = await verifyFlowSource(src, "<alias-ternary>.flow.ts", { assume: { atomic: true } });
+    assert.equal(fixed.results[0].status, "proven");
+    const step3Reach = fixed.reachability.find((r) => r.transition === "step3");
+    assert.equal(step3Reach?.reachable, false);
+    assert.equal(step3Reach?.disabledByAssume, true);
+  });
+
+  it("propagates enum domains across cross-table record copies (records.users[1].domain) and supports % modulo", async () => {
+    const src = `
+      import { defineFlow } from "invar-ts";
+      export const CrossTableEnumCopy = defineFlow({
+        name: "CrossTableEnumCopy",
+        states: ["active"],
+        records: {
+          users: { count: 2, initial: (i) => ({ parity: i % 2, domain: i === 0 ? "victim" : "attacker" }) },
+          workspaces: { count: 1, initial: { ssoDomain: "none" } },
+        },
+        initial: () => ({ status: "active" as const }),
+        invariants: {
+          neverAttackerDomain: ({ records }) => records.workspaces[0].ssoDomain !== "attacker",
+          parityMatches: ({ records }) => records.users[0].parity === 0 && records.users[1].parity === 1,
+        },
+        transitions: (t) => ({
+          copyDomain: t.on({
+            from: ["active"],
+            applyRecords: {
+              workspaces: {
+                at: () => 0,
+                update: ({ records }) => ({ ssoDomain: records.users[1].domain }),
+              },
+            },
+          }),
+        }),
+      });
+    `;
+    const [report] = await verifyFlowSource(src, "<cross-table-enum>.flow.ts");
+    assert.equal(report.results[0].status, "violated");
+    assert.equal(report.results[0].trace?.steps[0].snapshot.records?.workspaces?.[0].ssoDomain, "attacker");
+    assert.equal(report.results[1].status, "proven");
+    assert.ok(report.reachability.every((r) => r.reachable));
+  });
+});

@@ -32,6 +32,7 @@ const JS_BIN: Partial<Record<ts.SyntaxKind, (l: any, r: any) => any>> = {
   [ts.SyntaxKind.PlusToken]: (l, r) => Number(l) + Number(r),
   [ts.SyntaxKind.MinusToken]: (l, r) => Number(l) - Number(r),
   [ts.SyntaxKind.AsteriskToken]: (l, r) => Number(l) * Number(r),
+  [ts.SyntaxKind.PercentToken]: (l, r) => Number(l) % Number(r),
   [ts.SyntaxKind.LessThanToken]: (l, r) => Number(l) < Number(r),
   [ts.SyntaxKind.LessThanEqualsToken]: (l, r) => Number(l) <= Number(r),
   [ts.SyntaxKind.GreaterThanToken]: (l, r) => Number(l) > Number(r),

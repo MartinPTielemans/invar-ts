@@ -55,7 +55,7 @@ export interface VerifyOptions {
   emitSmtDir?: string;
   assume?: Record<string, string | number | boolean>;
 }
-export interface ReachabilityResult { transition: string; reachable: boolean; minSteps?: number; }
+export interface ReachabilityResult { transition: string; reachable: boolean; minSteps?: number; disabledByAssume?: boolean; }
 export interface FlowVerificationReport {
   flowName: string;
   exportName?: string;
@@ -581,9 +581,28 @@ async function verifySingleFlow(
         return { assertions: [smtOr(u.actNames.flatMap((av) => idxs.map((idx) => `(= ${av} ${idx})`)))] };
       });
       const rRes = await backend.runBatch(preamble, queries);
+      const stillUnreached: number[] = [];
       unreached.forEach((tIdx, i) => {
         if (rRes[i].status === "sat") reachability[tIdx] = { transition: flow.transitions[tIdx].name, reachable: true };
+        else stillUnreached.push(tIdx);
       });
+
+      // When --assume pins params, distinguish genuinely dead transitions from ones legitimately gated off by the assumption.
+      if (assume && Object.keys(assume).length > 0 && stillUnreached.length > 0) {
+        const uUnassumed = buildUnrolledSystem(enc, maxDepth, "ru", true, true);
+        const uPreamble = [...uUnassumed.decls, ...uUnassumed.asserts.map((a) => `(assert ${a})`)];
+        const uQueries = stillUnreached.map((tIdx) => {
+          const name = flow.transitions[tIdx].name;
+          const idxs = enc.actionInstances.map((inst, i) => (inst.t.name === name ? i : -1)).filter((i) => i >= 0);
+          return { assertions: [smtOr(uUnassumed.actNames.flatMap((av) => idxs.map((idx) => `(= ${av} ${idx})`)))] };
+        });
+        const uRes = await backend.runBatch(uPreamble, uQueries);
+        stillUnreached.forEach((tIdx, i) => {
+          if (uRes[i].status === "sat") {
+            reachability[tIdx] = { transition: flow.transitions[tIdx].name, reachable: false, disabledByAssume: true };
+          }
+        });
+      }
     }
   }
 

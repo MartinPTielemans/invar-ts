@@ -90,10 +90,17 @@ function printReport(r: FlowVerificationReport, quiet = false) {
     }
   }
 
-  const dead = r.reachability.filter((x) => !x.reachable);
+  const dead = r.reachability.filter((x) => !x.reachable && !x.disabledByAssume);
+  const disabledByAssume = r.reachability.filter((x) => !x.reachable && x.disabledByAssume);
   if (r.reachability.length) {
-    if (dead.length === 0) console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  All ${r.reachability.length} transitions verified reachable from init`);
-    else dead.forEach((d) => console.log(`  ${c.y}⚠ DEAD TRANSITION${c.r}  ${c.b}${d.transition}${c.r} ${c.d}(unreachable from init)${c.r}`));
+    if (dead.length === 0 && disabledByAssume.length === 0) {
+      console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  All ${r.reachability.length} transitions verified reachable from init`);
+    } else {
+      if (dead.length === 0) {
+        console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  ${r.reachability.length - disabledByAssume.length}/${r.reachability.length} transitions reachable (${disabledByAssume.length} gated off by --assume: ${disabledByAssume.map((d) => d.transition).join(", ")})`);
+      }
+      dead.forEach((d) => console.log(`  ${c.y}⚠ DEAD TRANSITION${c.r}  ${c.b}${d.transition}${c.r} ${c.d}(unreachable from init)${c.r}`));
+    }
   }
   if (r.smtFiles?.length) console.log(`  ${c.cy}⎙ SMT-LIB2${c.r}  Exported ${r.smtFiles.length} proof obligation(s)`);
 
@@ -301,6 +308,10 @@ async function main() {
   }
 
   if (cmd === "diff") {
+    if (assumeOpt) {
+      console.error(`--assume is not supported by "invar diff" (diff compares invariant predicates symbolically).`);
+      process.exit(1);
+    }
     const diffs: FlowDiffReport[] = [];
     if (rest.length === 2 && fs.existsSync(path.resolve(rest[0])) && fs.existsSync(path.resolve(rest[1]))) {
       diffs.push(await diffFlowFiles(path.resolve(rest[0]), path.resolve(rest[1])));
@@ -344,7 +355,7 @@ async function main() {
     console.log("");
   }
 
-  const failed = reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable));
+  const failed = reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable && !x.disabledByAssume));
   await shutdownZ3();
   process.exit(failed ? 1 : 0);
 }

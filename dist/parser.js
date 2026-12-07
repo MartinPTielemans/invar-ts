@@ -210,7 +210,9 @@ function extractExplicitEnumType(expr, namedEnums) {
 function collectStringLiterals(node, out = new Set()) {
     if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))
         out.add(node.text);
-    ts.forEachChild(node, (child) => collectStringLiterals(child, out));
+    ts.forEachChild(node, (child) => {
+        collectStringLiterals(child, out);
+    });
     return out;
 }
 function inferExprKind(expr, namedEnums, isStatus = false) {
@@ -308,13 +310,72 @@ function unwrapTransitionObj(expr) {
     }
     throw new Error(`Transition must be object literal or t.on({ ... }): ${expr.getText()}`);
 }
-/** Collect any string literals / enum arg/param values flowing into an enum field across transitions. */
-function finalizeEnumFieldValues(field, explicitValues, assignedExprs, namedEnums, params) {
+function collectFlowingEnumValues(node, bindings, args, locals, actorGroup, currentRecordName, lookup, out) {
+    const visit = (n) => {
+        if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) {
+            out.add(n.text);
+            return;
+        }
+        if (ts.isIdentifier(n)) {
+            if (n.text in lookup.consts && typeof lookup.consts[n.text] === "string") {
+                out.add(lookup.consts[n.text]);
+            }
+            const loc = locals.find((l) => l.name === n.text);
+            if (loc)
+                visit(loc.init);
+            return;
+        }
+        if (ts.isPropertyAccessExpression(n)) {
+            const prop = n.name.text;
+            const base = unwrap(n.expression);
+            // Dynamic/constant element access: records.<table>[...].<prop> or actors.<group>[...].<prop>
+            if (ts.isElementAccessExpression(base)) {
+                const coll = unwrap(base.expression);
+                if (ts.isPropertyAccessExpression(coll) && ts.isIdentifier(unwrap(coll.expression))) {
+                    const root = unwrap(coll.expression).text;
+                    const tbl = coll.name.text;
+                    if (root === bindings.records) {
+                        lookup.recordFields.get(tbl)?.get(prop)?.enumValues?.forEach((v) => out.add(v));
+                    }
+                    else if (root === bindings.actors) {
+                        lookup.actorFields.get(tbl)?.get(prop)?.enumValues?.forEach((v) => out.add(v));
+                    }
+                }
+                return;
+            }
+            if (ts.isIdentifier(base)) {
+                const bName = base.text;
+                if (bName === bindings.args) {
+                    args.find((a) => a.name === prop)?.enumValues?.forEach((v) => out.add(v));
+                }
+                else if (bName === bindings.p) {
+                    lookup.params.find((p) => p.name === prop)?.enumValues?.forEach((v) => out.add(v));
+                }
+                else if (bName === bindings.s) {
+                    lookup.stateFields.get(prop)?.enumValues?.forEach((v) => out.add(v));
+                }
+                else if (bName === bindings.actor && actorGroup) {
+                    lookup.actorFields.get(actorGroup)?.get(prop)?.enumValues?.forEach((v) => out.add(v));
+                }
+                else if (bName === bindings.record && currentRecordName) {
+                    lookup.recordFields.get(currentRecordName)?.get(prop)?.enumValues?.forEach((v) => out.add(v));
+                }
+                return;
+            }
+        }
+        ts.forEachChild(n, (child) => {
+            visit(child);
+        });
+    };
+    visit(node);
+}
+function finalizeEnumFieldValues(field, explicitValues, assignedExprs, namedEnums, lookup) {
     if (field.kind !== "enum")
-        return;
+        return false;
+    const prevSize = field.enumValues?.length ?? 0;
     if (explicitValues && explicitValues.length > 0) {
         field.enumValues = Array.from(new Set(explicitValues));
-        return;
+        return field.enumValues.length !== prevSize;
     }
     const observed = new Set(field.enumValues ?? []);
     if (typeof field.initialLiteral === "string")
@@ -323,38 +384,29 @@ function finalizeEnumFieldValues(field, explicitValues, assignedExprs, namedEnum
         for (const s of collectStringLiterals(field.initialExpr))
             observed.add(s);
     }
-    for (const { expr, bindings, args } of assignedExprs) {
-        for (const s of collectStringLiterals(expr))
-            observed.add(s);
-        const u = unwrap(expr);
-        if (ts.isPropertyAccessExpression(u) && ts.isIdentifier(unwrap(u.expression))) {
-            const base = unwrap(u.expression).text;
-            const prop = u.name.text;
-            if (base === bindings.args) {
-                const arg = args.find((a) => a.name === prop);
-                if (arg?.enumValues)
-                    arg.enumValues.forEach((v) => observed.add(v));
-            }
-            else if (base === bindings.p) {
-                const param = params.find((p) => p.name === prop);
-                if (param?.enumValues)
-                    param.enumValues.forEach((v) => observed.add(v));
-            }
-        }
+    for (const item of assignedExprs) {
+        collectFlowingEnumValues(item.expr, item.bindings, item.args, item.locals, item.actorGroup, item.currentRecordName, lookup, observed);
     }
     const matchingNamed = Object.values(namedEnums).filter((vals) => Array.from(observed).every((v) => vals.includes(v)));
     if (matchingNamed.length === 1) {
         field.enumValues = [...matchingNamed[0]];
-        return;
+        return field.enumValues.length !== prevSize;
     }
     field.enumValues = Array.from(observed);
+    return field.enumValues.length !== prevSize;
 }
 export function parseFlowsFromSource(sourceText, filePath) {
     const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
     const consts = {};
     const helpers = {};
+    const typeAliases = {};
     for (const stmt of sf.statements) {
-        if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+        if (ts.isTypeAliasDeclaration(stmt)) {
+            const vals = extractEnumFromTypeNode(stmt.type, typeAliases);
+            if (vals && vals.length > 0)
+                typeAliases[stmt.name.text] = vals;
+        }
+        else if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
             for (const decl of stmt.declarationList.declarations) {
                 if (ts.isIdentifier(decl.name) && decl.initializer) {
                     const lit = tryLit(decl.initializer);
@@ -400,7 +452,7 @@ export function parseFlowsFromSource(sourceText, filePath) {
                 const exportName = ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)
                     ? node.parent.name.text
                     : undefined;
-                flows.push(parseFlowObj(arg, filePath, sf, consts, helpers, exportName));
+                flows.push(parseFlowObj(arg, filePath, sf, consts, helpers, typeAliases, exportName));
             }
         }
         ts.forEachChild(node, visit);
@@ -411,13 +463,13 @@ export function parseFlowsFromSource(sourceText, filePath) {
 export function parseFlowsFromFile(filePath) {
     return parseFlowsFromSource(fs.readFileSync(filePath, "utf8"), filePath);
 }
-function parseFlowObj(obj, filePath, sf, consts, helpers, exportName) {
+function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportName) {
     const props = objProps(obj, "defineFlow(...)");
     const name = props.get("name") ? String(parseLit(props.get("name"))) : "UnnamedFlow";
     const states = asArr(props.get("states"), `[${name}].states`).elements.map((e) => String(parseLit(e)));
-    const enums = {};
+    const enums = { ...typeAliases };
     if (props.has("enums")) {
-        for (const [eName, eExpr] of objProps(asObj(props.get("enums"), "enums"))) {
+        for (const [eName, eExpr] of objProps(asObj(props.get("enums"), "enums"), "enums")) {
             enums[eName] = Array.from(new Set(asArr(eExpr, `enums.${eName}`).elements.map((el) => String(parseLit(el)))));
         }
     }
@@ -627,32 +679,51 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, exportName) {
             : undefined;
         transitions.push({ name: tName, from, to, actorGroup, args, guard, apply, applyActor, ...(applyRecords ? { applyRecords } : {}) });
     }
-    // Finalize enumValues for state, actor, and record fields
-    for (const f of fields) {
-        const assigned = transitions
-            .filter((t) => f.name in t.apply.updates)
-            .map((t) => ({ expr: t.apply.updates[f.name], bindings: t.apply.bindings, args: t.args }));
-        finalizeEnumFieldValues(f, explicitFieldEnums.get(f), assigned, enums, params);
-    }
-    for (const g of actors) {
-        for (const f of g.fields) {
+    // Finalize enumValues for state, actor, and record fields via a fixed-point pass so cross-field
+    // copies (e.g. `ssoDomain: records.users[1].domain`) propagate the full source enum domain.
+    const enumLookup = {
+        stateFields: new Map(fields.map((f) => [f.name, f])),
+        actorFields: new Map(actors.map((g) => [g.name, new Map(g.fields.map((f) => [f.name, f]))])),
+        recordFields: new Map(records.map((r) => [r.name, new Map(r.fields.map((f) => [f.name, f]))])),
+        params,
+        consts,
+    };
+    for (let pass = 0; pass < 8; pass++) {
+        let changed = false;
+        for (const f of fields) {
             const assigned = transitions
-                .filter((t) => t.actorGroup === g.name && t.applyActor && f.name in t.applyActor.updates)
-                .map((t) => ({ expr: t.applyActor.updates[f.name], bindings: t.applyActor.bindings, args: t.args }));
-            finalizeEnumFieldValues(f, explicitFieldEnums.get(f), assigned, enums, params);
+                .filter((t) => f.name in t.apply.updates)
+                .map((t) => ({ expr: t.apply.updates[f.name], bindings: t.apply.bindings, args: t.args, locals: t.apply.locals, actorGroup: t.actorGroup }));
+            if (finalizeEnumFieldValues(f, explicitFieldEnums.get(f), assigned, enums, enumLookup))
+                changed = true;
         }
-    }
-    for (const r of records) {
-        for (const f of r.fields) {
-            const assigned = transitions
-                .filter((t) => t.applyRecords?.[r.name] && f.name in t.applyRecords[r.name].update.updates)
-                .map((t) => ({
-                expr: t.applyRecords[r.name].update.updates[f.name],
-                bindings: t.applyRecords[r.name].update.bindings,
-                args: t.args,
-            }));
-            finalizeEnumFieldValues(f, explicitFieldEnums.get(f), assigned, enums, params);
+        for (const g of actors) {
+            for (const f of g.fields) {
+                const assigned = transitions
+                    .filter((t) => t.actorGroup === g.name && t.applyActor && f.name in t.applyActor.updates)
+                    .map((t) => ({ expr: t.applyActor.updates[f.name], bindings: t.applyActor.bindings, args: t.args, locals: t.applyActor.locals, actorGroup: g.name }));
+                if (finalizeEnumFieldValues(f, explicitFieldEnums.get(f), assigned, enums, enumLookup))
+                    changed = true;
+            }
         }
+        for (const r of records) {
+            for (const f of r.fields) {
+                const assigned = transitions
+                    .filter((t) => t.applyRecords?.[r.name] && f.name in t.applyRecords[r.name].update.updates)
+                    .map((t) => ({
+                    expr: t.applyRecords[r.name].update.updates[f.name],
+                    bindings: t.applyRecords[r.name].update.bindings,
+                    args: t.args,
+                    locals: t.applyRecords[r.name].update.locals,
+                    actorGroup: t.actorGroup,
+                    currentRecordName: r.name,
+                }));
+                if (finalizeEnumFieldValues(f, explicitFieldEnums.get(f), assigned, enums, enumLookup))
+                    changed = true;
+            }
+        }
+        if (!changed)
+            break;
     }
     return {
         name,

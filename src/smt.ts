@@ -35,6 +35,7 @@ const BIN_OPS: Partial<Record<ts.SyntaxKind, (l: string, r: string) => string>> 
   [ts.SyntaxKind.PlusToken]: (l, r) => `(+ ${l} ${r})`,
   [ts.SyntaxKind.MinusToken]: (l, r) => `(- ${l} ${r})`,
   [ts.SyntaxKind.AsteriskToken]: (l, r) => `(* ${l} ${r})`,
+  [ts.SyntaxKind.PercentToken]: (l, r) => `(mod ${l} ${r})`,
   [ts.SyntaxKind.LessThanToken]: (l, r) => `(< ${l} ${r})`,
   [ts.SyntaxKind.LessThanEqualsToken]: (l, r) => `(<= ${l} ${r})`,
   [ts.SyntaxKind.GreaterThanToken]: (l, r) => `(> ${l} ${r})`,
