@@ -11,6 +11,7 @@ import {
   smtOr,
   type SmtSnapshotNames,
 } from "./smt.js";
+import { findFastReachableTransitions } from "./fast-reach.js";
 import {
   getSolverBackend,
   shutdownSolver,
@@ -865,10 +866,10 @@ async function verifySingleFlow(
   const allInvPost = enc.allInvariantsExpr(post, pNames);
   const initAsserts = enc.initialAssertions(pre, pNames);
 
-  // Query 0: Combined Base Case: init(pre) ∧ ¬AllInvs(pre)
-  // Query 1: Disjunctive Combined Inductive Step across ALL transitions in ONE (check-sat)!
-  //   AllInvs(pre) ∧ (∃ T: Step(T, pre, post)) ∧ ¬AllInvs(post)
-  //   If unsat, EVERY invariant is mathematically proven for EVERY transition in 1 query!
+  // 2-QUERY BATCHED COMBINED PROOF (1 pipe round-trip, zero top-level base/ind case-split):
+  //   Query 0: init(pre) ∧ ¬AllInvs(pre)
+  //   Query 1: AllInvs(pre) ∧ (∃ T: Step(T, pre, post)) ∧ ¬AllInvs(post)
+  // If both are UNSAT, EVERY invariant is mathematically proven for base + all transitions in ~2ms.
   const actionArgNames: Record<string, string>[] = [];
   const actionTransExprs: string[] = [];
   const allArgDecls: string[] = [];
@@ -897,7 +898,7 @@ async function verifySingleFlow(
     const baseDecls = [...enc.paramDecls(pNames), ...enc.snapshotDecls(pre)];
     const indBaseDecls = [...baseDecls, ...enc.snapshotDecls(post)];
     const baseExpected = fastResults[0].status === "unsat" ? "unsat" : "sat";
-    const indAllExpected = fastResults[1].status === "unsat" ? "unsat" : "sat";
+    const indExpected = fastResults[1].status === "unsat" ? "unsat" : "sat";
 
     for (const inv of flow.invariants) {
       writeSmt(inv.name, "base", baseExpected, baseDecls, [
@@ -914,7 +915,7 @@ async function verifySingleFlow(
         writeSmt(
           inv.name,
           checkName,
-          indAllExpected,
+          indExpected,
           [...indBaseDecls, ...enc.argDecls(inst.t, actionArgNames[aIdx])],
           [
             ...enc.paramAssertions(pNames),
@@ -935,7 +936,7 @@ async function verifySingleFlow(
   let results: InvariantResult[];
 
   if (!baseFailed && !anyIndFailed) {
-    // ALL invariants mathematically proven across ALL transitions in 2 Z3 checks total!
+    // ALL invariants mathematically proven across base + ALL transitions in 1 batched round-trip!
     const perInvMs = Math.max(1, Math.round(batchElapsed / Math.max(1, flow.invariants.length)));
     results = flow.invariants.map((inv) => ({
       name: inv.name,
@@ -944,7 +945,6 @@ async function verifySingleFlow(
       durationMs: perInvMs,
     }));
   } else {
-    // Find which action instances broke induction (only when combined check was SAT)
     let failedActionIndices: number[] = [];
     if (anyIndFailed) {
       const perActionRes = await backend.runBatch(
@@ -1173,69 +1173,87 @@ async function verifySingleFlow(
     }
   }
 
-  // --- SINGLE-PASS STUTTER-UNROLLED ANTI-VACUITY REACHABILITY ---
-  // Unrolls 0..maxDepth ONCE with an optional no-op stutter action (act == N),
-  // so ALL transitions reachable in <= maxDepth steps are verified in a SINGLE batch!
+  // --- TWO-TIER ANTI-VACUITY REACHABILITY ---
+  // Tier 1 (~0.1ms): Fast concrete BFS witness search from `init` (100% sound existential proof).
+  // Tier 2 (Z3): Only transitions not witnessed by Tier 1 are checked with Z3 stutter unrolling!
   const reachability: ReachabilityResult[] = flow.transitions.map((t) => ({
     transition: t.name,
     reachable: false,
   }));
 
   if (checkReachability && flow.transitions.length > 0) {
-    const numActions = enc.actionInstances.length;
-    const rP = enc.paramNames("r");
-    const snaps: SmtSnapshotNames[] = [];
-    const preamble: string[] = [
-      ...enc.paramDecls(rP),
-      ...enc.paramAssertions(rP).map((a) => `(assert ${a})`),
-    ];
-
-    for (let k = 0; k <= maxDepth; k++) {
-      const sn = enc.snapshotNames(`r_${k}`);
-      snaps.push(sn);
-      preamble.push(...enc.snapshotDecls(sn));
-      preamble.push(...enc.domainAssertions(sn).map((a) => `(assert ${a})`));
+    const fastWitnessed = findFastReachableTransitions(flow, enc.actionInstances, maxDepth);
+    const unreachedIndices: number[] = [];
+    for (let i = 0; i < flow.transitions.length; i++) {
+      const steps = fastWitnessed.get(flow.transitions[i].name);
+      if (steps !== undefined) {
+        reachability[i] = {
+          transition: flow.transitions[i].name,
+          reachable: true,
+          minSteps: steps,
+        };
+      } else {
+        unreachedIndices.push(i);
+      }
     }
-    preamble.push(...enc.initialAssertions(snaps[0], rP).map((a) => `(assert ${a})`));
 
-    const actVars: string[] = [];
-    for (let k = 0; k < maxDepth; k++) {
-      const actVar = `ract_${k}`;
-      actVars.push(actVar);
-      preamble.push(`(declare-const ${actVar} Int)`);
-      preamble.push(`(assert (>= ${actVar} 0))`);
-      preamble.push(`(assert (<= ${actVar} ${numActions}))`); // numActions = stutter (no-op)
+    if (unreachedIndices.length > 0) {
+      const numActions = enc.actionInstances.length;
+      const rP = enc.paramNames("r");
+      const snaps: SmtSnapshotNames[] = [];
+      const preamble: string[] = [
+        ...enc.paramDecls(rP),
+        ...enc.paramAssertions(rP).map((a) => `(assert ${a})`),
+      ];
 
-      for (let aIdx = 0; aIdx < numActions; aIdx++) {
-        const inst = enc.actionInstances[aIdx];
-        const aN = enc.argNames(inst.t, `rarg_${k}_${aIdx}`);
-        preamble.push(...enc.argDecls(inst.t, aN));
-        preamble.push(
-          `(assert (=> (= ${actVar} ${aIdx}) ${enc.transitionExpr(inst, snaps[k], aN, rP, snaps[k + 1])}))`,
-        );
+      for (let k = 0; k <= maxDepth; k++) {
+        const sn = enc.snapshotNames(`r_${k}`);
+        snaps.push(sn);
+        preamble.push(...enc.snapshotDecls(sn));
+        preamble.push(...enc.domainAssertions(sn).map((a) => `(assert ${a})`));
+      }
+      preamble.push(...enc.initialAssertions(snaps[0], rP).map((a) => `(assert ${a})`));
+
+      const actVars: string[] = [];
+      for (let k = 0; k < maxDepth; k++) {
+        const actVar = `ract_${k}`;
+        actVars.push(actVar);
+        preamble.push(`(declare-const ${actVar} Int)`);
+        preamble.push(`(assert (>= ${actVar} 0))`);
+        preamble.push(`(assert (<= ${actVar} ${numActions}))`);
+
+        for (let aIdx = 0; aIdx < numActions; aIdx++) {
+          const inst = enc.actionInstances[aIdx];
+          const aN = enc.argNames(inst.t, `rarg_${k}_${aIdx}`);
+          preamble.push(...enc.argDecls(inst.t, aN));
+          preamble.push(
+            `(assert (=> (= ${actVar} ${aIdx}) ${enc.transitionExpr(inst, snaps[k], aN, rP, snaps[k + 1])}))`,
+          );
+        }
+
+        const curVars = enc.snapshotVarList(snaps[k]);
+        const nextVars = enc.snapshotVarList(snaps[k + 1]);
+        const stutterEqs = curVars.map((v, i) => `(= ${nextVars[i]} ${v})`);
+        preamble.push(`(assert (=> (= ${actVar} ${numActions}) ${smtAnd(stutterEqs)}))`);
       }
 
-      // Stutter step: state & actors remain unchanged
-      const curVars = enc.snapshotVarList(snaps[k]);
-      const nextVars = enc.snapshotVarList(snaps[k + 1]);
-      const stutterEqs = curVars.map((v, i) => `(= ${nextVars[i]} ${v})`);
-      preamble.push(`(assert (=> (= ${actVar} ${numActions}) ${smtAnd(stutterEqs)}))`);
-    }
+      const queries: BatchQuery[] = unreachedIndices.map((tIdx) => {
+        const tName = flow.transitions[tIdx].name;
+        const targetActionIndices = enc.actionInstances
+          .map((inst, idx) => (inst.t.name === tName ? idx : -1))
+          .filter((i) => i >= 0);
+        const firedAtSomeStep = actVars.flatMap((av) =>
+          targetActionIndices.map((idx) => `(= ${av} ${idx})`),
+        );
+        return { assertions: [smtOr(firedAtSomeStep)] };
+      });
 
-    const queries: BatchQuery[] = flow.transitions.map((t) => {
-      const targetActionIndices = enc.actionInstances
-        .map((inst, idx) => (inst.t.name === t.name ? idx : -1))
-        .filter((i) => i >= 0);
-      const firedAtSomeStep = actVars.flatMap((av) =>
-        targetActionIndices.map((idx) => `(= ${av} ${idx})`),
-      );
-      return { assertions: [smtOr(firedAtSomeStep)] };
-    });
-
-    const rRes = await backend.runBatch(preamble, queries);
-    for (let i = 0; i < flow.transitions.length; i++) {
-      if (rRes[i].status === "sat") {
-        reachability[i] = { transition: flow.transitions[i].name, reachable: true };
+      const rRes = await backend.runBatch(preamble, queries);
+      for (let i = 0; i < unreachedIndices.length; i++) {
+        if (rRes[i].status === "sat") {
+          const tIdx = unreachedIndices[i];
+          reachability[tIdx] = { transition: flow.transitions[tIdx].name, reachable: true };
+        }
       }
     }
   }

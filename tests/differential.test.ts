@@ -241,9 +241,25 @@ describe("invar-ts trustworthiness (replay, differential fuzzing, SMT-LIB2)", ()
       }
 
       if (hasNativeZ3) {
-        for (const f of allFiles) {
-          const out = execFileSync("z3", [f], { encoding: "utf8" }).trim();
-          assert.equal(out, "unsat", `Independent native z3 disagreed on ${path.basename(f)}: ${out}`);
+        // Cross-check ALL emitted .smt2 files in one independent external native `z3 -in` process
+        const combined = allFiles
+          .map((f) => `(reset)\n${fs.readFileSync(f, "utf8")}`)
+          .join("\n");
+        const lines = execFileSync("z3", ["-in"], {
+          input: combined,
+          encoding: "utf8",
+        })
+          .trim()
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        assert.equal(lines.length, allFiles.length);
+        for (let i = 0; i < allFiles.length; i++) {
+          assert.equal(
+            lines[i],
+            "unsat",
+            `Independent native z3 disagreed on ${path.basename(allFiles[i])}: ${lines[i]}`,
+          );
         }
       }
     } finally {

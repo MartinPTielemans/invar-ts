@@ -150,20 +150,28 @@ class NativeZ3Backend implements SmtSolverBackend {
 
   async runBatch(preamble: string[], queries: BatchQuery[]): Promise<BatchQueryResult[]> {
     if (queries.length === 0) return [];
+    const needsAnyModels = queries.some((q) => q.getValues && q.getValues.length > 0);
     const lines: string[] = [
       "(reset)",
-      "(set-option :produce-models true)",
+      ...(needsAnyModels ? ["(set-option :produce-models true)"] : []),
       "(set-logic QF_NIA)",
       ...preamble,
     ];
 
-    for (let i = 0; i < queries.length; i++) {
-      const q = queries[i];
-      lines.push("(push 1)");
+    if (queries.length === 1) {
+      const q = queries[0];
       if (q.decls) lines.push(...q.decls);
       for (const a of q.assertions) lines.push(`(assert ${a})`);
       lines.push("(check-sat)");
-      lines.push("(pop 1)");
+    } else {
+      for (let i = 0; i < queries.length; i++) {
+        const q = queries[i];
+        lines.push("(push 1)");
+        if (q.decls) lines.push(...q.decls);
+        for (const a of q.assertions) lines.push(`(assert ${a})`);
+        lines.push("(check-sat)");
+        lines.push("(pop 1)");
+      }
     }
 
     const raw = await this.send(lines.join("\n"));
