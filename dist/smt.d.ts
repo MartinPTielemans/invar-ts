@@ -1,7 +1,8 @@
-import { type ActionInstance, type ParsedFlow, type ParsedInvariant, type ParsedTransition } from "./parser.js";
+import { type ActionInstance, type FieldKind, type ParsedFlow, type ParsedInvariant, type ParsedTransition } from "./parser.js";
 export interface SmtSnapshotNames {
     s: Record<string, string>;
     actors: Record<string, Record<string, string>[]>;
+    records: Record<string, Record<string, string>[]>;
 }
 export declare const smtInt: (n: number) => string;
 export declare const smtBool: (b: boolean) => "false" | "true";
@@ -11,6 +12,9 @@ export declare const smtLit: (kind: "int" | "bool", v: number | boolean) => stri
 export declare function parseSmtInt(raw: string): number;
 export declare function createSmtEncoder(flow: ParsedFlow): {
     stateIndex: Map<string, number>;
+    symbolIndex: Map<string, number>;
+    symbolTable: string[];
+    encodeValue: (kind: FieldKind | "index", v: string | number | boolean) => string;
     paramNames: (prefix: string) => {
         [k: string]: string;
     };
@@ -23,31 +27,22 @@ export declare function createSmtEncoder(flow: ParsedFlow): {
         [k: string]: string;
     };
     argDecls: (t: ParsedTransition, aNames: Record<string, string>) => string[];
+    argAssertions: (t: ParsedTransition, aNames: Record<string, string>) => string[];
     initialAssertions: (snap: SmtSnapshotNames, pNames: Record<string, string>) => string[];
     invariantExpr: (inv: ParsedInvariant, snap: SmtSnapshotNames, pNames: Record<string, string>) => string;
     allInvariantsExpr: (snap: SmtSnapshotNames, pNames: Record<string, string>) => string;
     transitionExpr: (inst: ActionInstance, pre: SmtSnapshotNames, aNames: Record<string, string>, pNames: Record<string, string>, post: SmtSnapshotNames) => string;
     snapshotVarList: (snap: SmtSnapshotNames) => string[];
     decodeValuesToParams: (vals: Map<string, string>, pNames: Record<string, string>) => {
-        [k: string]: number | boolean;
+        [k: string]: string | number | boolean;
     };
     decodeValuesToSnapshot: (vals: Map<string, string>, snap: SmtSnapshotNames) => {
-        s: {
-            [k: string]: string | number | boolean;
-        };
-        actors?: undefined;
-    } | {
-        s: {
-            [k: string]: string | number | boolean;
-        };
-        actors: {
-            [k: string]: {
-                [k: string]: number | boolean;
-            }[];
-        };
+        s: Record<string, string | number | boolean>;
+        actors?: Record<string, Record<string, string | number | boolean>[]>;
+        records?: Record<string, Record<string, string | number | boolean>[]>;
     };
     decodeValuesToArgs: (vals: Map<string, string>, t: ParsedTransition, aNames: Record<string, string>) => {
-        [k: string]: number | boolean;
+        [k: string]: string | number | boolean;
     } | undefined;
     actionInstances: ActionInstance[];
 };

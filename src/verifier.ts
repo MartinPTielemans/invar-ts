@@ -18,11 +18,12 @@ export {
 export interface DecodedSnapshot {
   s: Record<string, string | number | boolean>;
   actors?: Record<string, Record<string, string | number | boolean>[]>;
+  records?: Record<string, Record<string, string | number | boolean>[]>;
 }
 export interface TraceStep {
   action: string;
   actorLabel?: string;
-  args?: Record<string, number | boolean>;
+  args?: Record<string, string | number | boolean>;
   snapshot: DecodedSnapshot;
 }
 export interface ReplayResult { status: "confirmed" | "mismatch" | "skipped"; reason?: string; }
@@ -33,13 +34,13 @@ export interface InvariantResult {
   proofMethod?: "1-induction" | "k-induction";
   kInductionDepth?: number;
   durationMs: number;
-  trace?: { params: Record<string, number | boolean>; initial: DecodedSnapshot; steps: TraceStep[] };
+  trace?: { params: Record<string, string | number | boolean>; initial: DecodedSnapshot; steps: TraceStep[] };
   replay?: ReplayResult;
   inductiveWitness?: {
     action: string;
     actorLabel?: string;
-    args?: Record<string, number | boolean>;
-    params: Record<string, number | boolean>;
+    args?: Record<string, string | number | boolean>;
+    params: Record<string, string | number | boolean>;
     before: DecodedSnapshot;
     after: DecodedSnapshot;
   };
@@ -62,6 +63,7 @@ export interface FlowVerificationReport {
   paramCount: number;
   derivedCount: number;
   actorSummary: string[];
+  recordSummary: string[];
   transitionCount: number;
   results: InvariantResult[];
   reachability: ReachabilityResult[];
@@ -73,7 +75,7 @@ export interface InvariantDiffEntry {
   status: "equivalent" | "strengthened" | "weakened" | "incomparable" | "added" | "removed";
   baseSource?: string;
   headSource?: string;
-  weakeningWitness?: { params: Record<string, number | boolean>; snapshot: DecodedSnapshot };
+  weakeningWitness?: { params: Record<string, string | number | boolean>; snapshot: DecodedSnapshot };
 }
 export interface FlowDiffReport {
   flowName: string;
@@ -83,11 +85,11 @@ export interface FlowDiffReport {
   durationMs: number;
 }
 export interface StepEvalCase {
-  params: Record<string, number | boolean>;
+  params: Record<string, string | number | boolean>;
   snapshot: DecodedSnapshot;
   action: string;
   actorIndex?: number;
-  args?: Record<string, number | boolean>;
+  args?: Record<string, string | number | boolean>;
 }
 export interface StepEvalResult {
   enabled: boolean;
@@ -112,6 +114,15 @@ function snapshotsEqual(a: DecodedSnapshot, b: DecodedSnapshot): string | null {
       }
     }
   }
+  for (const [r, exp] of Object.entries(b.records ?? {})) {
+    const act = a.records?.[r];
+    if (!act || act.length !== exp.length) return `records.${r} length mismatch`;
+    for (let i = 0; i < exp.length; i++) {
+      for (const [f, v] of Object.entries(exp[i])) {
+        if (act[i][f] !== v) return `records.${r}[${i}].${f} mismatch: JS=${JSON.stringify(act[i][f])} vs Z3=${JSON.stringify(v)}`;
+      }
+    }
+  }
   return null;
 }
 
@@ -122,7 +133,11 @@ export function replayTraceAgainstFlow(
 ): ReplayResult {
   try {
     let inst = Object.keys(trace.params).length > 0 ? compiled.initUnchecked(trace.params) : compiled.initUnchecked();
-    const toSnap = (x: any): DecodedSnapshot => ({ s: x.s, actors: Object.keys(x.actors ?? {}).length > 0 ? x.actors : undefined });
+    const toSnap = (x: any): DecodedSnapshot => ({
+      s: x.s,
+      actors: Object.keys(x.actors ?? {}).length > 0 ? x.actors : undefined,
+      records: Object.keys(x.records ?? {}).length > 0 ? x.records : undefined,
+    });
     const initDiff = snapshotsEqual(toSnap(inst), trace.initial);
     if (initDiff) return { status: "mismatch", reason: `Initial state ${initDiff}` };
 
@@ -543,7 +558,9 @@ async function verifySingleFlow(
   return {
     flowName: flow.name, ...(flow.exportName ? { exportName: flow.exportName } : {}), filePath: flow.filePath, solver: backend.kind,
     stateCount: flow.states.length, paramCount: flow.params.length, derivedCount: flow.derived.length,
-    actorSummary: flow.actors.map((a) => `${a.name}×${a.count}`), transitionCount: flow.transitions.length,
+    actorSummary: flow.actors.map((a) => `${a.name}×${a.count}`),
+    recordSummary: flow.records.map((r) => `${r.name}×${r.count}`),
+    transitionCount: flow.transitions.length,
     results, reachability, ...(emitSmtDir ? { smtFiles } : {}),
     totalDurationMs: Math.round(performance.now() - flowStart),
   };
@@ -573,15 +590,20 @@ export async function evaluateCasesInZ3(filePath: string, cases: StepEvalCase[])
     if (!inst) throw new Error(`Unknown action "${c.action}"`);
     const aNames = enc.argNames(inst.t, "eva");
     const pins = [
-      ...flow.params.map((p) => `(= ${pNames[p.name]} ${smtLit(p.kind, c.params[p.name])})`),
-      ...flow.fields.map((f) => `(= ${pre.s[f.name]} ${f.kind === "state" ? smtInt(enc.stateIndex.get(String(c.snapshot.s[f.name]))!) : smtLit(f.kind, c.snapshot.s[f.name] as number | boolean)})`),
+      ...flow.params.map((p) => `(= ${pNames[p.name]} ${enc.encodeValue(p.kind, c.params[p.name])})`),
+      ...flow.fields.map((f) => `(= ${pre.s[f.name]} ${enc.encodeValue(f.kind, c.snapshot.s[f.name])})`),
       ...flow.actors.flatMap((g) =>
         pre.actors[g.name].flatMap((av, i) =>
-          g.fields.map((f) => `(= ${av[f.name]} ${smtLit(f.kind as "int" | "bool", c.snapshot.actors![g.name][i][f.name] as number | boolean)})`),
+          g.fields.map((f) => `(= ${av[f.name]} ${enc.encodeValue(f.kind, c.snapshot.actors![g.name][i][f.name])})`),
+        ),
+      ),
+      ...flow.records.flatMap((r) =>
+        pre.records[r.name].flatMap((rv, i) =>
+          r.fields.map((f) => `(= ${rv[f.name]} ${enc.encodeValue(f.kind, c.snapshot.records![r.name][i][f.name])})`),
         ),
       ),
     ];
-    const argPins = inst.t.args.map((a) => `(= ${aNames[a.name]} ${smtLit(a.kind, c.args![a.name])})`);
+    const argPins = inst.t.args.map((a) => `(= ${aNames[a.name]} ${enc.encodeValue(a.kind, c.args![a.name])})`);
     queries.push(
       { decls: enc.argDecls(inst.t, aNames), assertions: [...pins, ...argPins, enc.transitionExpr(inst, pre, aNames, pNames, post)], getValues: postVarList },
       { assertions: [...pins, ...invBinds], getValues: invVarList },

@@ -18,12 +18,17 @@ import {
 const c = { r: "\x1b[0m", b: "\x1b[1m", d: "\x1b[2m", g: "\x1b[32m", red: "\x1b[31m", y: "\x1b[33m", cy: "\x1b[36m", m: "\x1b[35m" };
 const fmtObj = (o: Record<string, string | number | boolean>) => `{ ${Object.entries(o).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ")} }`;
 const fmtSnap = (snap: DecodedSnapshot) => {
-  const base = fmtObj(snap.s);
-  if (!snap.actors) return base;
-  return `${base} ${c.d}${Object.entries(snap.actors).map(([g, l]) => `${g}=[${l.map((a, i) => `#${i}:${fmtObj(a)}`).join(", ")}]`).join(" ")}${c.r}`;
+  const parts = [fmtObj(snap.s)];
+  if (snap.actors) {
+    parts.push(`${c.d}${Object.entries(snap.actors).map(([g, l]) => `${g}=[${l.map((a, i) => `#${i}:${fmtObj(a)}`).join(", ")}]`).join(" ")}${c.r}`);
+  }
+  if (snap.records) {
+    parts.push(`${c.d}${Object.entries(snap.records).map(([r, l]) => `${r}=[${l.map((row, i) => `[${i}]:${fmtObj(row)}`).join(", ")}]`).join(" ")}${c.r}`);
+  }
+  return parts.join(" ");
 };
-const fmtCall = (action: string, actor?: string, args?: Record<string, number | boolean>) =>
-  `${actor ? `[${actor}] ` : ""}${action}(${args ? Object.entries(args).map(([k, v]) => `${k}=${v}`).join(",") : ""})`;
+const fmtCall = (action: string, actor?: string, args?: Record<string, string | number | boolean>) =>
+  `${actor ? `[${actor}] ` : ""}${action}(${args ? Object.entries(args).map(([k, v]) => `${k}=${typeof v === "string" ? JSON.stringify(v) : v}`).join(",") : ""})`;
 
 function printReport(r: FlowVerificationReport) {
   const rel = path.relative(process.cwd(), r.filePath);
@@ -32,6 +37,7 @@ function printReport(r: FlowVerificationReport) {
     ...(r.paramCount ? [`${r.paramCount} symbolic params`] : []),
     ...(r.derivedCount ? [`${r.derivedCount} derived`] : []),
     ...(r.actorSummary.length ? [`actors: ${r.actorSummary.join(", ")}`] : []),
+    ...(r.recordSummary?.length ? [`records: ${r.recordSummary.join(", ")}`] : []),
     r.solver,
   ];
   console.log(`\n${c.b}${c.cy}▸ ${r.flowName}${c.r} ${c.d}(${rel} · ${meta.join(" · ")})${c.r}`);
@@ -74,12 +80,14 @@ function printReport(r: FlowVerificationReport) {
 }
 
 function fmtSnapPlain(snap: DecodedSnapshot): string {
-  const base = fmtObj(snap.s);
-  if (!snap.actors) return base;
-  const actorStr = Object.entries(snap.actors)
-    .map(([g, l]) => `${g}=[${l.map((a, i) => `#${i}:${fmtObj(a)}`).join(", ")}]`)
-    .join(" ");
-  return `${base} ${actorStr}`;
+  const parts = [fmtObj(snap.s)];
+  if (snap.actors) {
+    parts.push(Object.entries(snap.actors).map(([g, l]) => `${g}=[${l.map((a, i) => `#${i}:${fmtObj(a)}`).join(", ")}]`).join(" "));
+  }
+  if (snap.records) {
+    parts.push(Object.entries(snap.records).map(([r, l]) => `${r}=[${l.map((row, i) => `[${i}]:${fmtObj(row)}`).join(", ")}]`).join(" "));
+  }
+  return parts.join(" ");
 }
 
 function formatVerifyMarkdown(reports: FlowVerificationReport[]): string {

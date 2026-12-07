@@ -3,7 +3,7 @@ export function defineFlow(config) {
     function derive(inst) {
         const out = {};
         if (config.derived) {
-            const ctx = { s: inst.s, p: inst.p, actors: inst.actors };
+            const ctx = { s: inst.s, p: inst.p, actors: inst.actors, records: (inst.records ?? {}) };
             for (const [k, fn] of Object.entries(config.derived))
                 out[k] = fn(ctx);
         }
@@ -12,14 +12,19 @@ export function defineFlow(config) {
     function checkInvariants(inst) {
         const d = derive(inst);
         const violated = Object.entries(config.invariants)
-            .filter(([, fn]) => !fn({ s: inst.s, p: inst.p, d, actors: inst.actors }))
+            .filter(([, fn]) => !fn({ s: inst.s, p: inst.p, d, actors: inst.actors, records: (inst.records ?? {}) }))
             .map(([name]) => name);
         return violated.length === 0 ? { ok: true } : { ok: false, violated };
     }
     function createInitial(p) {
         for (const [k, spec] of Object.entries(config.params ?? {})) {
             const val = p[k];
-            if (spec.type === "bool") {
+            if (spec.enum) {
+                if (typeof val !== "string" || !spec.enum.includes(val)) {
+                    throw new Error(`[${config.name}] Invalid enum param "${k}"=${JSON.stringify(val)}`);
+                }
+            }
+            else if (spec.type === "bool") {
                 if (typeof val !== "boolean")
                     throw new Error(`[${config.name}] Param "${k}" must be boolean`);
             }
@@ -29,7 +34,49 @@ export function defineFlow(config) {
         }
         const s = typeof config.initial === "function" ? { ...config.initial(p) } : { ...config.initial };
         const actors = Object.fromEntries(Object.entries(config.actors ?? {}).map(([k, def]) => [k, Array.from({ length: def.count }, () => ({ ...def.initial }))]));
-        return { s, p, actors };
+        const records = Object.fromEntries(Object.entries(config.records ?? {}).map(([k, def]) => [
+            k,
+            Array.from({ length: def.count }, (_, idx) => typeof def.initial === "function" ? { ...def.initial(idx) } : { ...def.initial }),
+        ]));
+        return { s, p, actors, records };
+    }
+    function validateArgs(inst, t, args) {
+        if (!t.args)
+            return null;
+        const recs = (inst.records ?? {});
+        for (const [aName, spec] of Object.entries(t.args)) {
+            const val = args?.[aName];
+            if (Array.isArray(spec)) {
+                if (typeof val !== "string" || !spec.includes(val))
+                    return `Invalid enum arg "${aName}"=${JSON.stringify(val)}`;
+            }
+            else if (spec === "bool") {
+                if (typeof val !== "boolean")
+                    return `Arg "${aName}" must be boolean`;
+            }
+            else if (spec === "int") {
+                if (typeof val !== "number" || !Number.isInteger(val))
+                    return `Arg "${aName}" must be integer`;
+            }
+            else if (typeof spec === "object" && spec !== null) {
+                const sSpec = spec;
+                if (sSpec.type === "index") {
+                    const table = recs[sSpec.record];
+                    if (typeof val !== "number" || !Number.isInteger(val) || !table || val < 0 || val >= table.length) {
+                        return `Arg "${aName}"=${val} out of bounds for record "${sSpec.record}"`;
+                    }
+                }
+                else if (sSpec.type === "int") {
+                    if (typeof val !== "number" ||
+                        !Number.isInteger(val) ||
+                        (sSpec.min !== undefined && val < sSpec.min) ||
+                        (sSpec.max !== undefined && val > sSpec.max)) {
+                        return `Arg "${aName}"=${val} out of bounds`;
+                    }
+                }
+            }
+        }
+        return null;
     }
     function buildCtx(inst, t, opts) {
         const list = t.actor ? inst.actors[t.actor] : undefined;
@@ -37,19 +84,47 @@ export function defineFlow(config) {
         if (list && (idx < 0 || idx >= list.length))
             throw new Error(`[${config.name}] Invalid actorIndex ${idx}`);
         return {
-            s: inst.s, args: opts?.args ?? {}, p: inst.p, d: derive(inst), actors: inst.actors,
+            s: inst.s,
+            args: opts?.args ?? {},
+            p: inst.p,
+            d: derive(inst),
+            actors: inst.actors,
+            records: (inst.records ?? {}),
             actor: (list ? list[idx] : undefined),
             others: (list ? list.filter((_, i) => i !== idx) : []),
         };
+    }
+    function resolveRecordTargets(inst, t, ctx) {
+        if (!t.applyRecords)
+            return [];
+        const recs = (inst.records ?? {});
+        const out = [];
+        for (const [k, spec] of Object.entries(t.applyRecords)) {
+            if (!spec)
+                continue;
+            const list = recs[k];
+            const idx = spec.at(ctx);
+            if (!list || typeof idx !== "number" || !Number.isInteger(idx) || idx < 0 || idx >= list.length) {
+                return `Record update index ${idx} out of bounds for "${k}"`;
+            }
+            out.push({ key: k, idx, spec });
+        }
+        return out;
     }
     function applyRaw(inst, action, opts) {
         const t = transitions[action];
         if (!t || !t.from.includes(inst.s.status))
             throw new Error(`[${config.name}] Transition "${String(action)}" not allowed from "${inst.s.status}"`);
+        const argErr = validateArgs(inst, t, opts?.args);
+        if (argErr)
+            throw new Error(`[${config.name}] ${argErr}`);
         const ctx = buildCtx(inst, t, opts);
         if (t.guard && !t.guard(ctx))
             throw new Error(`[${config.name}] Guard rejected "${String(action)}"`);
-        const applied = t.apply(ctx);
+        const recordTargets = resolveRecordTargets(inst, t, ctx);
+        if (typeof recordTargets === "string")
+            throw new Error(`[${config.name}] ${recordTargets}`);
+        const applied = t.apply ? t.apply(ctx) : inst.s;
         const nextActors = { ...inst.actors };
         if (t.actor && t.applyActor) {
             const key = t.actor;
@@ -57,7 +132,13 @@ export function defineFlow(config) {
             const updated = t.applyActor(ctx);
             nextActors[key] = inst.actors[key].map((item, i) => (i === idx ? { ...updated } : item));
         }
-        return { s: { ...applied, status: t.to ?? applied.status }, p: inst.p, actors: nextActors };
+        const recs = (inst.records ?? {});
+        const nextRecords = { ...recs };
+        for (const { key, idx, spec } of recordTargets) {
+            const updated = spec.update({ ...ctx, record: recs[key][idx] });
+            nextRecords[key] = recs[key].map((item, i) => (i === idx ? { ...updated } : item));
+        }
+        return { s: { ...applied, status: t.to ?? applied.status }, p: inst.p, actors: nextActors, records: nextRecords };
     }
     return {
         name: config.name,
@@ -76,7 +157,14 @@ export function defineFlow(config) {
             const t = transitions[action];
             if (!t || !t.from.includes(inst.s.status))
                 return false;
-            return t.guard ? t.guard(buildCtx(inst, t, opts[0])) : true;
+            if (validateArgs(inst, t, opts[0]?.args))
+                return false;
+            const ctx = buildCtx(inst, t, opts[0]);
+            if (t.guard && !t.guard(ctx))
+                return false;
+            if (typeof resolveRecordTargets(inst, t, ctx) === "string")
+                return false;
+            return true;
         },
         stepUnchecked: (inst, action, ...opts) => applyRaw(inst, action, opts[0]),
         step(inst, action, ...opts) {

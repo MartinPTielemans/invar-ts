@@ -121,6 +121,11 @@ function fmtSnapshot(snap: DecodedSnapshot): string {
       parts.push(`${group}: [${items.map((a, i) => `#${i}{${fmtObj(a)}}`).join(", ")}]`);
     }
   }
+  if (snap.records) {
+    for (const [table, rows] of Object.entries(snap.records)) {
+      parts.push(`${table}: [${rows.map((r, i) => `[${i}]{${fmtObj(r)}}`).join(", ")}]`);
+    }
+  }
   return parts.join(" · ");
 }
 

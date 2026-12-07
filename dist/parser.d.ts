@@ -1,20 +1,29 @@
 import * as ts from "typescript";
-export type FieldKind = "state" | "int" | "bool";
+export type FieldKind = "state" | "enum" | "int" | "bool";
 export interface ParamDef {
     name: string;
-    kind: "int" | "bool";
+    kind: "int" | "bool" | "enum";
     min?: number;
     max?: number;
+    enumValues?: string[];
 }
 export interface FieldSpec {
     name: string;
     kind: FieldKind;
+    enumValues?: string[];
     initialExpr?: ts.Expression;
     initialLiteral?: string | number | boolean;
 }
 export interface ActorGroupSpec {
     name: string;
     count: number;
+    fields: FieldSpec[];
+}
+export interface RecordGroupSpec {
+    name: string;
+    count: number;
+    indexParamName?: string;
+    initialLocals: LocalBinding[];
     fields: FieldSpec[];
 }
 export interface CtxBindings {
@@ -25,6 +34,8 @@ export interface CtxBindings {
     actor?: string;
     others?: string;
     actors?: string;
+    records?: string;
+    record?: string;
 }
 export interface LocalBinding {
     name: string;
@@ -48,7 +59,22 @@ export interface ParsedInvariant {
 }
 export interface ArgFieldSpec {
     name: string;
-    kind: "int" | "bool";
+    kind: "int" | "bool" | "enum" | "index";
+    enumValues?: string[];
+    record?: string;
+    min?: number;
+    max?: number;
+}
+export interface ParsedRecordUpdate {
+    at: {
+        bindings: CtxBindings;
+        fnBody: ParsedFnBody;
+    };
+    update: {
+        bindings: CtxBindings;
+        locals: LocalBinding[];
+        updates: Record<string, ts.Expression>;
+    };
 }
 export interface ParsedTransition {
     name: string;
@@ -70,6 +96,7 @@ export interface ParsedTransition {
         locals: LocalBinding[];
         updates: Record<string, ts.Expression>;
     };
+    applyRecords?: Record<string, ParsedRecordUpdate>;
 }
 export interface ActionInstance {
     t: ParsedTransition;
@@ -81,8 +108,10 @@ export interface ParsedFlow {
     exportName?: string;
     filePath: string;
     states: string[];
+    enums: Record<string, string[]>;
     params: ParamDef[];
     actors: ActorGroupSpec[];
+    records: RecordGroupSpec[];
     derived: ParsedDerived[];
     initialParamName?: string;
     fields: FieldSpec[];

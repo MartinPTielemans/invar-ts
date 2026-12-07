@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { findFastReachableTransitions } from "./fast-reach.js";
 import { parseFlowsFromFile, parseFlowsFromSource } from "./parser.js";
-import { createSmtEncoder, parseSmtInt, smtAnd, smtInt, smtLit, smtOr } from "./smt.js";
+import { createSmtEncoder, parseSmtInt, smtAnd, smtOr } from "./smt.js";
 import { getSolverBackend, shutdownSolver } from "./solver.js";
 export { parseFlowsFromFile, parseFlowsFromSource } from "./parser.js";
 export { generateCounterexampleTest, writeCounterexampleTests, } from "./codegen.js";
@@ -25,12 +25,27 @@ function snapshotsEqual(a, b) {
             }
         }
     }
+    for (const [r, exp] of Object.entries(b.records ?? {})) {
+        const act = a.records?.[r];
+        if (!act || act.length !== exp.length)
+            return `records.${r} length mismatch`;
+        for (let i = 0; i < exp.length; i++) {
+            for (const [f, v] of Object.entries(exp[i])) {
+                if (act[i][f] !== v)
+                    return `records.${r}[${i}].${f} mismatch: JS=${JSON.stringify(act[i][f])} vs Z3=${JSON.stringify(v)}`;
+            }
+        }
+    }
     return null;
 }
 export function replayTraceAgainstFlow(compiled, invName, trace) {
     try {
         let inst = Object.keys(trace.params).length > 0 ? compiled.initUnchecked(trace.params) : compiled.initUnchecked();
-        const toSnap = (x) => ({ s: x.s, actors: Object.keys(x.actors ?? {}).length > 0 ? x.actors : undefined });
+        const toSnap = (x) => ({
+            s: x.s,
+            actors: Object.keys(x.actors ?? {}).length > 0 ? x.actors : undefined,
+            records: Object.keys(x.records ?? {}).length > 0 ? x.records : undefined,
+        });
         const initDiff = snapshotsEqual(toSnap(inst), trace.initial);
         if (initDiff)
             return { status: "mismatch", reason: `Initial state ${initDiff}` };
@@ -405,7 +420,9 @@ async function verifySingleFlow(backend, flow, opts) {
     return {
         flowName: flow.name, ...(flow.exportName ? { exportName: flow.exportName } : {}), filePath: flow.filePath, solver: backend.kind,
         stateCount: flow.states.length, paramCount: flow.params.length, derivedCount: flow.derived.length,
-        actorSummary: flow.actors.map((a) => `${a.name}×${a.count}`), transitionCount: flow.transitions.length,
+        actorSummary: flow.actors.map((a) => `${a.name}×${a.count}`),
+        recordSummary: flow.records.map((r) => `${r.name}×${r.count}`),
+        transitionCount: flow.transitions.length,
         results, reachability, ...(emitSmtDir ? { smtFiles } : {}),
         totalDurationMs: Math.round(performance.now() - flowStart),
     };
@@ -434,11 +451,12 @@ export async function evaluateCasesInZ3(filePath, cases) {
             throw new Error(`Unknown action "${c.action}"`);
         const aNames = enc.argNames(inst.t, "eva");
         const pins = [
-            ...flow.params.map((p) => `(= ${pNames[p.name]} ${smtLit(p.kind, c.params[p.name])})`),
-            ...flow.fields.map((f) => `(= ${pre.s[f.name]} ${f.kind === "state" ? smtInt(enc.stateIndex.get(String(c.snapshot.s[f.name]))) : smtLit(f.kind, c.snapshot.s[f.name])})`),
-            ...flow.actors.flatMap((g) => pre.actors[g.name].flatMap((av, i) => g.fields.map((f) => `(= ${av[f.name]} ${smtLit(f.kind, c.snapshot.actors[g.name][i][f.name])})`))),
+            ...flow.params.map((p) => `(= ${pNames[p.name]} ${enc.encodeValue(p.kind, c.params[p.name])})`),
+            ...flow.fields.map((f) => `(= ${pre.s[f.name]} ${enc.encodeValue(f.kind, c.snapshot.s[f.name])})`),
+            ...flow.actors.flatMap((g) => pre.actors[g.name].flatMap((av, i) => g.fields.map((f) => `(= ${av[f.name]} ${enc.encodeValue(f.kind, c.snapshot.actors[g.name][i][f.name])})`))),
+            ...flow.records.flatMap((r) => pre.records[r.name].flatMap((rv, i) => r.fields.map((f) => `(= ${rv[f.name]} ${enc.encodeValue(f.kind, c.snapshot.records[r.name][i][f.name])})`))),
         ];
-        const argPins = inst.t.args.map((a) => `(= ${aNames[a.name]} ${smtLit(a.kind, c.args[a.name])})`);
+        const argPins = inst.t.args.map((a) => `(= ${aNames[a.name]} ${enc.encodeValue(a.kind, c.args[a.name])})`);
         queries.push({ decls: enc.argDecls(inst.t, aNames), assertions: [...pins, ...argPins, enc.transitionExpr(inst, pre, aNames, pNames, post)], getValues: postVarList }, { assertions: [...pins, ...invBinds], getValues: invVarList });
     }
     const batch = await backend.runBatch(preamble, queries);

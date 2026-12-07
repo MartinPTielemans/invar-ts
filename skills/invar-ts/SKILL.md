@@ -53,9 +53,10 @@ export const MyFlow = defineFlow({
 ```
 
 ### Supported Modeling Subset
-- **State fields**: `status` (union of `states`), `number` (integers), `boolean`.
+- **State, actor & record fields**: `status` (union of `states`), `number` (integers), `boolean`, and **string enums** (declared via `enums: { Role: ["member", "admin"] }`, `as "a" | "b"` union casts, `{ enum: ["a", "b"] }` params, or `args: { cred: ["session", "token"] as const }`).
+- **Indexed `records` tables**: Fixed-size entity tables (`records: { users: { count: 2, initial: (i) => ({ ... }) } }`) with dynamic indexing (`records.users[args.userId].role`), bounded index args (`{ type: "index", record: "users" }`), and targeted updates (`applyRecords: { users: { at: ({ args }) => args.userId, update: ({ record }) => ({ ...record, ... }) } }`).
 - **Expressions**: `+`, `-`, `*`, `<`, `<=`, `>`, `>=`, `===`, `!==`, `&&`, `||`, `!`, ternary `a ? b : c`, `Math.min`, `Math.max`, local `const` bindings.
-- **Actor collections**: `.some(...)`, `.every(...)`, `.filter(...).length`, `.reduce((acc, a) => ..., init)`, `.length`, and constant indexing `actors.worker[0]`.
+- **Collections (`actors.*`, `records.*`, `others`)**: `.some(...)`, `.every(...)`, `.filter(...).length`, `.reduce((acc, item) => ..., init)`, `.length`, and both constant (`[0]`) and dynamic (`[args.id]`) indexing.
 - **Two-phase races**: Model non-atomic read-check-write paths as separate transitions (`read...` then `commit...`) on a 2-actor group so Z3 automatically explores every interleaving.
 
 ## Binding Real Code to the Verified Model

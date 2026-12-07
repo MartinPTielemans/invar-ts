@@ -6,12 +6,31 @@ export const INVAR_MCP_CONFIG = {
     args: ["-y", "invar-ts", "mcp"],
 };
 export const BUNDLED_SKILLS = ["invar-ts", "invar-audit"];
-export function getBundledSkillPath(skillName = "invar-ts") {
+export function getBundledSkillDir(skillName = "invar-ts") {
     const here = path.dirname(fileURLToPath(import.meta.url));
-    return path.resolve(here, "..", "skills", skillName, "SKILL.md");
+    return path.resolve(here, "..", "skills", skillName);
+}
+export function getBundledSkillPath(skillName = "invar-ts") {
+    return path.join(getBundledSkillDir(skillName), "SKILL.md");
 }
 export function readBundledSkill(skillName = "invar-ts") {
     return fs.readFileSync(getBundledSkillPath(skillName), "utf8");
+}
+export function listBundledSkillFiles(skillName = "invar-ts") {
+    const root = getBundledSkillDir(skillName);
+    const out = [];
+    const walk = (dir) => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory())
+                walk(full);
+            else if (entry.isFile())
+                out.push(path.relative(root, full));
+        }
+    };
+    if (fs.existsSync(root))
+        walk(root);
+    return out.sort((a, b) => (a === "SKILL.md" ? -1 : b === "SKILL.md" ? 1 : a.localeCompare(b)));
 }
 function mergeMcpJson(filePath, write) {
     let existing = {};
@@ -43,17 +62,24 @@ function mergeMcpJson(filePath, write) {
         status: write ? (existed ? "updated" : "written") : "planned",
     };
 }
-function writeSkillFile(filePath, write, skillName = "invar-ts") {
-    const existed = fs.existsSync(filePath);
-    if (write) {
-        fs.mkdirSync(path.dirname(filePath), { recursive: true });
-        fs.writeFileSync(filePath, readBundledSkill(skillName), "utf8");
+function writeSkillBundle(destDir, write, skillName = "invar-ts") {
+    const srcDir = getBundledSkillDir(skillName);
+    const actions = [];
+    for (const rel of listBundledSkillFiles(skillName)) {
+        const srcPath = path.join(srcDir, rel);
+        const dstPath = path.join(destDir, rel);
+        const existed = fs.existsSync(dstPath);
+        if (write) {
+            fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+            fs.writeFileSync(dstPath, fs.readFileSync(srcPath, "utf8"), "utf8");
+        }
+        actions.push({
+            kind: "skill",
+            path: dstPath,
+            status: write ? (existed ? "updated" : "written") : "planned",
+        });
     }
-    return {
-        kind: "skill",
-        path: filePath,
-        status: write ? (existed ? "updated" : "written") : "planned",
-    };
+    return actions;
 }
 export function runSetup(options) {
     const { target, write, cwd } = options;
@@ -66,18 +92,18 @@ export function runSetup(options) {
     if (includeClaude) {
         actions.push(mergeMcpJson(path.join(cwd, ".mcp.json"), write));
         for (const s of BUNDLED_SKILLS) {
-            actions.push(writeSkillFile(path.join(cwd, ".claude", "skills", s, "SKILL.md"), write, s));
+            actions.push(...writeSkillBundle(path.join(cwd, ".claude", "skills", s), write, s));
         }
     }
     if (includeCursor) {
         actions.push(mergeMcpJson(path.join(cwd, ".cursor", "mcp.json"), write));
         for (const s of BUNDLED_SKILLS) {
-            actions.push(writeSkillFile(path.join(cwd, ".cursor", "skills", s, "SKILL.md"), write, s));
+            actions.push(...writeSkillBundle(path.join(cwd, ".cursor", "skills", s), write, s));
         }
     }
     if (includeCodex || includeT3) {
         for (const s of BUNDLED_SKILLS) {
-            actions.push(writeSkillFile(path.join(cwd, ".agents", "skills", s, "SKILL.md"), write, s));
+            actions.push(...writeSkillBundle(path.join(cwd, ".agents", "skills", s), write, s));
         }
     }
     if (includeCodex) {

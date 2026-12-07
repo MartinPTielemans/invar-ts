@@ -16,8 +16,8 @@ Tests sample a few examples. Types check static shapes. Neither catches multi-st
 * **Single source of truth** — one runnable `defineFlow(...)` object (no separate TLA+/Alloy specs to drift out of sync).
 * **~2 ms end-to-end proofs** — direct TS-AST → SMT-LIB2 compilation over a persistent native `z3 -in` pipe (with automatic `z3-solver` WASM fallback when native Z3 isn't installed).
 * **1-induction + automatic `k`-induction** — proves invariants for *all* symbolic inputs and *unbounded* steps without forcing boilerplate helper invariants, or prints the shortest failing trace.
-* **First-class concurrency & collections (`actors`)** — write each transition once; Z3 interleaves N concurrent workers/sessions and verifies `.some()`, `.every()`, `.filter().length`, `.reduce()`, and indexed slot invariants.
-* **AI-coding & PR guardrails** — automatic **anti-vacuity** (flags dead transitions), **Z3 semantic `invar diff main`** (flags weakened or deleted guarantees), **runtime trace conformance (`invar-ts/test`)**, **counterexample test export (`--emit-tests`)**, a **built-in MCP server + bundled agent skill (`invar setup`)**, and a reusable **GitHub Action** with inline counterexample PR comments.
+* **First-class concurrency, string enums & indexed tables (`actors`, `enums`, `records`)** — write each transition once; Z3 interleaves N concurrent workers/sessions, reasons over typed string enums (`"session" | "scoped-token"`), indexes multi-user/multi-tenant `records` tables dynamically (`records.users[args.userId]`), and verifies `.some()`, `.every()`, `.filter().length`, and `.reduce()`.
+* **AI-coding, security auditing & PR guardrails** — automatic **anti-vacuity** (flags dead transitions), **Z3 semantic `invar diff main`** (flags weakened or deleted guarantees), **runtime trace conformance (`invar-ts/test`)**, **counterexample test export (`--emit-tests`)**, a **built-in MCP server + bundled `invar-ts` and `invar-audit` CEGAR skills with starter templates (`invar setup`)**, and a reusable **GitHub Action** with inline counterexample PR comments.
 
 ---
 

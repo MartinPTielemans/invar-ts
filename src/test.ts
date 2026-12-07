@@ -7,6 +7,7 @@ export {
   type ConformanceFieldDiff,
   type ConformanceTracker,
   type ObservedActorState,
+  type ObservedRecordState,
   type ObservedSnapshot,
   type RecordedConformanceStep,
   type TraceCheckInput,

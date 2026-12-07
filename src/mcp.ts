@@ -6,7 +6,7 @@ import { parseFlowsFromFile } from "./parser.js";
 import { generateCounterexampleTest, writeCounterexampleTests, type TestRunner } from "./codegen.js";
 import { diffFlowFiles, diffFlowSources, shutdownZ3, verifyFlowFiles, verifyFlowSource } from "./verifier.js";
 
-const IGNORE = new Set(["node_modules", ".git", "dist", "build", ".next", ".turbo"]);
+const IGNORE = new Set(["node_modules", ".git", "dist", "build", ".next", ".turbo", ".claude", ".cursor", ".agents"]);
 
 export function discoverFlowFiles(root: string): string[] {
   const out: string[] = [];
@@ -93,6 +93,7 @@ async function handleToolCall(name: string, args: Record<string, any> = {}) {
         states: f.states,
         params: f.params.map((p) => p.name),
         actors: f.actors.map((a) => `${a.name}×${a.count}`),
+        records: f.records.map((r) => `${r.name}×${r.count}`),
         invariants: f.invariants.map((i) => i.name),
         transitions: f.transitions.map((t) => t.name),
       })),

@@ -1,16 +1,76 @@
 import * as fs from "node:fs";
 import * as ts from "typescript";
 
-export type FieldKind = "state" | "int" | "bool";
-export interface ParamDef { name: string; kind: "int" | "bool"; min?: number; max?: number; }
-export interface FieldSpec { name: string; kind: FieldKind; initialExpr?: ts.Expression; initialLiteral?: string | number | boolean; }
-export interface ActorGroupSpec { name: string; count: number; fields: FieldSpec[]; }
-export interface CtxBindings { s?: string; args?: string; p?: string; d?: string; actor?: string; others?: string; actors?: string; }
-export interface LocalBinding { name: string; init: ts.Expression; }
-export interface ParsedFnBody { locals: LocalBinding[]; returnExpr: ts.Expression; }
-export interface ParsedDerived { name: string; bindings: CtxBindings; fnBody: ParsedFnBody; source: string; }
-export interface ParsedInvariant { name: string; bindings: CtxBindings; fnBody: ParsedFnBody; source: string; }
-export interface ArgFieldSpec { name: string; kind: "int" | "bool"; }
+export type FieldKind = "state" | "enum" | "int" | "bool";
+export interface ParamDef {
+  name: string;
+  kind: "int" | "bool" | "enum";
+  min?: number;
+  max?: number;
+  enumValues?: string[];
+}
+export interface FieldSpec {
+  name: string;
+  kind: FieldKind;
+  enumValues?: string[];
+  initialExpr?: ts.Expression;
+  initialLiteral?: string | number | boolean;
+}
+export interface ActorGroupSpec {
+  name: string;
+  count: number;
+  fields: FieldSpec[];
+}
+export interface RecordGroupSpec {
+  name: string;
+  count: number;
+  indexParamName?: string;
+  initialLocals: LocalBinding[];
+  fields: FieldSpec[];
+}
+export interface CtxBindings {
+  s?: string;
+  args?: string;
+  p?: string;
+  d?: string;
+  actor?: string;
+  others?: string;
+  actors?: string;
+  records?: string;
+  record?: string;
+}
+export interface LocalBinding {
+  name: string;
+  init: ts.Expression;
+}
+export interface ParsedFnBody {
+  locals: LocalBinding[];
+  returnExpr: ts.Expression;
+}
+export interface ParsedDerived {
+  name: string;
+  bindings: CtxBindings;
+  fnBody: ParsedFnBody;
+  source: string;
+}
+export interface ParsedInvariant {
+  name: string;
+  bindings: CtxBindings;
+  fnBody: ParsedFnBody;
+  source: string;
+}
+export interface ArgFieldSpec {
+  name: string;
+  kind: "int" | "bool" | "enum" | "index";
+  enumValues?: string[];
+  record?: string;
+  min?: number;
+  max?: number;
+}
+export interface ParsedRecordUpdate {
+  at: { bindings: CtxBindings; fnBody: ParsedFnBody };
+  update: { bindings: CtxBindings; locals: LocalBinding[]; updates: Record<string, ts.Expression> };
+}
 export interface ParsedTransition {
   name: string;
   from: string[];
@@ -20,15 +80,22 @@ export interface ParsedTransition {
   guard?: { bindings: CtxBindings; fnBody: ParsedFnBody };
   apply: { bindings: CtxBindings; locals: LocalBinding[]; updates: Record<string, ts.Expression> };
   applyActor?: { bindings: CtxBindings; locals: LocalBinding[]; updates: Record<string, ts.Expression> };
+  applyRecords?: Record<string, ParsedRecordUpdate>;
 }
-export interface ActionInstance { t: ParsedTransition; actorIndex?: number; label: string; }
+export interface ActionInstance {
+  t: ParsedTransition;
+  actorIndex?: number;
+  label: string;
+}
 export interface ParsedFlow {
   name: string;
   exportName?: string;
   filePath: string;
   states: string[];
+  enums: Record<string, string[]>;
   params: ParamDef[];
   actors: ActorGroupSpec[];
+  records: RecordGroupSpec[];
   derived: ParsedDerived[];
   initialParamName?: string;
   fields: FieldSpec[];
@@ -36,7 +103,7 @@ export interface ParsedFlow {
   transitions: ParsedTransition[];
 }
 
-const CTX_KEYS = new Set(["s", "args", "p", "d", "actor", "others", "actors"]);
+const CTX_KEYS = new Set(["s", "args", "p", "d", "actor", "others", "actors", "records", "record"]);
 
 export function unwrap(expr: ts.Expression): ts.Expression {
   let cur = expr;
@@ -143,12 +210,124 @@ function parseBindings(fn: ts.ArrowFunction, sf: ts.SourceFile): CtxBindings {
   return b;
 }
 
-function fieldKind(name: string, expr: ts.Expression): FieldKind {
-  if (name === "status") return "state";
+function extractEnumFromTypeNode(typeNode: ts.TypeNode, namedEnums: Record<string, string[]>): string[] | undefined {
+  if (ts.isParenthesizedTypeNode(typeNode)) return extractEnumFromTypeNode(typeNode.type, namedEnums);
+  if (ts.isUnionTypeNode(typeNode)) {
+    const vals: string[] = [];
+    for (const branch of typeNode.types) {
+      if (ts.isLiteralTypeNode(branch) && ts.isStringLiteral(branch.literal)) {
+        vals.push(branch.literal.text);
+      } else {
+        return undefined;
+      }
+    }
+    return vals.length > 0 ? Array.from(new Set(vals)) : undefined;
+  }
+  if (ts.isLiteralTypeNode(typeNode) && ts.isStringLiteral(typeNode.literal)) {
+    return [typeNode.literal.text];
+  }
+  if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
+    const found = namedEnums[typeNode.typeName.text];
+    if (found) return [...found];
+  }
+  return undefined;
+}
+
+function extractExplicitEnumType(expr: ts.Expression, namedEnums: Record<string, string[]>): string[] | undefined {
+  let cur: ts.Expression = expr;
+  while (
+    ts.isAsExpression(cur) ||
+    ts.isSatisfiesExpression(cur) ||
+    ts.isParenthesizedExpression(cur) ||
+    ts.isTypeAssertionExpression(cur)
+  ) {
+    if (ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isTypeAssertionExpression(cur)) {
+      const found = extractEnumFromTypeNode(cur.type, namedEnums);
+      if (found) return found;
+    }
+    cur = cur.expression;
+  }
+  return undefined;
+}
+
+function collectStringLiterals(node: ts.Node, out = new Set<string>()): Set<string> {
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) out.add(node.text);
+  ts.forEachChild(node, (child) => collectStringLiterals(child, out));
+  return out;
+}
+
+function inferExprKind(expr: ts.Expression, namedEnums: Record<string, string[]>, isStatus = false): { kind: FieldKind; enumValues?: string[] } {
+  if (isStatus) return { kind: "state" };
+  const explicitEnum = extractExplicitEnumType(expr, namedEnums);
+  if (explicitEnum) return { kind: "enum", enumValues: explicitEnum };
+
   const lit = tryLit(expr);
-  if (typeof lit === "boolean") return "bool";
-  if (typeof lit === "number") return "int";
-  return ts.isAsExpression(expr) && expr.type.getText() === "boolean" ? "bool" : "int";
+  if (typeof lit === "boolean") return { kind: "bool" };
+  if (typeof lit === "number") return { kind: "int" };
+  if (typeof lit === "string") return { kind: "enum", enumValues: [lit] };
+
+  const u = unwrap(expr);
+  if (ts.isConditionalExpression(u)) {
+    const tKind = inferExprKind(u.whenTrue, namedEnums);
+    const fKind = inferExprKind(u.whenFalse, namedEnums);
+    if (tKind.kind === "enum" || fKind.kind === "enum") {
+      return {
+        kind: "enum",
+        enumValues: Array.from(new Set([...(tKind.enumValues ?? []), ...(fKind.enumValues ?? [])])),
+      };
+    }
+    if (tKind.kind === "bool" || fKind.kind === "bool") return { kind: "bool" };
+    return { kind: "int" };
+  }
+  if (ts.isBinaryExpression(u)) {
+    const op = u.operatorToken.kind;
+    if (
+      op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+      op === ts.SyntaxKind.EqualsEqualsToken ||
+      op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+      op === ts.SyntaxKind.ExclamationEqualsToken ||
+      op === ts.SyntaxKind.LessThanToken ||
+      op === ts.SyntaxKind.LessThanEqualsToken ||
+      op === ts.SyntaxKind.GreaterThanToken ||
+      op === ts.SyntaxKind.GreaterThanEqualsToken ||
+      op === ts.SyntaxKind.AmpersandAmpersandToken ||
+      op === ts.SyntaxKind.BarBarToken
+    ) {
+      return { kind: "bool" };
+    }
+  }
+  if (ts.isPrefixUnaryExpression(u) && u.operator === ts.SyntaxKind.ExclamationToken) return { kind: "bool" };
+  if (ts.isAsExpression(expr) && expr.type.getText() === "boolean") return { kind: "bool" };
+  return { kind: "int" };
+}
+
+function parseArgSpec(aName: string, expr: ts.Expression): ArgFieldSpec {
+  const u = unwrap(expr);
+  if (ts.isArrayLiteralExpression(u)) {
+    const vals = Array.from(new Set(u.elements.map((el) => String(parseLit(el)))));
+    if (vals.length === 0) throw new Error(`Enum arg "${aName}" must have at least one value`);
+    return { name: aName, kind: "enum", enumValues: vals };
+  }
+  if (ts.isObjectLiteralExpression(u)) {
+    const sp = objProps(u);
+    const kind = sp.has("type") ? String(parseLit(sp.get("type")!)) : "int";
+    if (kind === "index") {
+      const record = String(parseLit(sp.get("record")!));
+      return { name: aName, kind: "index", record };
+    }
+    if (kind === "int") {
+      return {
+        name: aName,
+        kind: "int",
+        min: sp.has("min") ? Number(parseLit(sp.get("min")!)) : undefined,
+        max: sp.has("max") ? Number(parseLit(sp.get("max")!)) : undefined,
+      };
+    }
+    throw new Error(`Unsupported arg spec type "${kind}" for "${aName}"`);
+  }
+  const kind = String(parseLit(u));
+  if (kind !== "int" && kind !== "bool") throw new Error(`Unsupported arg type "${kind}" for "${aName}"`);
+  return { name: aName, kind };
 }
 
 function unwrapTransitionObj(expr: ts.Expression): ts.ObjectLiteralExpression {
@@ -158,6 +337,51 @@ function unwrapTransitionObj(expr: ts.Expression): ts.ObjectLiteralExpression {
     return asObj(e.arguments[0], "t.on(...)");
   }
   throw new Error(`Transition must be object literal or t.on({ ... }): ${expr.getText()}`);
+}
+
+/** Collect any string literals / enum arg/param values flowing into an enum field across transitions. */
+function finalizeEnumFieldValues(
+  field: FieldSpec,
+  explicitValues: string[] | undefined,
+  assignedExprs: Array<{ expr: ts.Expression; bindings: CtxBindings; args: ArgFieldSpec[] }>,
+  namedEnums: Record<string, string[]>,
+  params: ParamDef[],
+) {
+  if (field.kind !== "enum") return;
+  if (explicitValues && explicitValues.length > 0) {
+    field.enumValues = Array.from(new Set(explicitValues));
+    return;
+  }
+
+  const observed = new Set<string>(field.enumValues ?? []);
+  if (typeof field.initialLiteral === "string") observed.add(field.initialLiteral);
+  if (field.initialExpr) {
+    for (const s of collectStringLiterals(field.initialExpr)) observed.add(s);
+  }
+  for (const { expr, bindings, args } of assignedExprs) {
+    for (const s of collectStringLiterals(expr)) observed.add(s);
+    const u = unwrap(expr);
+    if (ts.isPropertyAccessExpression(u) && ts.isIdentifier(unwrap(u.expression))) {
+      const base = (unwrap(u.expression) as ts.Identifier).text;
+      const prop = u.name.text;
+      if (base === bindings.args) {
+        const arg = args.find((a) => a.name === prop);
+        if (arg?.enumValues) arg.enumValues.forEach((v) => observed.add(v));
+      } else if (base === bindings.p) {
+        const param = params.find((p) => p.name === prop);
+        if (param?.enumValues) param.enumValues.forEach((v) => observed.add(v));
+      }
+    }
+  }
+
+  const matchingNamed = Object.values(namedEnums).filter((vals) =>
+    Array.from(observed).every((v) => vals.includes(v)),
+  );
+  if (matchingNamed.length === 1) {
+    field.enumValues = [...matchingNamed[0]];
+    return;
+  }
+  field.enumValues = Array.from(observed);
 }
 
 export function parseFlowsFromSource(sourceText: string, filePath: string): ParsedFlow[] {
@@ -189,18 +413,32 @@ function parseFlowObj(obj: ts.ObjectLiteralExpression, filePath: string, sf: ts.
   const name = props.get("name") ? String(parseLit(props.get("name")!)) : "UnnamedFlow";
   const states = asArr(props.get("states"), `[${name}].states`).elements.map((e) => String(parseLit(e)));
 
+  const enums: Record<string, string[]> = {};
+  if (props.has("enums")) {
+    for (const [eName, eExpr] of objProps(asObj(props.get("enums"), "enums"))) {
+      enums[eName] = Array.from(new Set(asArr(eExpr, `enums.${eName}`).elements.map((el) => String(parseLit(el)))));
+    }
+  }
+
   const params: ParamDef[] = [];
   if (props.has("params")) {
     for (const [pName, specExpr] of objProps(asObj(props.get("params"), "params"))) {
       const sp = objProps(asObj(specExpr, `params.${pName}`));
-      params.push({
-        name: pName,
-        kind: sp.has("type") ? (String(parseLit(sp.get("type")!)) as "int" | "bool") : "int",
-        min: sp.has("min") ? Number(parseLit(sp.get("min")!)) : undefined,
-        max: sp.has("max") ? Number(parseLit(sp.get("max")!)) : undefined,
-      });
+      if (sp.has("enum")) {
+        const vals = Array.from(new Set(asArr(sp.get("enum"), `params.${pName}.enum`).elements.map((el) => String(parseLit(el)))));
+        params.push({ name: pName, kind: "enum", enumValues: vals });
+      } else {
+        params.push({
+          name: pName,
+          kind: sp.has("type") ? (String(parseLit(sp.get("type")!)) as "int" | "bool") : "int",
+          min: sp.has("min") ? Number(parseLit(sp.get("min")!)) : undefined,
+          max: sp.has("max") ? Number(parseLit(sp.get("max")!)) : undefined,
+        });
+      }
     }
   }
+
+  const explicitFieldEnums = new Map<FieldSpec, string[] | undefined>();
 
   const actors: ActorGroupSpec[] = [];
   if (props.has("actors")) {
@@ -209,9 +447,59 @@ function parseFlowObj(obj: ts.ObjectLiteralExpression, filePath: string, sf: ts.
       const aFields: FieldSpec[] = [];
       for (const [fName, fExpr] of objProps(asObj(gp.get("initial"), `actors.${gName}.initial`))) {
         const v = parseLit(fExpr);
-        aFields.push({ name: fName, kind: typeof v === "boolean" ? "bool" : "int", initialLiteral: v });
+        const explicit = extractExplicitEnumType(fExpr, enums);
+        const inferred = inferExprKind(fExpr, enums);
+        const spec: FieldSpec = {
+          name: fName,
+          kind: inferred.kind,
+          ...(inferred.enumValues ? { enumValues: inferred.enumValues } : {}),
+          initialLiteral: v,
+        };
+        explicitFieldEnums.set(spec, explicit);
+        aFields.push(spec);
       }
       actors.push({ name: gName, count: Number(parseLit(gp.get("count")!)), fields: aFields });
+    }
+  }
+
+  const records: RecordGroupSpec[] = [];
+  if (props.has("records")) {
+    for (const [rName, rExpr] of objProps(asObj(props.get("records"), "records"))) {
+      const rp = objProps(asObj(rExpr, `records.${rName}`));
+      const initRaw = unwrap(rp.get("initial")!);
+      let indexParamName: string | undefined;
+      let initialLocals: LocalBinding[] = [];
+      let initObj: ts.ObjectLiteralExpression;
+      if (ts.isArrowFunction(initRaw)) {
+        indexParamName = initRaw.parameters[0]?.name.getText(sf);
+        const parsed = parseFnBody(initRaw, sf);
+        initialLocals = parsed.locals;
+        initObj = asObj(parsed.returnExpr, `records.${rName}.initial()`);
+      } else {
+        initObj = asObj(initRaw, `records.${rName}.initial`);
+      }
+      const rFields: FieldSpec[] = [];
+      for (const [fName, fExpr] of objProps(initObj)) {
+        const lit = tryLit(fExpr);
+        const explicit = extractExplicitEnumType(fExpr, enums);
+        const inferred = inferExprKind(fExpr, enums);
+        const spec: FieldSpec = {
+          name: fName,
+          kind: inferred.kind,
+          ...(inferred.enumValues ? { enumValues: inferred.enumValues } : {}),
+          initialLiteral: lit,
+          initialExpr: lit === undefined ? unwrap(fExpr) : undefined,
+        };
+        explicitFieldEnums.set(spec, explicit);
+        rFields.push(spec);
+      }
+      records.push({
+        name: rName,
+        count: Number(parseLit(rp.get("count")!)),
+        ...(indexParamName ? { indexParamName } : {}),
+        initialLocals,
+        fields: rFields,
+      });
     }
   }
 
@@ -224,7 +512,26 @@ function parseFlowObj(obj: ts.ObjectLiteralExpression, filePath: string, sf: ts.
   const fields: FieldSpec[] = [];
   for (const [fName, fExpr] of objProps(initObj)) {
     const lit = tryLit(fExpr);
-    fields.push({ name: fName, kind: fieldKind(fName, fExpr), initialLiteral: lit, initialExpr: lit === undefined ? unwrap(fExpr) : undefined });
+    const explicit = extractExplicitEnumType(fExpr, enums);
+    let inferred = inferExprKind(fExpr, enums, fName === "status");
+    // If initial is a param reference (e.g. mode: p.mode), inherit param's kind/enumValues
+    if (lit === undefined && inferred.kind === "int") {
+      const u = unwrap(fExpr);
+      if (ts.isPropertyAccessExpression(u) && ts.isIdentifier(unwrap(u.expression)) && (unwrap(u.expression) as ts.Identifier).text === initialParamName) {
+        const pDef = params.find((p) => p.name === u.name.text);
+        if (pDef?.kind === "enum") inferred = { kind: "enum", enumValues: pDef.enumValues };
+        else if (pDef?.kind === "bool") inferred = { kind: "bool" };
+      }
+    }
+    const spec: FieldSpec = {
+      name: fName,
+      kind: inferred.kind,
+      ...(inferred.enumValues ? { enumValues: inferred.enumValues } : {}),
+      initialLiteral: lit,
+      initialExpr: lit === undefined ? unwrap(fExpr) : undefined,
+    };
+    explicitFieldEnums.set(spec, explicit);
+    fields.push(spec);
   }
 
   const derived: ParsedDerived[] = [];
@@ -254,10 +561,7 @@ function parseFlowObj(obj: ts.ObjectLiteralExpression, filePath: string, sf: ts.
     const to = tp.has("to") ? String(parseLit(tp.get("to")!)) : undefined;
     const actorGroup = tp.has("actor") ? String(parseLit(tp.get("actor")!)) : undefined;
     const args: ArgFieldSpec[] = tp.has("args")
-      ? [...objProps(asObj(tp.get("args"), `${tName}.args`)).entries()].map(([aName, e]) => ({
-          name: aName,
-          kind: String(parseLit(e)) as "int" | "bool",
-        }))
+      ? [...objProps(asObj(tp.get("args"), `${tName}.args`)).entries()].map(([aName, e]) => parseArgSpec(aName, e))
       : [];
 
     const guard = tp.has("guard")
@@ -267,28 +571,89 @@ function parseFlowObj(obj: ts.ObjectLiteralExpression, filePath: string, sf: ts.
         })()
       : undefined;
 
-    const applyFn = asArrow(tp.get("apply"), `${tName}.apply`);
-    const applyParsed = parseFnBody(applyFn, sf);
-    const apply = {
-      bindings: parseBindings(applyFn, sf),
-      locals: applyParsed.locals,
-      updates: objUpdates(asObj(applyParsed.returnExpr, `${tName}.apply return`)),
-    };
+    const apply = tp.has("apply")
+      ? (() => {
+          const applyFn = asArrow(tp.get("apply"), `${tName}.apply`);
+          const applyParsed = parseFnBody(applyFn, sf);
+          const ret = unwrap(applyParsed.returnExpr);
+          const updates = ts.isObjectLiteralExpression(ret) ? objUpdates(ret) : {};
+          return { bindings: parseBindings(applyFn, sf), locals: applyParsed.locals, updates };
+        })()
+      : { bindings: {}, locals: [], updates: {} };
 
     const applyActor = tp.has("applyActor")
       ? (() => {
           const fn = asArrow(tp.get("applyActor"), `${tName}.applyActor`);
           const parsed = parseFnBody(fn, sf);
-          return {
-            bindings: parseBindings(fn, sf),
-            locals: parsed.locals,
-            updates: objUpdates(asObj(parsed.returnExpr, `${tName}.applyActor return`)),
-          };
+          const ret = unwrap(parsed.returnExpr);
+          const updates = ts.isObjectLiteralExpression(ret) ? objUpdates(ret) : {};
+          return { bindings: parseBindings(fn, sf), locals: parsed.locals, updates };
         })()
       : undefined;
 
-    transitions.push({ name: tName, from, to, actorGroup, args, guard, apply, applyActor });
+    const applyRecords = tp.has("applyRecords")
+      ? (() => {
+          const out: Record<string, ParsedRecordUpdate> = {};
+          for (const [rName, rUpdExpr] of objProps(asObj(tp.get("applyRecords"), `${tName}.applyRecords`))) {
+            const rp = objProps(asObj(rUpdExpr, `${tName}.applyRecords.${rName}`));
+            const atFn = asArrow(rp.get("at"), `${tName}.applyRecords.${rName}.at`);
+            const updFn = asArrow(rp.get("update"), `${tName}.applyRecords.${rName}.update`);
+            const updParsed = parseFnBody(updFn, sf);
+            const ret = unwrap(updParsed.returnExpr);
+            const updates = ts.isObjectLiteralExpression(ret) ? objUpdates(ret) : {};
+            out[rName] = {
+              at: { bindings: parseBindings(atFn, sf), fnBody: parseFnBody(atFn, sf) },
+              update: { bindings: parseBindings(updFn, sf), locals: updParsed.locals, updates },
+            };
+          }
+          return out;
+        })()
+      : undefined;
+
+    transitions.push({ name: tName, from, to, actorGroup, args, guard, apply, applyActor, ...(applyRecords ? { applyRecords } : {}) });
   }
 
-  return { name, ...(exportName ? { exportName } : {}), filePath, states, params, actors, derived, initialParamName, fields, invariants, transitions };
+  // Finalize enumValues for state, actor, and record fields
+  for (const f of fields) {
+    const assigned = transitions
+      .filter((t) => f.name in t.apply.updates)
+      .map((t) => ({ expr: t.apply.updates[f.name], bindings: t.apply.bindings, args: t.args }));
+    finalizeEnumFieldValues(f, explicitFieldEnums.get(f), assigned, enums, params);
+  }
+  for (const g of actors) {
+    for (const f of g.fields) {
+      const assigned = transitions
+        .filter((t) => t.actorGroup === g.name && t.applyActor && f.name in t.applyActor.updates)
+        .map((t) => ({ expr: t.applyActor!.updates[f.name], bindings: t.applyActor!.bindings, args: t.args }));
+      finalizeEnumFieldValues(f, explicitFieldEnums.get(f), assigned, enums, params);
+    }
+  }
+  for (const r of records) {
+    for (const f of r.fields) {
+      const assigned = transitions
+        .filter((t) => t.applyRecords?.[r.name] && f.name in t.applyRecords[r.name].update.updates)
+        .map((t) => ({
+          expr: t.applyRecords![r.name].update.updates[f.name],
+          bindings: t.applyRecords![r.name].update.bindings,
+          args: t.args,
+        }));
+      finalizeEnumFieldValues(f, explicitFieldEnums.get(f), assigned, enums, params);
+    }
+  }
+
+  return {
+    name,
+    ...(exportName ? { exportName } : {}),
+    filePath,
+    states,
+    enums,
+    params,
+    actors,
+    records,
+    derived,
+    initialParamName,
+    fields,
+    invariants,
+    transitions,
+  };
 }

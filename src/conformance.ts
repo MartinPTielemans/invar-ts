@@ -4,6 +4,7 @@ import type {
   FlowStateBase,
   ParamsSchema,
   PrimitiveValue,
+  RecordsSchema,
   ResolvedParams,
 } from "./flow.js";
 
@@ -15,33 +16,40 @@ export interface ConformanceFlow<
   A extends ActorsSchema,
   InvKey extends string,
   Transitions extends Record<string, any>,
+  R extends RecordsSchema = Record<never, never>,
 > {
   readonly name: string;
   readonly states: readonly S[];
   readonly transitions: Transitions;
-  initUnchecked(...args: any[]): FlowInstanceState<State, P, A>;
-  can(inst: FlowInstanceState<State, P, A>, action: any, ...opts: any[]): boolean;
-  stepUnchecked(inst: FlowInstanceState<State, P, A>, action: any, ...opts: any[]): FlowInstanceState<State, P, A>;
-  checkInvariants(inst: FlowInstanceState<State, P, A>): { ok: true } | { ok: false; violated: InvKey[] };
+  initUnchecked(...args: any[]): FlowInstanceState<State, P, A, R>;
+  can(inst: FlowInstanceState<State, P, A, R>, action: any, ...opts: any[]): boolean;
+  stepUnchecked(inst: FlowInstanceState<State, P, A, R>, action: any, ...opts: any[]): FlowInstanceState<State, P, A, R>;
+  checkInvariants(inst: FlowInstanceState<State, P, A, R>): { ok: true } | { ok: false; violated: InvKey[] };
 }
 
 export type ObservedActorState<A extends ActorsSchema> = {
   readonly [K in keyof A]?: readonly Partial<Record<keyof A[K]["initial"], PrimitiveValue>>[];
 };
 
+export type ObservedRecordState<R extends RecordsSchema> = {
+  readonly [K in keyof R]?: readonly Partial<Record<string, PrimitiveValue>>[];
+};
+
 export interface ObservedSnapshot<
   State extends FlowStateBase<any>,
   A extends ActorsSchema = Record<never, never>,
+  R extends RecordsSchema = Record<never, never>,
 > {
   readonly state?: Partial<State>;
   readonly actors?: ObservedActorState<A>;
+  readonly records?: ObservedRecordState<R>;
 }
 
 export interface RecordedConformanceStep {
   readonly index: number;
   readonly action: string;
   readonly actorIndex?: number;
-  readonly args?: Record<string, number | boolean>;
+  readonly args?: Record<string, PrimitiveValue>;
   readonly outcome: "accepted" | "rejected";
 }
 
@@ -52,7 +60,8 @@ export type ConformanceFailureKind =
   | "expected_rejection_but_allowed"
   | "invariant_violation"
   | "state_drift"
-  | "actor_drift";
+  | "actor_drift"
+  | "record_drift";
 
 export interface ConformanceFieldDiff {
   readonly field: string;
@@ -95,12 +104,13 @@ export interface TraceEvent<
   State extends FlowStateBase<any>,
   A extends ActorsSchema,
   Transitions extends Record<string, any>,
+  R extends RecordsSchema = Record<never, never>,
 > {
   readonly action: keyof Transitions & string;
-  readonly args?: Record<string, number | boolean>;
+  readonly args?: Record<string, PrimitiveValue>;
   readonly actorIndex?: number;
   /** Observed partial/full real-system state after this action (compared against the verified flow). */
-  readonly observed?: Partial<State> | ObservedSnapshot<State, A>;
+  readonly observed?: Partial<State> | ObservedSnapshot<State, A, R>;
   /** Set true if the real system rejected this action and you want to verify the spec also rejects it. */
   readonly rejected?: boolean;
 }
@@ -110,21 +120,23 @@ export interface TraceCheckInput<
   P extends ParamsSchema,
   A extends ActorsSchema,
   Transitions extends Record<string, any>,
+  R extends RecordsSchema = Record<never, never>,
 > {
   readonly params?: ResolvedParams<P>;
-  readonly initialObserved?: Partial<State> | ObservedSnapshot<State, A>;
-  readonly steps: readonly TraceEvent<State, A, Transitions>[];
+  readonly initialObserved?: Partial<State> | ObservedSnapshot<State, A, R>;
+  readonly steps: readonly TraceEvent<State, A, Transitions, R>[];
 }
 
 export type TraceCheckResult<
   State extends FlowStateBase<any>,
   P extends ParamsSchema,
   A extends ActorsSchema,
+  R extends RecordsSchema = Record<never, never>,
 > =
   | {
       readonly ok: true;
       readonly stepsChecked: number;
-      readonly finalState: FlowInstanceState<State, P, A>;
+      readonly finalState: FlowInstanceState<State, P, A, R>;
       readonly history: readonly RecordedConformanceStep[];
     }
   | {
@@ -138,12 +150,12 @@ export type TraceCheckResult<
       readonly history: readonly RecordedConformanceStep[];
     };
 
-function isObservedSnapshot<State extends FlowStateBase<any>, A extends ActorsSchema>(
-  value: Partial<State> | ObservedSnapshot<State, A>,
-): value is ObservedSnapshot<State, A> {
+function isObservedSnapshot<State extends FlowStateBase<any>, A extends ActorsSchema, R extends RecordsSchema>(
+  value: Partial<State> | ObservedSnapshot<State, A, R>,
+): value is ObservedSnapshot<State, A, R> {
   if (typeof value !== "object" || value === null) return false;
   const keys = Object.keys(value);
-  return keys.length > 0 && keys.every((k) => k === "state" || k === "actors");
+  return keys.length > 0 && keys.every((k) => k === "state" || k === "actors" || k === "records");
 }
 
 function diffState<State extends FlowStateBase<any>>(
@@ -162,32 +174,33 @@ function diffState<State extends FlowStateBase<any>>(
   return diffs;
 }
 
-function diffActors<A extends ActorsSchema>(
+function diffCollection(
   expected: Record<string, Record<string, PrimitiveValue>[]>,
-  observed: ObservedActorState<A>,
+  observed: Record<string, readonly Partial<Record<string, PrimitiveValue>>[] | undefined>,
+  rootLabel: "actors" | "records",
 ): ConformanceFieldDiff[] {
   const diffs: ConformanceFieldDiff[] = [];
   for (const [group, obsList] of Object.entries(observed)) {
     if (!obsList) continue;
     const expList = expected[group];
     if (!expList) {
-      diffs.push({ field: `actors.${group}`, expected: undefined, observed: `[length ${obsList.length}]` });
+      diffs.push({ field: `${rootLabel}.${group}`, expected: undefined, observed: `[length ${obsList.length}]` });
       continue;
     }
     for (let i = 0; i < obsList.length; i++) {
-      const obsActor = obsList[i];
-      if (!obsActor) continue;
-      const expActor = expList[i];
-      if (!expActor) {
-        diffs.push({ field: `actors.${group}[${i}]`, expected: undefined, observed: JSON.stringify(obsActor) });
+      const obsRow = obsList[i];
+      if (!obsRow) continue;
+      const expRow = expList[i];
+      if (!expRow) {
+        diffs.push({ field: `${rootLabel}.${group}[${i}]`, expected: undefined, observed: JSON.stringify(obsRow) });
         continue;
       }
-      for (const [field, obsVal] of Object.entries(obsActor)) {
+      for (const [field, obsVal] of Object.entries(obsRow)) {
         if (obsVal === undefined) continue;
-        if (expActor[field] !== obsVal) {
+        if (expRow[field] !== obsVal) {
           diffs.push({
-            field: `actors.${group}[${i}].${field}`,
-            expected: expActor[field],
+            field: `${rootLabel}.${group}[${i}].${field}`,
+            expected: expRow[field],
             observed: obsVal as PrimitiveValue,
           });
         }
@@ -201,7 +214,7 @@ function fmtDiffs(diffs: readonly ConformanceFieldDiff[]): string {
   return diffs.map((d) => `${d.field}: expected ${JSON.stringify(d.expected)}, observed ${JSON.stringify(d.observed)}`).join("; ");
 }
 
-function fmtCall(action: string, opts?: { actorIndex?: number; args?: Record<string, number | boolean> }): string {
+function fmtCall(action: string, opts?: { actorIndex?: number; args?: Record<string, PrimitiveValue> }): string {
   const actor = opts?.actorIndex !== undefined ? `[#${opts.actorIndex}] ` : "";
   const args = opts?.args ? Object.entries(opts.args).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ") : "";
   return `${actor}${action}(${args})`;
@@ -213,10 +226,11 @@ export interface ConformanceTracker<
   P extends ParamsSchema,
   A extends ActorsSchema,
   Transitions extends Record<string, any>,
+  R extends RecordsSchema = Record<never, never>,
 > {
   readonly flowName: string;
   /** Current verified spec instance state. */
-  state(): FlowInstanceState<State, P, A>;
+  state(): FlowInstanceState<State, P, A, R>;
   /** All conformance steps recorded so far. */
   history(): readonly RecordedConformanceStep[];
   /**
@@ -226,25 +240,25 @@ export interface ConformanceTracker<
   record<K extends keyof Transitions & string>(
     action: K,
     opts?: {
-      readonly args?: Record<string, number | boolean>;
+      readonly args?: Record<string, PrimitiveValue>;
       readonly actorIndex?: number;
-      readonly observed?: Partial<State> | ObservedSnapshot<State, A>;
+      readonly observed?: Partial<State> | ObservedSnapshot<State, A, R>;
     },
-  ): FlowInstanceState<State, P, A>;
+  ): FlowInstanceState<State, P, A, R>;
   /**
    * Assert that an action rejected by the real system is also rejected by the verified spec.
    */
   expectRejected<K extends keyof Transitions & string>(
     action: K,
     opts?: {
-      readonly args?: Record<string, number | boolean>;
+      readonly args?: Record<string, PrimitiveValue>;
       readonly actorIndex?: number;
     },
   ): void;
   /**
    * Compare an observed real-system snapshot against the current spec state and verify all invariants.
    */
-  assertMatches(observed: Partial<State> | ObservedSnapshot<State, A>): void;
+  assertMatches(observed: Partial<State> | ObservedSnapshot<State, A, R>): void;
 }
 
 export function createConformanceTracker<
@@ -254,15 +268,16 @@ export function createConformanceTracker<
   A extends ActorsSchema,
   InvKey extends string,
   Transitions extends Record<string, any>,
+  R extends RecordsSchema = Record<never, never>,
 >(
-  flow: ConformanceFlow<S, State, P, A, InvKey, Transitions>,
+  flow: ConformanceFlow<S, State, P, A, InvKey, Transitions, R>,
   options?: {
     readonly params?: ResolvedParams<P>;
-    readonly initialObserved?: Partial<State> | ObservedSnapshot<State, A>;
+    readonly initialObserved?: Partial<State> | ObservedSnapshot<State, A, R>;
   },
-): ConformanceTracker<S, State, P, A, Transitions> {
+): ConformanceTracker<S, State, P, A, Transitions, R> {
   const history: RecordedConformanceStep[] = [];
-  const initRaw = (options?.params !== undefined ? (flow.initUnchecked as any)(options.params) : (flow.initUnchecked as any)()) as FlowInstanceState<State, P, A>;
+  const initRaw = (options?.params !== undefined ? (flow.initUnchecked as any)(options.params) : (flow.initUnchecked as any)()) as FlowInstanceState<State, P, A, R>;
   const initCheck = flow.checkInvariants(initRaw);
   if (!initCheck.ok) {
     throw new ConformanceError({
@@ -277,12 +292,12 @@ export function createConformanceTracker<
   let current = initRaw;
 
   function checkObserved(
-    observed: Partial<State> | ObservedSnapshot<State, A>,
+    observed: Partial<State> | ObservedSnapshot<State, A, R>,
     stepIndex: number,
     action?: string,
     isInit = false,
   ) {
-    const snap: ObservedSnapshot<State, A> = isObservedSnapshot(observed)
+    const snap: ObservedSnapshot<State, A, R> = isObservedSnapshot(observed)
       ? observed
       : { state: observed };
     if (snap.state) {
@@ -300,7 +315,7 @@ export function createConformanceTracker<
       }
     }
     if (snap.actors) {
-      const diffs = diffActors(current.actors as Record<string, Record<string, PrimitiveValue>[]>, snap.actors);
+      const diffs = diffCollection(current.actors as Record<string, Record<string, PrimitiveValue>[]>, snap.actors, "actors");
       if (diffs.length > 0) {
         throw new ConformanceError({
           flowName: flow.name,
@@ -310,6 +325,20 @@ export function createConformanceTracker<
           diffs,
           history: [...history],
           message: `[${flow.name}] ${isInit ? "Initial actor state" : `Step #${stepIndex} (${action})`} drifted from verified model: ${fmtDiffs(diffs)}`,
+        });
+      }
+    }
+    if (snap.records) {
+      const diffs = diffCollection(current.records as Record<string, Record<string, PrimitiveValue>[]>, snap.records, "records");
+      if (diffs.length > 0) {
+        throw new ConformanceError({
+          flowName: flow.name,
+          kind: isInit ? "initial_state_drift" : "record_drift",
+          stepIndex,
+          action,
+          diffs,
+          history: [...history],
+          message: `[${flow.name}] ${isInit ? "Initial record state" : `Step #${stepIndex} (${action})`} drifted from verified model: ${fmtDiffs(diffs)}`,
         });
       }
     }
@@ -344,7 +373,7 @@ export function createConformanceTracker<
       }
       const next = (stepOpts !== undefined
         ? (flow.stepUnchecked as any)(current, action, stepOpts)
-        : (flow.stepUnchecked as any)(current, action)) as FlowInstanceState<State, P, A>;
+        : (flow.stepUnchecked as any)(current, action)) as FlowInstanceState<State, P, A, R>;
       const inv = flow.checkInvariants(next);
       if (!inv.ok) {
         throw new ConformanceError({
@@ -421,10 +450,11 @@ export function verifyTrace<
   A extends ActorsSchema,
   InvKey extends string,
   Transitions extends Record<string, any>,
+  R extends RecordsSchema = Record<never, never>,
 >(
-  flow: ConformanceFlow<S, State, P, A, InvKey, Transitions>,
-  input: TraceCheckInput<State, P, A, Transitions>,
-): TraceCheckResult<State, P, A> {
+  flow: ConformanceFlow<S, State, P, A, InvKey, Transitions, R>,
+  input: TraceCheckInput<State, P, A, Transitions, R>,
+): TraceCheckResult<State, P, A, R> {
   try {
     const tracker = createConformanceTracker(flow, {
       params: input.params,
@@ -474,10 +504,11 @@ export function assertTraceConforms<
   A extends ActorsSchema,
   InvKey extends string,
   Transitions extends Record<string, any>,
+  R extends RecordsSchema = Record<never, never>,
 >(
-  flow: ConformanceFlow<S, State, P, A, InvKey, Transitions>,
-  input: TraceCheckInput<State, P, A, Transitions>,
-): FlowInstanceState<State, P, A> {
+  flow: ConformanceFlow<S, State, P, A, InvKey, Transitions, R>,
+  input: TraceCheckInput<State, P, A, Transitions, R>,
+): FlowInstanceState<State, P, A, R> {
   const result = verifyTrace(flow, input);
   if (!result.ok) throw result.error;
   return result.finalState;

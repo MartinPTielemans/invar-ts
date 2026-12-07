@@ -4,11 +4,12 @@ export { generateCounterexampleTest, writeCounterexampleTests, type GeneratedTes
 export interface DecodedSnapshot {
     s: Record<string, string | number | boolean>;
     actors?: Record<string, Record<string, string | number | boolean>[]>;
+    records?: Record<string, Record<string, string | number | boolean>[]>;
 }
 export interface TraceStep {
     action: string;
     actorLabel?: string;
-    args?: Record<string, number | boolean>;
+    args?: Record<string, string | number | boolean>;
     snapshot: DecodedSnapshot;
 }
 export interface ReplayResult {
@@ -23,7 +24,7 @@ export interface InvariantResult {
     kInductionDepth?: number;
     durationMs: number;
     trace?: {
-        params: Record<string, number | boolean>;
+        params: Record<string, string | number | boolean>;
         initial: DecodedSnapshot;
         steps: TraceStep[];
     };
@@ -31,8 +32,8 @@ export interface InvariantResult {
     inductiveWitness?: {
         action: string;
         actorLabel?: string;
-        args?: Record<string, number | boolean>;
-        params: Record<string, number | boolean>;
+        args?: Record<string, string | number | boolean>;
+        params: Record<string, string | number | boolean>;
         before: DecodedSnapshot;
         after: DecodedSnapshot;
     };
@@ -59,6 +60,7 @@ export interface FlowVerificationReport {
     paramCount: number;
     derivedCount: number;
     actorSummary: string[];
+    recordSummary: string[];
     transitionCount: number;
     results: InvariantResult[];
     reachability: ReachabilityResult[];
@@ -71,7 +73,7 @@ export interface InvariantDiffEntry {
     baseSource?: string;
     headSource?: string;
     weakeningWitness?: {
-        params: Record<string, number | boolean>;
+        params: Record<string, string | number | boolean>;
         snapshot: DecodedSnapshot;
     };
 }
@@ -83,11 +85,11 @@ export interface FlowDiffReport {
     durationMs: number;
 }
 export interface StepEvalCase {
-    params: Record<string, number | boolean>;
+    params: Record<string, string | number | boolean>;
     snapshot: DecodedSnapshot;
     action: string;
     actorIndex?: number;
-    args?: Record<string, number | boolean>;
+    args?: Record<string, string | number | boolean>;
 }
 export interface StepEvalResult {
     enabled: boolean;

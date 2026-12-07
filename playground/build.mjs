@@ -36,6 +36,12 @@ const examples = [
     fileName: "bullmq-job-lease.flow.ts",
     code: fs.readFileSync(path.join(rootDir, "examples/bullmq-job-lease.flow.ts"), "utf8"),
   },
+  {
+    id: "auth-strategy-audit",
+    label: "Auth Strategy (Enums + Records)",
+    fileName: "auth-strategy-policy.flow.ts",
+    code: fs.readFileSync(path.join(rootDir, "skills/invar-audit/templates/auth-strategy-policy.flow.ts"), "utf8"),
+  },
 ];
 
 const NODE_BUILTINS = new Set([

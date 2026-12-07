@@ -31,44 +31,125 @@ function arrowBody(cb) {
         : unwrap(cb.body);
 }
 export function createSmtEncoder(flow) {
+    // Unified symbol table: flow.states occupy indices 0..states.length-1, followed by all enum values.
+    const symbolTable = [];
+    const symbolIndex = new Map();
+    const internSymbol = (s) => {
+        const existing = symbolIndex.get(s);
+        if (existing !== undefined)
+            return existing;
+        const idx = symbolTable.length;
+        symbolTable.push(s);
+        symbolIndex.set(s, idx);
+        return idx;
+    };
+    for (const st of flow.states)
+        internSymbol(st);
     const stateIndex = new Map(flow.states.map((st, i) => [st, i]));
+    for (const vals of Object.values(flow.enums))
+        vals.forEach(internSymbol);
+    for (const p of flow.params)
+        p.enumValues?.forEach(internSymbol);
+    for (const f of flow.fields)
+        f.enumValues?.forEach(internSymbol);
+    for (const g of flow.actors)
+        g.fields.forEach((f) => f.enumValues?.forEach(internSymbol));
+    for (const r of flow.records)
+        r.fields.forEach((f) => f.enumValues?.forEach(internSymbol));
+    for (const t of flow.transitions)
+        t.args.forEach((a) => a.enumValues?.forEach(internSymbol));
+    const recordCountMap = new Map(flow.records.map((r) => [r.name, r.count]));
+    const enumConstraint = (varName, values) => {
+        if (!values || values.length === 0)
+            return [];
+        const ids = values.map((v) => internSymbol(v));
+        return [smtOr(ids.map((id) => `(= ${varName} ${smtInt(id)})`))];
+    };
+    const encodeValue = (kind, v) => {
+        if (kind === "bool")
+            return smtBool(Boolean(v));
+        if (kind === "state" || kind === "enum")
+            return smtInt(internSymbol(String(v)));
+        return smtInt(Number(v));
+    };
     const paramNames = (prefix) => Object.fromEntries(flow.params.map((p) => [p.name, `${prefix}_p_${p.name}`]));
     const paramDecls = (pNames) => flow.params.map((p) => `(declare-const ${pNames[p.name]} ${p.kind === "bool" ? "Bool" : "Int"})`);
-    const paramAssertions = (pNames) => flow.params.flatMap((p) => p.kind !== "int"
-        ? []
-        : [
+    const paramAssertions = (pNames) => flow.params.flatMap((p) => {
+        if (p.kind === "enum")
+            return enumConstraint(pNames[p.name], p.enumValues);
+        if (p.kind !== "int")
+            return [];
+        return [
             ...(p.min !== undefined ? [`(>= ${pNames[p.name]} ${smtInt(p.min)})`] : []),
             ...(p.max !== undefined ? [`(<= ${pNames[p.name]} ${smtInt(p.max)})`] : []),
-        ]);
+        ];
+    });
     function snapshotNames(prefix) {
         const s = Object.fromEntries(flow.fields.map((f) => [f.name, `${prefix}_${f.name}`]));
         const actors = Object.fromEntries(flow.actors.map((g) => [
             g.name,
             Array.from({ length: g.count }, (_, i) => Object.fromEntries(g.fields.map((f) => [f.name, `${prefix}_a_${g.name}_${i}_${f.name}`]))),
         ]));
-        return { s, actors };
+        const records = Object.fromEntries(flow.records.map((r) => [
+            r.name,
+            Array.from({ length: r.count }, (_, i) => Object.fromEntries(r.fields.map((f) => [f.name, `${prefix}_r_${r.name}_${i}_${f.name}`]))),
+        ]));
+        return { s, actors, records };
     }
     function snapshotDecls(snap) {
         return [
             ...flow.fields.map((f) => `(declare-const ${snap.s[f.name]} ${f.kind === "bool" ? "Bool" : "Int"})`),
             ...flow.actors.flatMap((g) => snap.actors[g.name].flatMap((av) => g.fields.map((f) => `(declare-const ${av[f.name]} ${f.kind === "bool" ? "Bool" : "Int"})`))),
+            ...flow.records.flatMap((r) => snap.records[r.name].flatMap((rv) => r.fields.map((f) => `(declare-const ${rv[f.name]} ${f.kind === "bool" ? "Bool" : "Int"})`))),
         ];
     }
     const domainAssertions = (snap) => [
         `(>= ${snap.s.status} 0)`,
         `(< ${snap.s.status} ${flow.states.length})`,
+        ...flow.fields.flatMap((f) => (f.kind === "enum" ? enumConstraint(snap.s[f.name], f.enumValues) : [])),
+        ...flow.actors.flatMap((g) => snap.actors[g.name].flatMap((av) => g.fields.flatMap((f) => (f.kind === "enum" ? enumConstraint(av[f.name], f.enumValues) : [])))),
+        ...flow.records.flatMap((r) => snap.records[r.name].flatMap((rv) => r.fields.flatMap((f) => (f.kind === "enum" ? enumConstraint(rv[f.name], f.enumValues) : [])))),
     ];
     const argNames = (t, prefix) => Object.fromEntries(t.args.map((a) => [a.name, `${prefix}_${a.name}`]));
     const argDecls = (t, aNames) => t.args.map((a) => `(declare-const ${aNames[a.name]} ${a.kind === "bool" ? "Bool" : "Int"})`);
-    function resolveActors(target, env) {
+    const argAssertions = (t, aNames) => t.args.flatMap((a) => {
+        if (a.kind === "enum")
+            return enumConstraint(aNames[a.name], a.enumValues);
+        if (a.kind === "index") {
+            const cnt = recordCountMap.get(a.record);
+            if (cnt === undefined)
+                throw new Error(`Arg "${a.name}" references unknown record "${a.record}"`);
+            return [`(>= ${aNames[a.name]} 0)`, `(< ${aNames[a.name]} ${smtInt(cnt)})`];
+        }
+        if (a.kind === "int") {
+            return [
+                ...(a.min !== undefined ? [`(>= ${aNames[a.name]} ${smtInt(a.min)})`] : []),
+                ...(a.max !== undefined ? [`(<= ${aNames[a.name]} ${smtInt(a.max)})`] : []),
+            ];
+        }
+        return [];
+    });
+    function resolveCollection(target, env) {
         const t = unwrap(target);
         if (ts.isIdentifier(t) && env.bindings.others === t.text) {
             return env.snap.actors[env.actorGroup].filter((_, i) => i !== env.actorIndex);
         }
-        if (ts.isPropertyAccessExpression(t) && ts.isIdentifier(unwrap(t.expression)) && unwrap(t.expression).text === env.bindings.actors) {
-            return env.snap.actors[t.name.text];
+        if (ts.isPropertyAccessExpression(t) && ts.isIdentifier(unwrap(t.expression))) {
+            const root = unwrap(t.expression).text;
+            if (root === env.bindings.actors) {
+                const list = env.snap.actors[t.name.text];
+                if (!list)
+                    throw new Error(`Unknown actor group: ${t.name.text}`);
+                return list;
+            }
+            if (root === env.bindings.records) {
+                const list = env.snap.records[t.name.text];
+                if (!list)
+                    throw new Error(`Unknown record table: ${t.name.text}`);
+                return list;
+            }
         }
-        throw new Error(`Expected actors.<group> or others, got: ${target.getText()}`);
+        throw new Error(`Expected actors.<group>, records.<table>, or others, got: ${target.getText()}`);
     }
     function wrapLocals(locals, env, bodyFn) {
         if (locals.length === 0)
@@ -102,10 +183,10 @@ export function createSmtEncoder(flow) {
                 const cb = unwrap(inner.arguments[0]);
                 const vName = cb.parameters[0].name.getText();
                 const pred = arrowBody(cb);
-                const terms = resolveActors(inner.expression.expression, env).map((item) => `(ite ${compileExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [vName]: item } })} 1 0)`);
+                const terms = resolveCollection(inner.expression.expression, env).map((item) => `(ite ${compileExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [vName]: item } })} 1 0)`);
                 return terms.length === 0 ? "0" : terms.length === 1 ? terms[0] : `(+ ${terms.join(" ")})`;
             }
-            return smtInt(resolveActors(inner, env).length);
+            return smtInt(resolveCollection(inner, env).length);
         }
         if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
             const m = e.expression.name.text;
@@ -113,7 +194,7 @@ export function createSmtEncoder(flow) {
                 const cb = unwrap(e.arguments[0]);
                 const vName = cb.parameters[0].name.getText();
                 const pred = arrowBody(cb);
-                const clauses = resolveActors(e.expression.expression, env).map((item) => compileExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [vName]: item } }));
+                const clauses = resolveCollection(e.expression.expression, env).map((item) => compileExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [vName]: item } }));
                 return m === "some" ? smtOr(clauses) : smtAnd(clauses);
             }
             if (m === "reduce") {
@@ -121,7 +202,7 @@ export function createSmtEncoder(flow) {
                 const accName = cb.parameters[0].name.getText();
                 const itemName = cb.parameters[1].name.getText();
                 const body = arrowBody(cb);
-                const items = resolveActors(e.expression.expression, env);
+                const items = resolveCollection(e.expression.expression, env);
                 let exprAcc = e.arguments[1] ? compileExpr(e.arguments[1], env) : "0";
                 for (let i = 0; i < items.length; i++) {
                     const sym = `__red_${accName}_${i}`;
@@ -141,13 +222,25 @@ export function createSmtEncoder(flow) {
         }
         if (ts.isPropertyAccessExpression(e) && ts.isElementAccessExpression(unwrap(e.expression))) {
             const elem = unwrap(e.expression);
+            const list = resolveCollection(elem.expression, env);
+            const field = e.name.text;
             const idxExpr = unwrap(elem.argumentExpression);
             if (ts.isNumericLiteral(idxExpr)) {
-                const list = resolveActors(elem.expression, env);
                 const item = list[Number(idxExpr.text)];
-                if (item?.[e.name.text])
-                    return item[e.name.text];
+                if (item?.[field])
+                    return item[field];
+                throw new Error(`Out-of-bounds or missing field: ${e.getText()}`);
             }
+            if (list.length === 0 || !list[0][field])
+                throw new Error(`Missing field "${field}" in ${e.getText()}`);
+            if (list.length === 1)
+                return list[0][field];
+            const idxSmt = compileExpr(idxExpr, env);
+            let acc = list[list.length - 1][field];
+            for (let i = list.length - 2; i >= 0; i--) {
+                acc = `(ite (= __idx ${smtInt(i)}) ${list[i][field]} ${acc})`;
+            }
+            return `(let ((__idx ${idxSmt})) ${acc})`;
         }
         if (ts.isIdentifier(e)) {
             if (env.scalarLocals && e.text in env.scalarLocals)
@@ -158,6 +251,7 @@ export function createSmtEncoder(flow) {
             const name = unwrap(e.expression).text;
             const prop = e.name.text;
             const map = env.actorLocals?.[name] ??
+                (name === env.bindings.record ? env.currentRecord : undefined) ??
                 (name === env.bindings.s ? env.snap.s : undefined) ??
                 (name === env.bindings.p ? env.pNames : undefined) ??
                 (name === env.bindings.d ? env.derivedNames : undefined) ??
@@ -170,7 +264,7 @@ export function createSmtEncoder(flow) {
         if (ts.isNumericLiteral(e))
             return smtInt(Number(e.text));
         if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e))
-            return smtInt(stateIndex.get(e.text));
+            return smtInt(internSymbol(e.text));
         if (e.kind === ts.SyntaxKind.TrueKeyword)
             return "true";
         if (e.kind === ts.SyntaxKind.FalseKeyword)
@@ -192,12 +286,24 @@ export function createSmtEncoder(flow) {
             ...flow.fields.map((f) => {
                 const rhs = f.initialExpr
                     ? compileExpr(f.initialExpr, { bindings: { p: flow.initialParamName ?? "p" }, snap, pNames })
-                    : f.kind === "state"
-                        ? smtInt(stateIndex.get(String(f.initialLiteral)))
-                        : smtLit(f.kind, f.initialLiteral);
+                    : encodeValue(f.kind, f.initialLiteral);
                 return `(= ${snap.s[f.name]} ${rhs})`;
             }),
-            ...flow.actors.flatMap((g) => snap.actors[g.name].flatMap((av) => g.fields.map((f) => `(= ${av[f.name]} ${smtLit(f.kind, f.initialLiteral)})`))),
+            ...flow.actors.flatMap((g) => snap.actors[g.name].flatMap((av) => g.fields.map((f) => `(= ${av[f.name]} ${encodeValue(f.kind, f.initialLiteral)})`))),
+            ...flow.records.flatMap((r) => snap.records[r.name].flatMap((rv, idx) => {
+                const baseRowEnv = {
+                    bindings: {},
+                    snap,
+                    pNames,
+                    ...(r.indexParamName ? { scalarLocals: { [r.indexParamName]: smtInt(idx) } } : {}),
+                };
+                return r.fields.map((f) => {
+                    const rhs = f.initialExpr
+                        ? wrapLocals(r.initialLocals, baseRowEnv, (e) => compileExpr(f.initialExpr, e))
+                        : encodeValue(f.kind, f.initialLiteral);
+                    return `(= ${rv[f.name]} ${rhs})`;
+                });
+            })),
         ];
     }
     const invariantExpr = (inv, snap, pNames) => wrapDerived(snap, pNames, (derivedNames) => wrapLocals(inv.fnBody.locals, { bindings: inv.bindings, snap, pNames, derivedNames }, (e) => compileExpr(inv.fnBody.returnExpr, e)));
@@ -208,7 +314,10 @@ export function createSmtEncoder(flow) {
             bindings, snap: pre, pNames, derivedNames, argNames: aNames, actorGroup: t.actorGroup, actorIndex,
         });
         return wrapDerived(pre, pNames, (derivedNames) => {
-            const conds = [smtOr(t.from.map((st) => `(= ${pre.s.status} ${smtInt(stateIndex.get(st))})`))];
+            const conds = [
+                ...argAssertions(t, aNames),
+                smtOr(t.from.map((st) => `(= ${pre.s.status} ${smtInt(stateIndex.get(st))})`)),
+            ];
             if (t.guard) {
                 conds.push(wrapLocals(t.guard.fnBody.locals, baseEnv(t.guard.bindings, derivedNames), (e) => compileExpr(t.guard.fnBody.returnExpr, e)));
             }
@@ -230,30 +339,60 @@ export function createSmtEncoder(flow) {
                     }
                 }
             }
+            for (const r of flow.records) {
+                const recSpec = t.applyRecords?.[r.name];
+                if (recSpec) {
+                    const idxSym = `__ridx_${r.name}`;
+                    const idxExpr = wrapLocals(recSpec.at.fnBody.locals, baseEnv(recSpec.at.bindings, derivedNames), (e) => compileExpr(recSpec.at.fnBody.returnExpr, e));
+                    const rowClauses = [`(>= ${idxSym} 0)`, `(< ${idxSym} ${smtInt(r.count)})`];
+                    for (let i = 0; i < r.count; i++) {
+                        const upd = wrapLocals(recSpec.update.locals, { ...baseEnv(recSpec.update.bindings, derivedNames), currentRecord: pre.records[r.name][i] }, (e) => smtAnd(r.fields.map((f) => recSpec.update.updates[f.name]
+                            ? `(= ${post.records[r.name][i][f.name]} ${compileExpr(recSpec.update.updates[f.name], e)})`
+                            : `(= ${post.records[r.name][i][f.name]} ${pre.records[r.name][i][f.name]})`)));
+                        const same = smtAnd(r.fields.map((f) => `(= ${post.records[r.name][i][f.name]} ${pre.records[r.name][i][f.name]})`));
+                        rowClauses.push(`(ite (= ${idxSym} ${smtInt(i)}) ${upd} ${same})`);
+                    }
+                    conds.push(`(let ((${idxSym} ${idxExpr})) ${smtAnd(rowClauses)})`);
+                }
+                else {
+                    for (let i = 0; i < r.count; i++) {
+                        for (const f of r.fields)
+                            conds.push(`(= ${post.records[r.name][i][f.name]} ${pre.records[r.name][i][f.name]})`);
+                    }
+                }
+            }
             return smtAnd(conds);
         });
     }
     const snapshotVarList = (snap) => [
         ...flow.fields.map((f) => snap.s[f.name]),
         ...flow.actors.flatMap((g) => snap.actors[g.name].flatMap((av) => g.fields.map((f) => av[f.name]))),
+        ...flow.records.flatMap((r) => snap.records[r.name].flatMap((rv) => r.fields.map((f) => rv[f.name]))),
     ];
-    const decodeScalar = (kind, raw) => kind === "bool" ? raw === "true" : parseSmtInt(raw ?? "0");
+    const decodeScalar = (kind, raw) => {
+        if (kind === "bool")
+            return raw === "true";
+        if (kind === "state" || kind === "enum")
+            return symbolTable[parseSmtInt(raw ?? "0")] ?? "?";
+        return parseSmtInt(raw ?? "0");
+    };
     const decodeValuesToParams = (vals, pNames) => Object.fromEntries(flow.params.map((p) => [p.name, decodeScalar(p.kind, vals.get(pNames[p.name]))]));
     function decodeValuesToSnapshot(vals, snap) {
-        const s = Object.fromEntries(flow.fields.map((f) => {
-            const raw = vals.get(snap.s[f.name]);
-            return [
-                f.name,
-                f.kind === "state" ? (flow.states[parseSmtInt(raw ?? "0")] ?? `?`) : decodeScalar(f.kind, raw),
-            ];
-        }));
-        if (flow.actors.length === 0)
-            return { s };
-        const actors = Object.fromEntries(flow.actors.map((g) => [
-            g.name,
-            snap.actors[g.name].map((av) => Object.fromEntries(g.fields.map((f) => [f.name, decodeScalar(f.kind, vals.get(av[f.name]))]))),
-        ]));
-        return { s, actors };
+        const s = Object.fromEntries(flow.fields.map((f) => [f.name, decodeScalar(f.kind, vals.get(snap.s[f.name]))]));
+        const out = { s };
+        if (flow.actors.length > 0) {
+            out.actors = Object.fromEntries(flow.actors.map((g) => [
+                g.name,
+                snap.actors[g.name].map((av) => Object.fromEntries(g.fields.map((f) => [f.name, decodeScalar(f.kind, vals.get(av[f.name]))]))),
+            ]));
+        }
+        if (flow.records.length > 0) {
+            out.records = Object.fromEntries(flow.records.map((r) => [
+                r.name,
+                snap.records[r.name].map((rv) => Object.fromEntries(r.fields.map((f) => [f.name, decodeScalar(f.kind, vals.get(rv[f.name]))]))),
+            ]));
+        }
+        return out;
     }
     const decodeValuesToArgs = (vals, t, aNames) => t.args.length === 0
         ? undefined
@@ -267,10 +406,10 @@ export function createSmtEncoder(flow) {
         return Array.from({ length: g.count }, (_, i) => ({ t, actorIndex: i, label: `${g.name}#${i}` }));
     });
     return {
-        stateIndex, paramNames, paramDecls, paramAssertions, snapshotNames, snapshotDecls,
-        domainAssertions, argNames, argDecls, initialAssertions, invariantExpr, allInvariantsExpr,
-        transitionExpr, snapshotVarList, decodeValuesToParams, decodeValuesToSnapshot, decodeValuesToArgs,
-        actionInstances,
+        stateIndex, symbolIndex, symbolTable, encodeValue, paramNames, paramDecls, paramAssertions,
+        snapshotNames, snapshotDecls, domainAssertions, argNames, argDecls, argAssertions,
+        initialAssertions, invariantExpr, allInvariantsExpr, transitionExpr, snapshotVarList,
+        decodeValuesToParams, decodeValuesToSnapshot, decodeValuesToArgs, actionInstances,
     };
 }
 //# sourceMappingURL=smt.js.map

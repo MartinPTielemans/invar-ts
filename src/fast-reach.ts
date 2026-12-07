@@ -13,12 +13,14 @@ type Val = string | number | boolean;
 interface EvalEnv {
   bindings: CtxBindings;
   s: Record<string, Val>;
-  p: Record<string, number | boolean>;
-  d: Record<string, number | boolean>;
+  p: Record<string, Val>;
+  d: Record<string, Val>;
   actors: Record<string, Record<string, Val>[]>;
-  args?: Record<string, number | boolean>;
+  records: Record<string, Record<string, Val>[]>;
+  args?: Record<string, Val>;
   actorGroup?: string;
   actorIndex?: number;
+  currentRecord?: Record<string, Val>;
   actorLocals?: Record<string, Record<string, Val>>;
   scalarLocals?: Record<string, Val>;
 }
@@ -41,13 +43,15 @@ function arrowBody(cb: ts.ArrowFunction): ts.Expression {
   return ts.isBlock(cb.body) ? unwrap(cb.body.statements.find(ts.isReturnStatement)!.expression!) : unwrap(cb.body);
 }
 
-function resolveActors(target: ts.Expression, env: EvalEnv): Record<string, Val>[] {
+function resolveCollection(target: ts.Expression, env: EvalEnv): Record<string, Val>[] {
   const t = unwrap(target);
   if (ts.isIdentifier(t) && env.bindings.others === t.text) return env.actors[env.actorGroup!].filter((_, i) => i !== env.actorIndex);
-  if (ts.isPropertyAccessExpression(t) && ts.isIdentifier(unwrap(t.expression)) && (unwrap(t.expression) as ts.Identifier).text === env.bindings.actors) {
-    return env.actors[t.name.text];
+  if (ts.isPropertyAccessExpression(t) && ts.isIdentifier(unwrap(t.expression))) {
+    const root = (unwrap(t.expression) as ts.Identifier).text;
+    if (root === env.bindings.actors) return env.actors[t.name.text];
+    if (root === env.bindings.records) return env.records[t.name.text];
   }
-  throw new Error(`Unsupported actor array: ${target.getText()}`);
+  throw new Error(`Unsupported collection: ${target.getText()}`);
 }
 
 function evalExpr(expr: ts.Expression, env: EvalEnv): any {
@@ -59,11 +63,11 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
       const cb = unwrap(inner.arguments[0]) as ts.ArrowFunction;
       const v = cb.parameters[0].name.getText();
       const pred = arrowBody(cb);
-      return resolveActors(inner.expression.expression, env).filter((item) =>
+      return resolveCollection(inner.expression.expression, env).filter((item) =>
         Boolean(evalExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [v]: item } })),
       ).length;
     }
-    return resolveActors(inner, env).length;
+    return resolveCollection(inner, env).length;
   }
 
   if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
@@ -72,7 +76,7 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
       const cb = unwrap(e.arguments[0]) as ts.ArrowFunction;
       const v = cb.parameters[0].name.getText();
       const pred = arrowBody(cb);
-      const list = resolveActors(e.expression.expression, env);
+      const list = resolveCollection(e.expression.expression, env);
       const check = (item: Record<string, Val>) => Boolean(evalExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [v]: item } }));
       return m === "some" ? list.some(check) : list.every(check);
     }
@@ -81,7 +85,7 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
       const accName = cb.parameters[0].name.getText();
       const itemName = cb.parameters[1].name.getText();
       const body = arrowBody(cb);
-      const items = resolveActors(e.expression.expression, env);
+      const items = resolveCollection(e.expression.expression, env);
       let acc = e.arguments[1] ? evalExpr(e.arguments[1], env) : 0;
       for (const item of items) {
         acc = evalExpr(body, {
@@ -99,11 +103,10 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
 
   if (ts.isPropertyAccessExpression(e) && ts.isElementAccessExpression(unwrap(e.expression))) {
     const elem = unwrap(e.expression) as ts.ElementAccessExpression;
-    const idxExpr = unwrap(elem.argumentExpression);
-    if (ts.isNumericLiteral(idxExpr)) {
-      const item = resolveActors(elem.expression, env)[Number(idxExpr.text)];
-      if (item) return item[e.name.text];
-    }
+    const list = resolveCollection(elem.expression, env);
+    const idx = Number(evalExpr(elem.argumentExpression, env));
+    const item = list[idx];
+    if (item !== undefined) return item[e.name.text];
   }
 
   if (ts.isIdentifier(e) && env.scalarLocals && e.text in env.scalarLocals) return env.scalarLocals[e.text];
@@ -111,6 +114,7 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
     const name = (unwrap(e.expression) as ts.Identifier).text;
     const map =
       env.actorLocals?.[name] ??
+      (name === env.bindings.record ? env.currentRecord : undefined) ??
       (name === env.bindings.s ? env.s : undefined) ??
       (name === env.bindings.p ? env.p : undefined) ??
       (name === env.bindings.d ? env.d : undefined) ??
@@ -147,15 +151,25 @@ function withLocals(locals: LocalBinding[], env: EvalEnv): EvalEnv {
   return cur;
 }
 
-function sampleArgs(t: ParsedTransition): Record<string, number | boolean>[] {
-  if (t.args.length === 0) return [{}];
-  if (t.args.length === 1) {
-    const a = t.args[0];
-    return (a.kind === "bool" ? [true, false] : [1, 2, 5, 10]).map((v) => ({ [a.name]: v }));
+function sampleValuesForArg(a: ParsedTransition["args"][number], recordCounts: Map<string, number>): Val[] {
+  if (a.kind === "bool") return [true, false];
+  if (a.kind === "enum") return a.enumValues ?? [];
+  if (a.kind === "index") {
+    const count = recordCounts.get(a.record!) ?? 0;
+    return Array.from({ length: count }, (_, i) => i);
   }
-  let combos: Record<string, number | boolean>[] = [{}];
+  const lo = a.min ?? 1;
+  const hi = a.max ?? Math.max(lo + 9, 10);
+  const candidates = [lo, lo + 1, Math.min(hi, lo + 4), hi].filter((v) => v >= lo && v <= hi);
+  return Array.from(new Set(candidates));
+}
+
+function sampleArgs(t: ParsedTransition, recordCounts: Map<string, number>): Record<string, Val>[] {
+  if (t.args.length === 0) return [{}];
+  let combos: Record<string, Val>[] = [{}];
   for (const a of t.args) {
-    combos = combos.flatMap((c) => (a.kind === "bool" ? [true, false] : [1, 5]).map((v) => ({ ...c, [a.name]: v }))).slice(0, 8);
+    const vals = sampleValuesForArg(a, recordCounts);
+    combos = combos.flatMap((c) => vals.map((v) => ({ ...c, [a.name]: v }))).slice(0, 16);
   }
   return combos;
 }
@@ -168,47 +182,86 @@ export function findFastReachableTransitions(
   maxStates = 128,
 ): Map<string, number> {
   const reached = new Map<string, number>();
+  const recordCounts = new Map(flow.records.map((r) => [r.name, r.count]));
   const p = Object.fromEntries(
     flow.params.map((param) => {
       if (param.kind === "bool") return [param.name, true];
+      if (param.kind === "enum") return [param.name, param.enumValues?.[0] ?? ""];
       const lo = param.min ?? 0;
       const hi = param.max ?? lo + 100;
       return [param.name, Math.min(hi, Math.max(lo, lo > 0 ? Math.min(hi, lo + 9) : 10))];
     }),
-  ) as Record<string, number | boolean>;
+  ) as Record<string, Val>;
 
   const initS: Record<string, Val> = {};
   for (const f of flow.fields) {
     initS[f.name] = f.initialExpr
-      ? evalExpr(f.initialExpr, { bindings: { p: flow.initialParamName ?? "p" }, s: initS, p, d: {}, actors: {} })
+      ? evalExpr(f.initialExpr, { bindings: { p: flow.initialParamName ?? "p" }, s: initS, p, d: {}, actors: {}, records: {} })
       : f.initialLiteral!;
   }
   const initActors = Object.fromEntries(
     flow.actors.map((g) => [g.name, Array.from({ length: g.count }, () => Object.fromEntries(g.fields.map((f) => [f.name, f.initialLiteral!])))]),
   );
-  const initSnap: DecodedSnapshot = flow.actors.length > 0 ? { s: initS, actors: initActors } : { s: initS };
+  const initRecords = Object.fromEntries(
+    flow.records.map((r) => [
+      r.name,
+      Array.from({ length: r.count }, (_, idx) => {
+        const baseEnv: EvalEnv = {
+          bindings: {},
+          s: initS,
+          p,
+          d: {},
+          actors: initActors,
+          records: {},
+          ...(r.indexParamName ? { scalarLocals: { [r.indexParamName]: idx } } : {}),
+        };
+        const rowEnv = withLocals(r.initialLocals, baseEnv);
+        return Object.fromEntries(r.fields.map((f) => [f.name, f.initialExpr ? evalExpr(f.initialExpr, rowEnv) : f.initialLiteral!]));
+      }),
+    ]),
+  );
+
+  const initSnap: DecodedSnapshot = {
+    s: initS,
+    ...(flow.actors.length > 0 ? { actors: initActors } : {}),
+    ...(flow.records.length > 0 ? { records: initRecords } : {}),
+  };
 
   const visited = new Set([JSON.stringify(initSnap)]);
   const queue: Array<{ snap: DecodedSnapshot; depth: number }> = [{ snap: initSnap, depth: 0 }];
-  const argCache = new Map(flow.transitions.map((t) => [t.name, sampleArgs(t)]));
+  const argCache = new Map(flow.transitions.map((t) => [t.name, sampleArgs(t, recordCounts)]));
 
   try {
     while (queue.length > 0 && reached.size < flow.transitions.length && visited.size < maxStates) {
       const { snap, depth } = queue.shift()!;
       if (depth >= maxDepth) continue;
       const actors = snap.actors ?? {};
-      const d: Record<string, number | boolean> = {};
+      const records = snap.records ?? {};
+      const d: Record<string, Val> = {};
       for (const der of flow.derived) {
-        d[der.name] = evalExpr(der.fnBody.returnExpr, withLocals(der.fnBody.locals, { bindings: der.bindings, s: snap.s, p, d, actors }));
+        d[der.name] = evalExpr(der.fnBody.returnExpr, withLocals(der.fnBody.locals, { bindings: der.bindings, s: snap.s, p, d, actors, records }));
       }
 
       for (const { t, actorIndex } of actionInstances) {
         if (!t.from.includes(String(snap.s.status))) continue;
         for (const args of argCache.get(t.name) ?? [{}]) {
           const mkEnv = (bindings: CtxBindings): EvalEnv => ({
-            bindings, s: snap.s, p, d, actors, args, actorGroup: t.actorGroup, actorIndex,
+            bindings, s: snap.s, p, d, actors, records, args, actorGroup: t.actorGroup, actorIndex,
           });
           if (t.guard && !evalExpr(t.guard.fnBody.returnExpr, withLocals(t.guard.fnBody.locals, mkEnv(t.guard.bindings)))) continue;
+
+          // Validate record target bounds
+          const recTargets: Array<{ name: string; idx: number }> = [];
+          let oob = false;
+          for (const [rName, spec] of Object.entries(t.applyRecords ?? {})) {
+            const idx = Number(evalExpr(spec.at.fnBody.returnExpr, withLocals(spec.at.fnBody.locals, mkEnv(spec.at.bindings))));
+            if (!Number.isInteger(idx) || idx < 0 || idx >= (records[rName]?.length ?? 0)) {
+              oob = true;
+              break;
+            }
+            recTargets.push({ name: rName, idx });
+          }
+          if (oob) continue;
 
           if (!reached.has(t.name)) {
             reached.set(t.name, depth + 1);
@@ -231,7 +284,23 @@ export function findFastReachableTransitions(
             }
           }
 
-          const nextSnap: DecodedSnapshot = nextActors ? { s: nextS, actors: nextActors } : { s: nextS };
+          let nextRecords: Record<string, Record<string, Val>[]> | undefined;
+          if (flow.records.length > 0) {
+            nextRecords = Object.fromEntries(flow.records.map((r) => [r.name, records[r.name].map((row) => ({ ...row }))]));
+            for (const { name: rName, idx } of recTargets) {
+              const spec = t.applyRecords![rName];
+              const ruEnv = withLocals(spec.update.locals, { ...mkEnv(spec.update.bindings), currentRecord: records[rName][idx] });
+              const updated = { ...nextRecords[rName][idx] };
+              for (const [k, expr] of Object.entries(spec.update.updates)) updated[k] = evalExpr(expr, ruEnv);
+              nextRecords[rName][idx] = updated;
+            }
+          }
+
+          const nextSnap: DecodedSnapshot = {
+            s: nextS,
+            ...(nextActors ? { actors: nextActors } : {}),
+            ...(nextRecords ? { records: nextRecords } : {}),
+          };
           const key = JSON.stringify(nextSnap);
           if (!visited.has(key) && visited.size < maxStates) {
             visited.add(key);

@@ -22,7 +22,7 @@ function isObservedSnapshot(value) {
     if (typeof value !== "object" || value === null)
         return false;
     const keys = Object.keys(value);
-    return keys.length > 0 && keys.every((k) => k === "state" || k === "actors");
+    return keys.length > 0 && keys.every((k) => k === "state" || k === "actors" || k === "records");
 }
 function diffState(expected, observed, prefix = "state") {
     const diffs = [];
@@ -36,32 +36,32 @@ function diffState(expected, observed, prefix = "state") {
     }
     return diffs;
 }
-function diffActors(expected, observed) {
+function diffCollection(expected, observed, rootLabel) {
     const diffs = [];
     for (const [group, obsList] of Object.entries(observed)) {
         if (!obsList)
             continue;
         const expList = expected[group];
         if (!expList) {
-            diffs.push({ field: `actors.${group}`, expected: undefined, observed: `[length ${obsList.length}]` });
+            diffs.push({ field: `${rootLabel}.${group}`, expected: undefined, observed: `[length ${obsList.length}]` });
             continue;
         }
         for (let i = 0; i < obsList.length; i++) {
-            const obsActor = obsList[i];
-            if (!obsActor)
+            const obsRow = obsList[i];
+            if (!obsRow)
                 continue;
-            const expActor = expList[i];
-            if (!expActor) {
-                diffs.push({ field: `actors.${group}[${i}]`, expected: undefined, observed: JSON.stringify(obsActor) });
+            const expRow = expList[i];
+            if (!expRow) {
+                diffs.push({ field: `${rootLabel}.${group}[${i}]`, expected: undefined, observed: JSON.stringify(obsRow) });
                 continue;
             }
-            for (const [field, obsVal] of Object.entries(obsActor)) {
+            for (const [field, obsVal] of Object.entries(obsRow)) {
                 if (obsVal === undefined)
                     continue;
-                if (expActor[field] !== obsVal) {
+                if (expRow[field] !== obsVal) {
                     diffs.push({
-                        field: `actors.${group}[${i}].${field}`,
-                        expected: expActor[field],
+                        field: `${rootLabel}.${group}[${i}].${field}`,
+                        expected: expRow[field],
                         observed: obsVal,
                     });
                 }
@@ -112,7 +112,7 @@ export function createConformanceTracker(flow, options) {
             }
         }
         if (snap.actors) {
-            const diffs = diffActors(current.actors, snap.actors);
+            const diffs = diffCollection(current.actors, snap.actors, "actors");
             if (diffs.length > 0) {
                 throw new ConformanceError({
                     flowName: flow.name,
@@ -122,6 +122,20 @@ export function createConformanceTracker(flow, options) {
                     diffs,
                     history: [...history],
                     message: `[${flow.name}] ${isInit ? "Initial actor state" : `Step #${stepIndex} (${action})`} drifted from verified model: ${fmtDiffs(diffs)}`,
+                });
+            }
+        }
+        if (snap.records) {
+            const diffs = diffCollection(current.records, snap.records, "records");
+            if (diffs.length > 0) {
+                throw new ConformanceError({
+                    flowName: flow.name,
+                    kind: isInit ? "initial_state_drift" : "record_drift",
+                    stepIndex,
+                    action,
+                    diffs,
+                    history: [...history],
+                    message: `[${flow.name}] ${isInit ? "Initial record state" : `Step #${stepIndex} (${action})`} drifted from verified model: ${fmtDiffs(diffs)}`,
                 });
             }
         }
