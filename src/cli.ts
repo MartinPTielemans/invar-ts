@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { discoverFlowFiles, runMcpServer } from "./mcp.js";
 import {
   diffFlowFiles,
   diffFlowSources,
@@ -13,20 +14,6 @@ import {
 } from "./verifier.js";
 
 const c = { r: "\x1b[0m", b: "\x1b[1m", d: "\x1b[2m", g: "\x1b[32m", red: "\x1b[31m", y: "\x1b[33m", cy: "\x1b[36m", m: "\x1b[35m" };
-const IGNORE = new Set(["node_modules", ".git", "dist", "build", ".next", ".turbo"]);
-
-function discoverFlows(root: string): string[] {
-  const out: string[] = [];
-  const walk = (dir: string) => {
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (e.isDirectory() && !IGNORE.has(e.name)) walk(path.join(dir, e.name));
-      else if (e.isFile() && e.name.endsWith(".flow.ts")) out.push(path.join(dir, e.name));
-    }
-  };
-  walk(root);
-  return out.sort();
-}
-
 const fmtObj = (o: Record<string, string | number | boolean>) => `{ ${Object.entries(o).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ")} }`;
 const fmtSnap = (snap: DecodedSnapshot) => {
   const base = fmtObj(snap.s);
@@ -49,7 +36,8 @@ function printReport(r: FlowVerificationReport) {
 
   for (const res of r.results) {
     if (res.status === "proven") {
-      console.log(`  ${c.g}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.d}(∀ params/inputs, ∞ steps · ${res.durationMs}ms)${c.r}\n    ${c.d}rule: ${res.source}${c.r}`);
+      const kTag = res.proofMethod === "k-induction" ? ` · ${res.kInductionDepth}-induction` : "";
+      console.log(`  ${c.g}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.d}(∀ params/inputs, ∞ steps${kTag} · ${res.durationMs}ms)${c.r}\n    ${c.d}rule: ${res.source}${c.r}`);
     } else if (res.status === "violated") {
       console.log(`  ${c.red}✗ VIOLATED${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${res.durationMs}ms)${c.r}\n    ${c.d}rule: ${res.source}${c.r}`);
       if (res.trace) {
@@ -83,6 +71,27 @@ function printReport(r: FlowVerificationReport) {
   console.log(`  ${ok ? c.g : c.red}${proven}/${r.results.length} invariants proven${dead.length ? `, ${dead.length} dead transition(s)` : ""}${c.r} ${c.d}(${r.totalDurationMs}ms)${c.r}`);
 }
 
+function formatVerifyMarkdown(reports: FlowVerificationReport[]): string {
+  const lines = ["### `invar-ts` Formal Verification Report", ""];
+  for (const r of reports) {
+    const dead = r.reachability.filter((x) => !x.reachable);
+    const proven = r.results.filter((x) => x.status === "proven").length;
+    const icon = proven === r.results.length && dead.length === 0 ? "✅" : "❌";
+    lines.push(`#### ${icon} ${r.flowName} (\`${path.relative(process.cwd(), r.filePath)}\` · ${r.totalDurationMs}ms · ${r.solver})`);
+    lines.push("| Invariant | Status | Details |", "|---|---|---|");
+    for (const res of r.results) {
+      const badge = res.status === "proven"
+        ? (res.proofMethod === "k-induction" ? `✅ Proven (${res.kInductionDepth}-ind)` : "✅ Proven")
+        : res.status === "violated" ? "❌ Violated" : "⚠️ Not inductive";
+      const detail = res.repairHint ? res.repairHint : `\`${res.source}\``;
+      lines.push(`| \`${res.name}\` | ${badge} | ${detail} |`);
+    }
+    if (dead.length) lines.push("", `> ⚠️ Dead transitions: ${dead.map((d) => `\`${d.transition}\``).join(", ")}`);
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
 function printDiff(diff: FlowDiffReport) {
   console.log(`\n${c.b}${c.m}⇄ Semantic Invariant Diff${c.r} ${c.d}(${diff.baseLabel} → ${diff.headLabel} · ${diff.durationMs}ms)${c.r}`);
   for (const e of diff.entries) {
@@ -100,39 +109,90 @@ function printDiff(diff: FlowDiffReport) {
   }
 }
 
+function formatDiffMarkdown(diffs: FlowDiffReport[]): string {
+  if (!diffs.length) return "### `invar-ts` Semantic Diff\n\n✅ No previously committed `*.flow.ts` invariants changed.\n";
+  const lines = ["### `invar-ts` Semantic Invariant Diff", ""];
+  for (const d of diffs) {
+    lines.push(`#### \`${d.baseLabel}\` → \`${d.headLabel}\` (${d.durationMs}ms)`);
+    lines.push("| Invariant | Change | Notes |", "|---|---|---|");
+    for (const e of d.entries) {
+      const icon = { equivalent: "✅ Equivalent", strengthened: "⬆️ Strengthened", added: "➕ Added", weakened: "🚨 Weakened", removed: "🚨 Removed", incomparable: "🚨 Incomparable" }[e.status];
+      const note = e.weakeningWitness
+        ? `Allowed by head: \`${fmtObj(e.weakeningWitness.snapshot.s)}\``
+        : e.headSource ? `\`${e.headSource}\`` : `Was: \`${e.baseSource}\``;
+      lines.push(`| \`${e.name}\` | ${icon} | ${note} |`);
+    }
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
 function readGit(ref: string, rel: string): string | null {
   try { return execFileSync("git", ["show", `${ref}:${rel.split(path.sep).join("/")}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); }
   catch { return null; }
 }
 
+async function runWatch(files: string[], opts: { maxDepth: number; kInduction: number; checkReachability: boolean; replay: boolean }) {
+  const runOnce = async (trigger?: string) => {
+    const t0 = performance.now();
+    if (trigger) console.log(`\n${c.d}[${new Date().toLocaleTimeString()}] Changed ${path.relative(process.cwd(), trigger)} — re-verifying...${c.r}`);
+    try {
+      const reports = await verifyFlowFiles(files, opts);
+      reports.forEach(printReport);
+      console.log(`${c.d}Watching ${files.length} flow file(s) (${Math.round(performance.now() - t0)}ms) · Ctrl+C to exit${c.r}`);
+    } catch (err) {
+      console.error(`${c.red}Parse/verify error:${c.r} ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  await runOnce();
+  let timer: NodeJS.Timeout | undefined;
+  const watchers = files.map((f) =>
+    fs.watch(f, () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { void runOnce(f); }, 60);
+    }),
+  );
+  const cleanup = async () => { watchers.forEach((w) => w.close()); await shutdownZ3(); process.exit(0); };
+  process.on("SIGINT", () => { void cleanup(); });
+  process.on("SIGTERM", () => { void cleanup(); });
+  await new Promise(() => {});
+}
+
 async function main() {
   const raw = process.argv.slice(2);
   if (!raw.length || raw.includes("--help") || raw.includes("-h")) {
-    console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants & PR guardrails for TypeScript\n\n  invar verify [files...] [--max-depth N] [--no-reachability] [--no-replay] [--emit-smt <dir>] [--json]\n  invar diff <base.flow.ts> <head.flow.ts> [--json]\n  invar diff <git-ref> [files...] [--json]\n`);
+    console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--no-reachability] [--no-replay] [--emit-smt <dir>] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar mcp\n`);
     process.exit(0);
   }
 
-  let json = false, checkReachability = true, replay = true, maxDepth = 6;
+  let json = false, markdown = false, checkReachability = true, replay = true, maxDepth = 6, kInduction = 3;
   let emitSmtDir: string | undefined;
   const pos: string[] = [];
   for (let i = 0; i < raw.length; i++) {
     const a = raw[i];
     if (a === "--json") json = true;
+    else if (a === "--markdown") markdown = true;
     else if (a === "--no-reachability") checkReachability = false;
     else if (a === "--no-replay") replay = false;
     else if (a === "--emit-smt") emitSmtDir = path.resolve(process.cwd(), raw[++i]);
     else if (a === "--max-depth") maxDepth = Number(raw[++i]);
+    else if (a === "--k-induction") kInduction = Number(raw[++i]);
     else pos.push(a);
   }
 
   const [cmd, ...rest] = pos;
+  if (cmd === "mcp") {
+    await runMcpServer();
+    return;
+  }
+
   if (cmd === "diff") {
     const diffs: FlowDiffReport[] = [];
     if (rest.length === 2 && fs.existsSync(path.resolve(rest[0])) && fs.existsSync(path.resolve(rest[1]))) {
       diffs.push(await diffFlowFiles(path.resolve(rest[0]), path.resolve(rest[1])));
     } else {
       const [ref, ...fileArgs] = rest;
-      const files = fileArgs.length ? fileArgs.map((p) => path.resolve(p)) : discoverFlows(process.cwd());
+      const files = fileArgs.length ? fileArgs.map((p) => path.resolve(p)) : discoverFlowFiles(process.cwd());
       for (const f of files) {
         const rel = path.relative(process.cwd(), f);
         const base = readGit(ref, rel);
@@ -140,6 +200,7 @@ async function main() {
       }
     }
     if (json) console.log(JSON.stringify(diffs, null, 2));
+    else if (markdown) console.log(formatDiffMarkdown(diffs));
     else if (!diffs.length) console.log(`\n${c.g}✓ No previously committed *.flow.ts files were modified.${c.r}\n`);
     else { diffs.forEach(printDiff); console.log(""); }
     const unsafe = diffs.some((d) => d.entries.some((e) => e.status === "weakened" || e.status === "removed" || e.status === "incomparable"));
@@ -147,12 +208,18 @@ async function main() {
     process.exit(unsafe ? 1 : 0);
   }
 
-  const fileArgs = cmd === "verify" ? rest : pos;
-  const files = fileArgs.length ? fileArgs.map((p) => path.resolve(p)) : discoverFlows(process.cwd());
+  const fileArgs = cmd === "verify" || cmd === "check" || cmd === "watch" ? rest : pos;
+  const files = fileArgs.length ? fileArgs.map((p) => path.resolve(p)) : discoverFlowFiles(process.cwd());
   if (!files.length) { console.error("No *.flow.ts files found."); process.exit(1); }
 
-  const reports = await verifyFlowFiles(files, { maxDepth, checkReachability, replay, emitSmtDir });
+  if (cmd === "watch") {
+    await runWatch(files, { maxDepth, kInduction, checkReachability, replay });
+    return;
+  }
+
+  const reports = await verifyFlowFiles(files, { maxDepth, kInduction, checkReachability, replay, emitSmtDir });
   if (json) console.log(JSON.stringify(reports, null, 2));
+  else if (markdown) console.log(formatVerifyMarkdown(reports));
   else { reports.forEach(printReport); console.log(""); }
 
   const failed = reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable));

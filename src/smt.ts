@@ -163,6 +163,7 @@ export function createSmtEncoder(flow: ParsedFlow) {
         );
         return terms.length === 0 ? "0" : terms.length === 1 ? terms[0] : `(+ ${terms.join(" ")})`;
       }
+      return smtInt(resolveActors(inner, env).length);
     }
 
     if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
@@ -176,9 +177,37 @@ export function createSmtEncoder(flow: ParsedFlow) {
         );
         return m === "some" ? smtOr(clauses) : smtAnd(clauses);
       }
+      if (m === "reduce") {
+        const cb = unwrap(e.arguments[0]) as ts.ArrowFunction;
+        const accName = cb.parameters[0].name.getText();
+        const itemName = cb.parameters[1].name.getText();
+        const body = arrowBody(cb);
+        const items = resolveActors(e.expression.expression, env);
+        let exprAcc = e.arguments[1] ? compileExpr(e.arguments[1], env) : "0";
+        for (let i = 0; i < items.length; i++) {
+          const sym = `__red_${accName}_${i}`;
+          const step = compileExpr(body, {
+            ...env,
+            scalarLocals: { ...env.scalarLocals, [accName]: sym },
+            actorLocals: { ...env.actorLocals, [itemName]: items[i] },
+          });
+          exprAcc = `(let ((${sym} ${exprAcc})) ${step})`;
+        }
+        return exprAcc;
+      }
       if (ts.isIdentifier(e.expression.expression) && e.expression.expression.text === "Math" && (m === "max" || m === "min")) {
         const op = m === "max" ? ">=" : "<=";
         return `(let ((__ma ${compileExpr(e.arguments[0], env)}) (__mb ${compileExpr(e.arguments[1], env)})) (ite (${op} __ma __mb) __ma __mb))`;
+      }
+    }
+
+    if (ts.isPropertyAccessExpression(e) && ts.isElementAccessExpression(unwrap(e.expression))) {
+      const elem = unwrap(e.expression) as ts.ElementAccessExpression;
+      const idxExpr = unwrap(elem.argumentExpression);
+      if (ts.isNumericLiteral(idxExpr)) {
+        const list = resolveActors(elem.expression, env);
+        const item = list[Number(idxExpr.text)];
+        if (item?.[e.name.text]) return item[e.name.text];
       }
     }
 

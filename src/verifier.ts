@@ -23,6 +23,8 @@ export interface InvariantResult {
   name: string;
   source: string;
   status: "proven" | "violated" | "not_inductive";
+  proofMethod?: "1-induction" | "k-induction";
+  kInductionDepth?: number;
   durationMs: number;
   trace?: { params: Record<string, number | boolean>; initial: DecodedSnapshot; steps: TraceStep[] };
   replay?: ReplayResult;
@@ -34,6 +36,14 @@ export interface InvariantResult {
     before: DecodedSnapshot;
     after: DecodedSnapshot;
   };
+  repairHint?: string;
+}
+export interface VerifyOptions {
+  maxDepth?: number;
+  kInduction?: number;
+  checkReachability?: boolean;
+  replay?: boolean;
+  emitSmtDir?: string;
 }
 export interface ReachabilityResult { transition: string; reachable: boolean; minSteps?: number; }
 export interface FlowVerificationReport {
@@ -140,12 +150,13 @@ async function tryLoadFlow(filePath: string, flowName: string): Promise<any | nu
   }
 }
 
-/** Shared unrolled-trajectory builder used by both BMC counterexamples and Z3 reachability. */
+/** Shared unrolled-trajectory builder used by BMC counterexamples, k-induction, and Z3 reachability. */
 function buildUnrolledSystem(
   enc: ReturnType<typeof createSmtEncoder>,
   depth: number,
   prefix: string,
   allowStutter: boolean,
+  includeInit = true,
 ) {
   const numActions = enc.actionInstances.length;
   const pNames = enc.paramNames(prefix);
@@ -159,7 +170,7 @@ function buildUnrolledSystem(
     decls.push(...enc.snapshotDecls(sn));
     asserts.push(...enc.domainAssertions(sn));
   }
-  asserts.push(...enc.initialAssertions(snaps[0], pNames));
+  if (includeInit) asserts.push(...enc.initialAssertions(snaps[0], pNames));
 
   const actNames: string[] = [];
   const argGrid: Record<string, string>[][] = [];
@@ -193,11 +204,31 @@ function buildUnrolledSystem(
   return { pNames, snaps, decls, asserts, actNames, argGrid, valVars };
 }
 
-export async function verifyFlowFiles(
-  filePaths: string[],
-  options: { maxDepth?: number; checkReachability?: boolean; replay?: boolean; emitSmtDir?: string } = {},
+export async function verifyFlowSource(
+  source: string,
+  filePath = "<inline>.flow.ts",
+  options: VerifyOptions = {},
 ): Promise<FlowVerificationReport[]> {
   const maxDepth = options.maxDepth ?? 6;
+  const kInduction = options.kInduction ?? 3;
+  const checkReachability = options.checkReachability ?? true;
+  const shouldReplay = options.replay ?? false;
+  const emitSmtDir = options.emitSmtDir;
+  if (emitSmtDir) fs.mkdirSync(emitSmtDir, { recursive: true });
+  const backend = getSolverBackend();
+  const reports: FlowVerificationReport[] = [];
+  for (const flow of parseFlowsFromSource(source, filePath)) {
+    reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir }));
+  }
+  return reports;
+}
+
+export async function verifyFlowFiles(
+  filePaths: string[],
+  options: VerifyOptions = {},
+): Promise<FlowVerificationReport[]> {
+  const maxDepth = options.maxDepth ?? 6;
+  const kInduction = options.kInduction ?? 3;
   const checkReachability = options.checkReachability ?? true;
   const shouldReplay = options.replay ?? true;
   const emitSmtDir = options.emitSmtDir;
@@ -207,7 +238,7 @@ export async function verifyFlowFiles(
   const reports: FlowVerificationReport[] = [];
   for (const filePath of filePaths) {
     for (const flow of parseFlowsFromFile(filePath)) {
-      reports.push(await verifySingleFlow(backend, flow, { maxDepth, checkReachability, shouldReplay, emitSmtDir }));
+      reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir }));
     }
   }
   return reports;
@@ -216,9 +247,9 @@ export async function verifyFlowFiles(
 async function verifySingleFlow(
   backend: SmtSolverBackend,
   flow: ParsedFlow,
-  opts: { maxDepth: number; checkReachability: boolean; shouldReplay: boolean; emitSmtDir?: string },
+  opts: { maxDepth: number; kInduction: number; checkReachability: boolean; shouldReplay: boolean; emitSmtDir?: string },
 ): Promise<FlowVerificationReport> {
-  const { maxDepth, checkReachability, shouldReplay, emitSmtDir } = opts;
+  const { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir } = opts;
   const flowStart = performance.now();
   const enc = createSmtEncoder(flow);
   const smtFiles: string[] = [];
@@ -281,7 +312,7 @@ async function verifySingleFlow(
 
   if (!baseFailed && !anyIndFailed) {
     const perMs = Math.max(1, Math.round(batchMs / Math.max(1, flow.invariants.length)));
-    results = flow.invariants.map((inv) => ({ name: inv.name, source: inv.source, status: "proven", durationMs: perMs }));
+    results = flow.invariants.map((inv) => ({ name: inv.name, source: inv.source, status: "proven", proofMethod: "1-induction", durationMs: perMs }));
   } else {
     const failedActions = anyIndFailed
       ? (await backend.runBatch(
@@ -360,6 +391,26 @@ async function verifySingleFlow(
       return null;
     };
 
+    const provenInvs = flow.invariants.filter((_, idx) => !baseFail.has(idx) && !indFail.has(idx));
+
+    const tryKInduction = async (inv: ParsedInvariant): Promise<number | null> => {
+      const limit = Math.min(kInduction, maxDepth);
+      if (limit < 2) return null;
+      const assumed = [...provenInvs, inv];
+      for (let k = 2; k <= limit; k++) {
+        const u = buildUnrolledSystem(enc, k, `k${k}`, false, false);
+        const hyp = Array.from({ length: k }, (_, step) =>
+          assumed.map((a) => enc.invariantExpr(a, u.snaps[step], u.pNames)),
+        ).flat();
+        const [res] = await backend.runBatch([], [{
+          decls: u.decls,
+          assertions: [...u.asserts, ...hyp, `(not ${enc.invariantExpr(inv, u.snaps[k], u.pNames)})`],
+        }]);
+        if (res.status === "unsat") return k;
+      }
+      return null;
+    };
+
     results = [];
     for (let i = 0; i < flow.invariants.length; i++) {
       const inv = flow.invariants[i];
@@ -367,26 +418,44 @@ async function verifySingleFlow(
       if (baseFail.has(i)) {
         const vals = baseFail.get(i)!;
         const trace = { params: enc.decodeValuesToParams(vals, pNames), initial: enc.decodeValuesToSnapshot(vals, pre), steps: [] };
-        results.push({ name: inv.name, source: inv.source, status: "violated", durationMs: Math.round(performance.now() - t0), trace, replay: await maybeReplay(inv.name, trace) });
+        results.push({
+          name: inv.name, source: inv.source, status: "violated", durationMs: Math.round(performance.now() - t0),
+          trace, replay: await maybeReplay(inv.name, trace),
+          repairHint: `Initial state violates "${inv.name}" (${inv.source}). Fix initial() or param bounds.`,
+        });
       } else if (!indFail.has(i)) {
-        results.push({ name: inv.name, source: inv.source, status: "proven", durationMs: Math.max(1, Math.round(batchMs / Math.max(1, flow.invariants.length))) });
+        results.push({ name: inv.name, source: inv.source, status: "proven", proofMethod: "1-induction", durationMs: Math.max(1, Math.round(batchMs / Math.max(1, flow.invariants.length))) });
       } else {
         const trace = await findCounterexample(inv);
         if (trace) {
-          results.push({ name: inv.name, source: inv.source, status: "violated", durationMs: Math.round(performance.now() - t0), trace, replay: await maybeReplay(inv.name, trace) });
-        } else {
-          const f = indFail.get(i)!;
-          const inst = enc.actionInstances[f.aIdx];
+          const last = trace.steps[trace.steps.length - 1];
           results.push({
-            name: inv.name, source: inv.source, status: "not_inductive", durationMs: Math.round(performance.now() - t0),
-            inductiveWitness: {
-              action: inst.t.name, actorLabel: inst.label || undefined,
-              args: enc.decodeValuesToArgs(f.vals, inst.t, actionArgNames[f.aIdx]),
-              params: enc.decodeValuesToParams(f.vals, pNames),
-              before: enc.decodeValuesToSnapshot(f.vals, pre),
-              after: enc.decodeValuesToSnapshot(f.vals, post),
-            },
+            name: inv.name, source: inv.source, status: "violated", durationMs: Math.round(performance.now() - t0),
+            trace, replay: await maybeReplay(inv.name, trace),
+            repairHint: `Violated in ${trace.steps.length} step(s); final action "${last.action}"${last.actorLabel ? ` (${last.actorLabel})` : ""} breaks "${inv.name}". Tighten guard or fix apply().`,
           });
+        } else {
+          const provedAtK = await tryKInduction(inv);
+          if (provedAtK !== null) {
+            results.push({
+              name: inv.name, source: inv.source, status: "proven", proofMethod: "k-induction",
+              kInductionDepth: provedAtK, durationMs: Math.round(performance.now() - t0),
+            });
+          } else {
+            const f = indFail.get(i)!;
+            const inst = enc.actionInstances[f.aIdx];
+            results.push({
+              name: inv.name, source: inv.source, status: "not_inductive", durationMs: Math.round(performance.now() - t0),
+              inductiveWitness: {
+                action: inst.t.name, actorLabel: inst.label || undefined,
+                args: enc.decodeValuesToArgs(f.vals, inst.t, actionArgNames[f.aIdx]),
+                params: enc.decodeValuesToParams(f.vals, pNames),
+                before: enc.decodeValuesToSnapshot(f.vals, pre),
+                after: enc.decodeValuesToSnapshot(f.vals, post),
+              },
+              repairHint: `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close. Add a helper invariant ruling out the spurious before-state of "${inst.t.name}" or raise --k-induction.`,
+            });
+          }
         }
       }
     }

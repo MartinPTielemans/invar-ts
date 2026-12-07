@@ -1,0 +1,108 @@
+name: "invar-ts Verify & Semantic Diff"
+description: "Verify TypeScript defineFlow invariants with Z3 and post semantic PR diff guardrails."
+branding:
+  icon: "shield"
+  color: "green"
+inputs:
+  files:
+    description: "Optional space-separated list of *.flow.ts files (auto-discovers when empty)."
+    required: false
+    default: ""
+  base-ref:
+    description: "Git ref to run `invar diff` against on pull requests (defaults to origin/<base_ref>)."
+    required: false
+    default: ""
+  comment-pr:
+    description: "Post or update a pull request comment with the Markdown verification + diff summary."
+    required: false
+    default: "true"
+  install-native-z3:
+    description: "Install native Z3 on Linux runners for ~2.5ms verification (falls back to WASM otherwise)."
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token used to post PR comments."
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install native Z3 (optional fast path)
+      if: inputs.install-native-z3 == 'true' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        if ! command -v z3 >/dev/null 2>&1; then
+          sudo apt-get update -qq && sudo apt-get install -y -qq z3 >/dev/null || true
+        fi
+
+    - name: Build invar-ts action CLI
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        if [ ! -f dist/cli.js ]; then
+          npm ci --no-audit --no-fund
+          npm run build
+        fi
+
+    - name: Run invar verify & semantic diff
+      id: invar
+      shell: bash
+      env:
+        INVAR_CLI: ${{ github.action_path }}/dist/cli.js
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        PR_BASE: ${{ github.event.pull_request.base.ref }}
+      run: |
+        set +e
+        VERIFY_MD=$(node "$INVAR_CLI" verify $INPUT_FILES --markdown 2>&1)
+        VERIFY_CODE=$?
+        echo "$VERIFY_MD"
+
+        DIFF_CODE=0
+        DIFF_MD=""
+        BASE="${INPUT_BASE_REF:-${PR_BASE:+origin/$PR_BASE}}"
+        if [ -n "$BASE" ]; then
+          git fetch --no-tags --depth=1 origin "$PR_BASE" >/dev/null 2>&1 || true
+          DIFF_MD=$(node "$INVAR_CLI" diff "$BASE" $INPUT_FILES --markdown 2>&1)
+          DIFF_CODE=$?
+          echo "$DIFF_MD"
+        fi
+
+        {
+          echo "report<<INVAR_EOF"
+          echo "$VERIFY_MD"
+          if [ -n "$DIFF_MD" ]; then
+            echo ""
+            echo "---"
+            echo ""
+            echo "$DIFF_MD"
+          fi
+          echo "INVAR_EOF"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "exit_code=$(( VERIFY_CODE != 0 || DIFF_CODE != 0 ? 1 : 0 ))" >> "$GITHUB_OUTPUT"
+
+    - name: Post PR comment
+      if: inputs.comment-pr == 'true' && github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      env:
+        REPORT_BODY: ${{ steps.invar.outputs.report }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const marker = "<!-- invar-ts-report -->";
+          const body = `${marker}\n${process.env.REPORT_BODY || ""}`;
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+          const comments = await github.rest.issues.listComments({ owner, repo, issue_number });
+          const existing = comments.data.find((c) => c.body && c.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+          } else {
+            await github.rest.issues.createComment({ owner, repo, issue_number, body });
+          }
+
+    - name: Enforce invar-ts exit status
+      shell: bash
+      run: exit ${{ steps.invar.outputs.exit_code }}

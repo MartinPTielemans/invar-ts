@@ -63,6 +63,7 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
         Boolean(evalExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [v]: item } })),
       ).length;
     }
+    return resolveActors(inner, env).length;
   }
 
   if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
@@ -75,8 +76,33 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
       const check = (item: Record<string, Val>) => Boolean(evalExpr(pred, { ...env, actorLocals: { ...env.actorLocals, [v]: item } }));
       return m === "some" ? list.some(check) : list.every(check);
     }
+    if (m === "reduce") {
+      const cb = unwrap(e.arguments[0]) as ts.ArrowFunction;
+      const accName = cb.parameters[0].name.getText();
+      const itemName = cb.parameters[1].name.getText();
+      const body = arrowBody(cb);
+      const items = resolveActors(e.expression.expression, env);
+      let acc = e.arguments[1] ? evalExpr(e.arguments[1], env) : 0;
+      for (const item of items) {
+        acc = evalExpr(body, {
+          ...env,
+          scalarLocals: { ...env.scalarLocals, [accName]: acc },
+          actorLocals: { ...env.actorLocals, [itemName]: item },
+        });
+      }
+      return acc;
+    }
     if (ts.isIdentifier(e.expression.expression) && e.expression.expression.text === "Math" && (m === "max" || m === "min")) {
       return Math[m](Number(evalExpr(e.arguments[0], env)), Number(evalExpr(e.arguments[1], env)));
+    }
+  }
+
+  if (ts.isPropertyAccessExpression(e) && ts.isElementAccessExpression(unwrap(e.expression))) {
+    const elem = unwrap(e.expression) as ts.ElementAccessExpression;
+    const idxExpr = unwrap(elem.argumentExpression);
+    if (ts.isNumericLiteral(idxExpr)) {
+      const item = resolveActors(elem.expression, env)[Number(idxExpr.text)];
+      if (item) return item[e.name.text];
     }
   }
 

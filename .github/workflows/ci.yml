@@ -13,9 +13,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
+      - name: Install native Z3
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq z3
       - run: npm ci
       - run: npm run build
       - run: npm run typecheck
       - run: npm test
       - run: npm run verify:examples
+      - name: Verify WASM fallback
+        env:
+          INVAR_SOLVER: wasm
+        run: npm run verify:examples
