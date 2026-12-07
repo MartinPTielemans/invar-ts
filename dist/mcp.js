@@ -146,7 +146,7 @@ export async function runMcpServer() {
                     result: {
                         protocolVersion: req.params?.protocolVersion ?? "2024-11-05",
                         capabilities: { tools: {} },
-                        serverInfo: { name: "invar-ts", version: "0.2.3" },
+                        serverInfo: { name: "invar-ts", version: "0.2.4" },
                     },
                 });
             }
