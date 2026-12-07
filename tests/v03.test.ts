@@ -207,6 +207,9 @@ describe("invar-ts v0.3 — agent skill, invar setup, and MCP invar_generate_tes
     const skill = readBundledSkill();
     assert.match(skill, /name: invar-ts/);
     assert.match(skill, /createConformanceTracker/);
+    const auditSkill = readBundledSkill("invar-audit");
+    assert.match(auditSkill, /name: invar-audit/);
+    assert.match(auditSkill, /CEGAR/);
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "invar-setup-"));
     try {
@@ -228,8 +231,10 @@ describe("invar-ts v0.3 — agent skill, invar setup, and MCP invar_generate_tes
       assert.deepEqual(mcpJson.mcpServers.existing, { command: "echo", args: ["hi"] });
       assert.deepEqual(mcpJson.mcpServers["invar-ts"], { command: "npx", args: ["-y", "invar-ts", "mcp"] });
       assert.ok(fs.existsSync(path.join(tmpDir, ".claude", "skills", "invar-ts", "SKILL.md")));
+      assert.ok(fs.existsSync(path.join(tmpDir, ".claude", "skills", "invar-audit", "SKILL.md")));
       assert.ok(fs.existsSync(path.join(tmpDir, ".cursor", "mcp.json")));
       assert.ok(fs.existsSync(path.join(tmpDir, ".agents", "skills", "invar-ts", "SKILL.md")));
+      assert.ok(fs.existsSync(path.join(tmpDir, ".agents", "skills", "invar-audit", "SKILL.md")));
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

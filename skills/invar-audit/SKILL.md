@@ -1,0 +1,58 @@
+---
+name: invar-audit
+description: Run a neuro-symbolic CEGAR (Counterexample-Guided Abstraction Refinement) security and concurrency audit on a TypeScript subsystem using invar-ts and Z3. Blindly transcribes real reads, locks, guards, and writes into a defineFlow(...) state machine, searches all symbolic inputs and actor interleavings with Z3, and validates every counterexample back against exact source lines.
+---
+
+# `invar-audit` — Neuro-Symbolic CEGAR Audit Workflow
+
+Use this skill to hunt for real stateful, authorization, financial-ledger, and concurrency bugs in an existing TypeScript codebase using **`invar-ts` + Z3** (`invar_verify` MCP tool or `npx invar-ts verify`).
+
+The core idea: **LLMs are great at faithful local transcription; Z3 is great at exhaustive multi-step search.** Don't try to guess whether a bug exists while reading 6 files in your head — transcribe the real code's transitions faithfully first, then let Z3 find the interleaving or edge case.
+
+## Strict Ground Rules
+- **Defensive & read-only:** Never modify the target repository during an audit. Write scratch `*.flow.ts` models in a temporary/scratch directory.
+- **Zero false positives:** A Z3 counterexample is a *hypothesis* until every single step in the trace is mapped back to real, reachable lines of source code (middleware, guards, DB queries, transactions, locks).
+- **Never weaken invariants to make Z3 green.** If a counterexample is spurious because you omitted a real guard from the source code, add that real guard to the model and re-run Z3.
+
+## The CEGAR Audit Loop
+
+### Step 1 — Scope One High-Value Subsystem
+Pick one cohesive stateful boundary (2–8 endpoints/workflows sharing state):
+- **Auth & sessions:** login, refresh, logout, password reset, ban/revoke, 2FA/backup codes, OAuth/SSO linking, API-key scope/role lifecycle.
+- **Money & quotas:** checkout/payment sessions, captures/refunds, credit notes, promo usage limits, seat/member limits, share `max_uses`.
+- **Locks, leases & previews:** worker job leases, SQLite/WAL read-then-write splits, transactional previews/rollbacks, draft/publish workflows.
+
+### Step 2 — Blindly Transcribe Real Transitions into `*.flow.ts`
+Read the actual implementation files and translate each handler/service faithfully into `defineFlow(...)`:
+- **Model non-atomic async splits honestly:** If a handler does `read -> await external/hash/work -> write` without a DB lock, transaction, or conditional `WHERE`, model it as **two separate transitions** on a multi-actor group (`actors: { req: { count: 2, initial: { stage: 0 } } }`).
+- **Model environment semantics symbolically:** If behavior depends on DB collation, isolation level, or config flags (e.g., `dbCaseInsensitive`, `secondaryStorage`, `storeInDb`), declare them as symbolic `params` (`{ kind: "bool" }` or `{ min: 1 }`) so Z3 searches all configurations at once.
+- **State the obvious security/integrity invariants:**
+  - *Money:* `paidAmount >= orderTotal`, `captured <= authorized`, `refunded <= captured`.
+  - *Auth/RBAC:* `!revoked || !inCache`, `keyScopesWithinLiveRole`, `!banned || liveSessions === 0`, `victimSessionNeverIssuedToAttacker`.
+  - *Single-use / quotas:* `redemptions <= 1`, `uses <= maxUses`, `owners >= 1`.
+
+### Step 3 — Run Z3 (`invar_verify`)
+Call the `invar_verify` MCP tool (or `npx invar-ts verify <file.flow.ts> --max-depth 10`):
+- Check **anti-vacuity** first: if any transition is `⚠ DEAD TRANSITION`, your model's guards are inconsistent — fix the model before interpreting results.
+- Note that `invar-ts >= 0.3.1` uses **Houdini fixed-point 1-induction**, so a violated sibling invariant will never vacuously prove another invariant.
+
+### Step 4 — Validate or Refine Every Counterexample
+For every `✗ VIOLATED` invariant, walk Z3's shortest trace step-by-step against the real codebase:
+1. For each step `k` in Z3's trace, cite the exact file, function, and line numbers in the target repo.
+2. Ask: *Is there an upstream middleware, DB unique constraint, `SELECT ... FOR UPDATE`, atomic `UPDATE ... WHERE`, or transaction isolation level that blocks step `k` in production?*
+   - **If YES (modeling gap):** Add that real guard/lock to the `.flow.ts` model and re-run `invar_verify` (this is the **Refinement** step of CEGAR). Repeat until either all invariants are `PROVEN` or a genuinely unblocked counterexample remains.
+   - **If NO (real bug confirmed!):** Every step in Z3's trace corresponds to real reachable code.
+
+### Step 5 — Prove the Minimal Defensive Fix
+1. Copy the model to `<name>.fixed.flow.ts` and add the minimal guard/lock/canonicalization you plan to recommend.
+2. Run `invar_verify` on `<name>.fixed.flow.ts` and confirm:
+   - All target invariants are **`✓ PROVEN`** (1-induction or `k`-induction across all inputs and unbounded steps).
+   - **Zero dead transitions** (the fix didn't break legitimate flows).
+3. Optionally export a regression test with `invar_generate_test` (`--emit-tests`) or bind production code via `createConformanceTracker` (`invar-ts/test`).
+
+## Output Format for Audit Findings
+For each confirmed finding, report:
+- **Exact files & line numbers** for every step of the trace
+- **Preconditions & realistic severity** (calibrated CVSS, honoring `SECURITY.md`)
+- **Z3 counterexample trace** (from buggy model) + **proven fix summary** (from fixed model)
+- **Minimal defensive patch recommendation**

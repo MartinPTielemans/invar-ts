@@ -27,13 +27,16 @@ export const INVAR_MCP_CONFIG = {
   args: ["-y", "invar-ts", "mcp"],
 } as const;
 
-export function getBundledSkillPath(): string {
+export const BUNDLED_SKILLS = ["invar-ts", "invar-audit"] as const;
+export type BundledSkillName = (typeof BUNDLED_SKILLS)[number];
+
+export function getBundledSkillPath(skillName: BundledSkillName = "invar-ts"): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(here, "..", "skills", "invar-ts", "SKILL.md");
+  return path.resolve(here, "..", "skills", skillName, "SKILL.md");
 }
 
-export function readBundledSkill(): string {
-  return fs.readFileSync(getBundledSkillPath(), "utf8");
+export function readBundledSkill(skillName: BundledSkillName = "invar-ts"): string {
+  return fs.readFileSync(getBundledSkillPath(skillName), "utf8");
 }
 
 function mergeMcpJson(filePath: string, write: boolean): SetupAction {
@@ -65,11 +68,11 @@ function mergeMcpJson(filePath: string, write: boolean): SetupAction {
   };
 }
 
-function writeSkillFile(filePath: string, write: boolean): SetupAction {
+function writeSkillFile(filePath: string, write: boolean, skillName: BundledSkillName = "invar-ts"): SetupAction {
   const existed = fs.existsSync(filePath);
   if (write) {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, readBundledSkill(), "utf8");
+    fs.writeFileSync(filePath, readBundledSkill(skillName), "utf8");
   }
   return {
     kind: "skill",
@@ -90,14 +93,20 @@ export function runSetup(options: SetupOptions): SetupResult {
 
   if (includeClaude) {
     actions.push(mergeMcpJson(path.join(cwd, ".mcp.json"), write));
-    actions.push(writeSkillFile(path.join(cwd, ".claude", "skills", "invar-ts", "SKILL.md"), write));
+    for (const s of BUNDLED_SKILLS) {
+      actions.push(writeSkillFile(path.join(cwd, ".claude", "skills", s, "SKILL.md"), write, s));
+    }
   }
   if (includeCursor) {
     actions.push(mergeMcpJson(path.join(cwd, ".cursor", "mcp.json"), write));
-    actions.push(writeSkillFile(path.join(cwd, ".cursor", "skills", "invar-ts", "SKILL.md"), write));
+    for (const s of BUNDLED_SKILLS) {
+      actions.push(writeSkillFile(path.join(cwd, ".cursor", "skills", s, "SKILL.md"), write, s));
+    }
   }
   if (includeCodex || includeT3) {
-    actions.push(writeSkillFile(path.join(cwd, ".agents", "skills", "invar-ts", "SKILL.md"), write));
+    for (const s of BUNDLED_SKILLS) {
+      actions.push(writeSkillFile(path.join(cwd, ".agents", "skills", s, "SKILL.md"), write, s));
+    }
   }
   if (includeCodex) {
     notes.push(`Codex CLI MCP registration: codex mcp add invar-ts -- npx -y invar-ts mcp`);

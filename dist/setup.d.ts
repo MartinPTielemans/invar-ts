@@ -18,8 +18,10 @@ export declare const INVAR_MCP_CONFIG: {
     readonly command: "npx";
     readonly args: readonly ["-y", "invar-ts", "mcp"];
 };
-export declare function getBundledSkillPath(): string;
-export declare function readBundledSkill(): string;
+export declare const BUNDLED_SKILLS: readonly ["invar-ts", "invar-audit"];
+export type BundledSkillName = (typeof BUNDLED_SKILLS)[number];
+export declare function getBundledSkillPath(skillName?: BundledSkillName): string;
+export declare function readBundledSkill(skillName?: BundledSkillName): string;
 export declare function runSetup(options: SetupOptions): SetupResult;
 export declare function formatSetupSummary(result: SetupResult, cwd: string, write: boolean): string;
 //# sourceMappingURL=setup.d.ts.map
