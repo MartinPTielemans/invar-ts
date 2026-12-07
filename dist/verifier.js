@@ -1,0 +1,468 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import { findFastReachableTransitions } from "./fast-reach.js";
+import { parseFlowsFromFile, parseFlowsFromSource } from "./parser.js";
+import { createSmtEncoder, parseSmtInt, smtAnd, smtInt, smtLit, smtOr } from "./smt.js";
+import { getSolverBackend, shutdownSolver } from "./solver.js";
+export { parseFlowsFromFile, parseFlowsFromSource } from "./parser.js";
+export const shutdownZ3 = () => shutdownSolver();
+const slug = (s) => s.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").toLowerCase() || "flow";
+function snapshotsEqual(a, b) {
+    for (const [k, v] of Object.entries(b.s)) {
+        if (a.s[k] !== v)
+            return `state.${k} mismatch: JS=${JSON.stringify(a.s[k])} vs Z3=${JSON.stringify(v)}`;
+    }
+    for (const [g, exp] of Object.entries(b.actors ?? {})) {
+        const act = a.actors?.[g];
+        if (!act || act.length !== exp.length)
+            return `actors.${g} length mismatch`;
+        for (let i = 0; i < exp.length; i++) {
+            for (const [f, v] of Object.entries(exp[i])) {
+                if (act[i][f] !== v)
+                    return `actors.${g}[${i}].${f} mismatch: JS=${JSON.stringify(act[i][f])} vs Z3=${JSON.stringify(v)}`;
+            }
+        }
+    }
+    return null;
+}
+export function replayTraceAgainstFlow(compiled, invName, trace) {
+    try {
+        let inst = Object.keys(trace.params).length > 0 ? compiled.initUnchecked(trace.params) : compiled.initUnchecked();
+        const toSnap = (x) => ({ s: x.s, actors: Object.keys(x.actors ?? {}).length > 0 ? x.actors : undefined });
+        const initDiff = snapshotsEqual(toSnap(inst), trace.initial);
+        if (initDiff)
+            return { status: "mismatch", reason: `Initial state ${initDiff}` };
+        for (let i = 0; i < trace.steps.length; i++) {
+            const step = trace.steps[i];
+            const actorIndex = step.actorLabel ? Number(step.actorLabel.split("#").pop()) : undefined;
+            const opts = step.args !== undefined || actorIndex !== undefined
+                ? { ...(step.args !== undefined ? { args: step.args } : {}), ...(actorIndex !== undefined ? { actorIndex } : {}) }
+                : undefined;
+            if (!(opts ? compiled.can(inst, step.action, opts) : compiled.can(inst, step.action))) {
+                return { status: "mismatch", reason: `Step ${i + 1} (${step.action}) rejected by JS guard` };
+            }
+            inst = opts ? compiled.stepUnchecked(inst, step.action, opts) : compiled.stepUnchecked(inst, step.action);
+            const diff = snapshotsEqual(toSnap(inst), step.snapshot);
+            if (diff)
+                return { status: "mismatch", reason: `After step ${i + 1} (${step.action}): ${diff}` };
+        }
+        const inv = compiled.checkInvariants(inst);
+        return !inv.ok && inv.violated.includes(invName)
+            ? { status: "confirmed" }
+            : { status: "mismatch", reason: `Final JS state did not violate "${invName}"` };
+    }
+    catch (err) {
+        return { status: "mismatch", reason: `Replay threw: ${err instanceof Error ? err.message : String(err)}` };
+    }
+}
+async function tryLoadFlow(filePath, flowName) {
+    try {
+        const mod = await import(pathToFileURL(filePath).href);
+        return Object.values(mod).find((v) => v?.name === flowName && typeof v.stepUnchecked === "function") ?? null;
+    }
+    catch {
+        return null;
+    }
+}
+/** Shared unrolled-trajectory builder used by BMC counterexamples, k-induction, and Z3 reachability. */
+function buildUnrolledSystem(enc, depth, prefix, allowStutter, includeInit = true) {
+    const numActions = enc.actionInstances.length;
+    const pNames = enc.paramNames(prefix);
+    const snaps = [];
+    const decls = [...enc.paramDecls(pNames)];
+    const asserts = [...enc.paramAssertions(pNames)];
+    for (let k = 0; k <= depth; k++) {
+        const sn = enc.snapshotNames(`${prefix}_${k}`);
+        snaps.push(sn);
+        decls.push(...enc.snapshotDecls(sn));
+        asserts.push(...enc.domainAssertions(sn));
+    }
+    if (includeInit)
+        asserts.push(...enc.initialAssertions(snaps[0], pNames));
+    const actNames = [];
+    const argGrid = [];
+    const valVars = [...Object.values(pNames), ...enc.snapshotVarList(snaps[0])];
+    for (let k = 0; k < depth; k++) {
+        const act = `${prefix}_act_${k}`;
+        actNames.push(act);
+        decls.push(`(declare-const ${act} Int)`);
+        asserts.push(`(>= ${act} 0)`, allowStutter ? `(<= ${act} ${numActions})` : `(< ${act} ${numActions})`);
+        valVars.push(act, ...enc.snapshotVarList(snaps[k + 1]));
+        const stepArgs = [];
+        for (let aIdx = 0; aIdx < numActions; aIdx++) {
+            const inst = enc.actionInstances[aIdx];
+            const aN = enc.argNames(inst.t, `${prefix}_arg_${k}_${aIdx}`);
+            stepArgs.push(aN);
+            decls.push(...enc.argDecls(inst.t, aN));
+            valVars.push(...Object.values(aN));
+            asserts.push(`(=> (= ${act} ${aIdx}) ${enc.transitionExpr(inst, snaps[k], aN, pNames, snaps[k + 1])})`);
+        }
+        argGrid.push(stepArgs);
+        if (allowStutter) {
+            const cur = enc.snapshotVarList(snaps[k]);
+            const nxt = enc.snapshotVarList(snaps[k + 1]);
+            asserts.push(`(=> (= ${act} ${numActions}) ${smtAnd(cur.map((v, i) => `(= ${nxt[i]} ${v})`))})`);
+        }
+    }
+    return { pNames, snaps, decls, asserts, actNames, argGrid, valVars };
+}
+export async function verifyFlowSource(source, filePath = "<inline>.flow.ts", options = {}) {
+    const maxDepth = options.maxDepth ?? 6;
+    const kInduction = options.kInduction ?? 3;
+    const checkReachability = options.checkReachability ?? true;
+    const shouldReplay = options.replay ?? false;
+    const emitSmtDir = options.emitSmtDir;
+    if (emitSmtDir)
+        fs.mkdirSync(emitSmtDir, { recursive: true });
+    const backend = getSolverBackend();
+    const reports = [];
+    for (const flow of parseFlowsFromSource(source, filePath)) {
+        reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir }));
+    }
+    return reports;
+}
+export async function verifyFlowFiles(filePaths, options = {}) {
+    const maxDepth = options.maxDepth ?? 6;
+    const kInduction = options.kInduction ?? 3;
+    const checkReachability = options.checkReachability ?? true;
+    const shouldReplay = options.replay ?? true;
+    const emitSmtDir = options.emitSmtDir;
+    if (emitSmtDir)
+        fs.mkdirSync(emitSmtDir, { recursive: true });
+    const backend = getSolverBackend();
+    const reports = [];
+    for (const filePath of filePaths) {
+        for (const flow of parseFlowsFromFile(filePath)) {
+            reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir }));
+        }
+    }
+    return reports;
+}
+async function verifySingleFlow(backend, flow, opts) {
+    const { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir } = opts;
+    const flowStart = performance.now();
+    const enc = createSmtEncoder(flow);
+    const smtFiles = [];
+    const pNames = enc.paramNames("v");
+    const pre = enc.snapshotNames("pre");
+    const post = enc.snapshotNames("post");
+    const sharedPreamble = [
+        ...enc.paramDecls(pNames),
+        ...enc.snapshotDecls(pre),
+        ...enc.snapshotDecls(post),
+        ...[...enc.paramAssertions(pNames), ...enc.domainAssertions(pre), ...enc.domainAssertions(post)].map((a) => `(assert ${a})`),
+    ];
+    const allInvPre = enc.allInvariantsExpr(pre, pNames);
+    const allInvPost = enc.allInvariantsExpr(post, pNames);
+    const initAsserts = enc.initialAssertions(pre, pNames);
+    const actionArgNames = enc.actionInstances.map((inst, i) => enc.argNames(inst.t, `a${i}`));
+    const allArgDecls = enc.actionInstances.flatMap((inst, i) => enc.argDecls(inst.t, actionArgNames[i]));
+    const actionTransExprs = enc.actionInstances.map((inst, i) => enc.transitionExpr(inst, pre, actionArgNames[i], pNames, post));
+    // 2-query batched proof: base + disjunctive induction across all transitions in 1 round-trip
+    const [baseRes, indRes] = await backend.runBatch(sharedPreamble, [
+        { assertions: [...initAsserts, `(not ${allInvPre})`] },
+        { decls: allArgDecls, assertions: [allInvPre, smtOr(actionTransExprs), `(not ${allInvPost})`] },
+    ]);
+    const batchMs = Math.round(performance.now() - flowStart);
+    if (emitSmtDir) {
+        const flowSlug = slug(flow.name);
+        const baseDecls = [...enc.paramDecls(pNames), ...enc.snapshotDecls(pre)];
+        const indDecls = [...baseDecls, ...enc.snapshotDecls(post)];
+        const write = (inv, check, expected, decls, asserts) => {
+            const fullPath = path.join(emitSmtDir, `${flowSlug}__${slug(inv)}__${slug(check)}.smt2`);
+            fs.writeFileSync(fullPath, [`; invar-ts (${flow.name} / ${inv} / ${check} · expected: ${expected})`, `(set-logic QF_NIA)`, ...decls, ...asserts.map((a) => `(assert ${a})`), `(check-sat)`, ""].join("\n"), "utf8");
+            smtFiles.push(fullPath);
+        };
+        for (const inv of flow.invariants) {
+            write(inv.name, "base", baseRes.status === "unsat" ? "unsat" : "sat", baseDecls, [
+                ...enc.paramAssertions(pNames), ...enc.domainAssertions(pre), ...initAsserts, `(not ${enc.invariantExpr(inv, pre, pNames)})`,
+            ]);
+            for (let i = 0; i < enc.actionInstances.length; i++) {
+                const inst = enc.actionInstances[i];
+                write(inv.name, inst.label ? `inductive_${inst.t.name}_${inst.label}` : `inductive_${inst.t.name}`, indRes.status === "unsat" ? "unsat" : "sat", [
+                    ...indDecls, ...enc.argDecls(inst.t, actionArgNames[i]),
+                ], [
+                    ...enc.paramAssertions(pNames), ...enc.domainAssertions(pre), ...enc.domainAssertions(post), allInvPre, actionTransExprs[i], `(not ${enc.invariantExpr(inv, post, pNames)})`,
+                ]);
+            }
+        }
+    }
+    let results;
+    const baseFailed = baseRes.status !== "unsat";
+    const anyIndFailed = indRes.status !== "unsat";
+    if (!baseFailed && !anyIndFailed) {
+        const perMs = Math.max(1, Math.round(batchMs / Math.max(1, flow.invariants.length)));
+        results = flow.invariants.map((inv) => ({ name: inv.name, source: inv.source, status: "proven", proofMethod: "1-induction", durationMs: perMs }));
+    }
+    else {
+        const failedActions = anyIndFailed
+            ? (await backend.runBatch(sharedPreamble, enc.actionInstances.map((inst, i) => ({
+                decls: enc.argDecls(inst.t, actionArgNames[i]),
+                assertions: [allInvPre, actionTransExprs[i], `(not ${allInvPost})`],
+            })))).map((r, i) => (r.status !== "unsat" ? i : -1)).filter((i) => i >= 0)
+            : [];
+        const allValVars = [...Object.values(pNames), ...enc.snapshotVarList(pre), ...enc.snapshotVarList(post)];
+        const detailQueries = [];
+        const detailMeta = [];
+        if (baseFailed) {
+            flow.invariants.forEach((inv, invIdx) => {
+                detailQueries.push({ assertions: [...initAsserts, `(not ${enc.invariantExpr(inv, pre, pNames)})`], getValues: [...Object.values(pNames), ...enc.snapshotVarList(pre)] });
+                detailMeta.push({ kind: "base", invIdx });
+            });
+        }
+        for (const aIdx of failedActions) {
+            const inst = enc.actionInstances[aIdx];
+            flow.invariants.forEach((inv, invIdx) => {
+                detailQueries.push({
+                    decls: enc.argDecls(inst.t, actionArgNames[aIdx]),
+                    assertions: [allInvPre, actionTransExprs[aIdx], `(not ${enc.invariantExpr(inv, post, pNames)})`],
+                    getValues: [...allValVars, ...Object.values(actionArgNames[aIdx])],
+                });
+                detailMeta.push({ kind: "ind", invIdx, aIdx });
+            });
+        }
+        const detailRes = await backend.runBatch(sharedPreamble, detailQueries);
+        const baseFail = new Map();
+        const indFail = new Map();
+        detailRes.forEach((r, i) => {
+            if (r.status !== "sat")
+                return;
+            const m = detailMeta[i];
+            if (m.kind === "base")
+                baseFail.set(m.invIdx, r.values ?? new Map());
+            else if (!indFail.has(m.invIdx))
+                indFail.set(m.invIdx, { aIdx: m.aIdx, vals: r.values ?? new Map() });
+        });
+        let cachedCompiled;
+        const maybeReplay = async (invName, trace) => {
+            if (!shouldReplay)
+                return undefined;
+            if (cachedCompiled === undefined)
+                cachedCompiled = await tryLoadFlow(flow.filePath, flow.name);
+            return cachedCompiled ? replayTraceAgainstFlow(cachedCompiled, invName, trace) : { status: "skipped", reason: "Could not import flow module" };
+        };
+        const findCounterexample = async (inv) => {
+            for (let depth = 1; depth <= maxDepth; depth++) {
+                const u = buildUnrolledSystem(enc, depth, `b${depth}`, false);
+                const [res] = await backend.runBatch([], [{
+                        decls: u.decls,
+                        assertions: [...u.asserts, `(not ${enc.invariantExpr(inv, u.snaps[depth], u.pNames)})`],
+                        getValues: u.valVars,
+                    }]);
+                if (res.status === "sat" && res.values) {
+                    return {
+                        params: enc.decodeValuesToParams(res.values, u.pNames),
+                        initial: enc.decodeValuesToSnapshot(res.values, u.snaps[0]),
+                        steps: Array.from({ length: depth }, (_, k) => {
+                            const aIdx = parseSmtInt(res.values.get(u.actNames[k]) ?? "0");
+                            const inst = enc.actionInstances[aIdx];
+                            return {
+                                action: inst.t.name,
+                                actorLabel: inst.label || undefined,
+                                args: enc.decodeValuesToArgs(res.values, inst.t, u.argGrid[k][aIdx]),
+                                snapshot: enc.decodeValuesToSnapshot(res.values, u.snaps[k + 1]),
+                            };
+                        }),
+                    };
+                }
+            }
+            return null;
+        };
+        const provenInvs = flow.invariants.filter((_, idx) => !baseFail.has(idx) && !indFail.has(idx));
+        const tryKInduction = async (inv) => {
+            const limit = Math.min(kInduction, maxDepth);
+            if (limit < 2)
+                return null;
+            const assumed = [...provenInvs, inv];
+            for (let k = 2; k <= limit; k++) {
+                const u = buildUnrolledSystem(enc, k, `k${k}`, false, false);
+                const hyp = Array.from({ length: k }, (_, step) => assumed.map((a) => enc.invariantExpr(a, u.snaps[step], u.pNames))).flat();
+                const [res] = await backend.runBatch([], [{
+                        decls: u.decls,
+                        assertions: [...u.asserts, ...hyp, `(not ${enc.invariantExpr(inv, u.snaps[k], u.pNames)})`],
+                    }]);
+                if (res.status === "unsat")
+                    return k;
+            }
+            return null;
+        };
+        results = [];
+        for (let i = 0; i < flow.invariants.length; i++) {
+            const inv = flow.invariants[i];
+            const t0 = performance.now();
+            if (baseFail.has(i)) {
+                const vals = baseFail.get(i);
+                const trace = { params: enc.decodeValuesToParams(vals, pNames), initial: enc.decodeValuesToSnapshot(vals, pre), steps: [] };
+                results.push({
+                    name: inv.name, source: inv.source, status: "violated", durationMs: Math.round(performance.now() - t0),
+                    trace, replay: await maybeReplay(inv.name, trace),
+                    repairHint: `Initial state violates "${inv.name}" (${inv.source}). Fix initial() or param bounds.`,
+                });
+            }
+            else if (!indFail.has(i)) {
+                results.push({ name: inv.name, source: inv.source, status: "proven", proofMethod: "1-induction", durationMs: Math.max(1, Math.round(batchMs / Math.max(1, flow.invariants.length))) });
+            }
+            else {
+                const trace = await findCounterexample(inv);
+                if (trace) {
+                    const last = trace.steps[trace.steps.length - 1];
+                    results.push({
+                        name: inv.name, source: inv.source, status: "violated", durationMs: Math.round(performance.now() - t0),
+                        trace, replay: await maybeReplay(inv.name, trace),
+                        repairHint: `Violated in ${trace.steps.length} step(s); final action "${last.action}"${last.actorLabel ? ` (${last.actorLabel})` : ""} breaks "${inv.name}". Tighten guard or fix apply().`,
+                    });
+                }
+                else {
+                    const provedAtK = await tryKInduction(inv);
+                    if (provedAtK !== null) {
+                        results.push({
+                            name: inv.name, source: inv.source, status: "proven", proofMethod: "k-induction",
+                            kInductionDepth: provedAtK, durationMs: Math.round(performance.now() - t0),
+                        });
+                    }
+                    else {
+                        const f = indFail.get(i);
+                        const inst = enc.actionInstances[f.aIdx];
+                        results.push({
+                            name: inv.name, source: inv.source, status: "not_inductive", durationMs: Math.round(performance.now() - t0),
+                            inductiveWitness: {
+                                action: inst.t.name, actorLabel: inst.label || undefined,
+                                args: enc.decodeValuesToArgs(f.vals, inst.t, actionArgNames[f.aIdx]),
+                                params: enc.decodeValuesToParams(f.vals, pNames),
+                                before: enc.decodeValuesToSnapshot(f.vals, pre),
+                                after: enc.decodeValuesToSnapshot(f.vals, post),
+                            },
+                            repairHint: `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close. Add a helper invariant ruling out the spurious before-state of "${inst.t.name}" or raise --k-induction.`,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Two-tier anti-vacuity reachability: ~0.08ms BFS first, Z3 stutter fallback only for unreached
+    const reachability = flow.transitions.map((t) => ({ transition: t.name, reachable: false }));
+    if (checkReachability && flow.transitions.length > 0) {
+        const fast = findFastReachableTransitions(flow, enc.actionInstances, maxDepth);
+        const unreached = [];
+        flow.transitions.forEach((t, i) => {
+            const steps = fast.get(t.name);
+            if (steps !== undefined)
+                reachability[i] = { transition: t.name, reachable: true, minSteps: steps };
+            else
+                unreached.push(i);
+        });
+        if (unreached.length > 0) {
+            const u = buildUnrolledSystem(enc, maxDepth, "r", true);
+            const preamble = [...u.decls, ...u.asserts.map((a) => `(assert ${a})`)];
+            const queries = unreached.map((tIdx) => {
+                const name = flow.transitions[tIdx].name;
+                const idxs = enc.actionInstances.map((inst, i) => (inst.t.name === name ? i : -1)).filter((i) => i >= 0);
+                return { assertions: [smtOr(u.actNames.flatMap((av) => idxs.map((idx) => `(= ${av} ${idx})`)))] };
+            });
+            const rRes = await backend.runBatch(preamble, queries);
+            unreached.forEach((tIdx, i) => {
+                if (rRes[i].status === "sat")
+                    reachability[tIdx] = { transition: flow.transitions[tIdx].name, reachable: true };
+            });
+        }
+    }
+    return {
+        flowName: flow.name, filePath: flow.filePath, solver: backend.kind,
+        stateCount: flow.states.length, paramCount: flow.params.length, derivedCount: flow.derived.length,
+        actorSummary: flow.actors.map((a) => `${a.name}×${a.count}`), transitionCount: flow.transitions.length,
+        results, reachability, ...(emitSmtDir ? { smtFiles } : {}),
+        totalDurationMs: Math.round(performance.now() - flowStart),
+    };
+}
+export async function evaluateCasesInZ3(filePath, cases) {
+    const flow = parseFlowsFromFile(filePath)[0];
+    if (!flow)
+        throw new Error(`No defineFlow found in ${filePath}`);
+    const enc = createSmtEncoder(flow);
+    const backend = getSolverBackend();
+    const pNames = enc.paramNames("ev");
+    const pre = enc.snapshotNames("ev_pre");
+    const post = enc.snapshotNames("ev_post");
+    const invVars = Object.fromEntries(flow.invariants.map((inv) => [inv.name, `ev_inv_${inv.name}`]));
+    const preamble = [
+        ...enc.paramDecls(pNames), ...enc.snapshotDecls(pre), ...enc.snapshotDecls(post),
+        ...flow.invariants.map((inv) => `(declare-const ${invVars[inv.name]} Bool)`),
+    ];
+    const invBinds = flow.invariants.map((inv) => `(= ${invVars[inv.name]} ${enc.invariantExpr(inv, pre, pNames)})`);
+    const invVarList = Object.values(invVars);
+    const postVarList = enc.snapshotVarList(post);
+    const queries = [];
+    for (const c of cases) {
+        const inst = enc.actionInstances.find((a) => a.t.name === c.action && (a.actorIndex === undefined ? c.actorIndex === undefined : a.actorIndex === (c.actorIndex ?? 0)));
+        if (!inst)
+            throw new Error(`Unknown action "${c.action}"`);
+        const aNames = enc.argNames(inst.t, "eva");
+        const pins = [
+            ...flow.params.map((p) => `(= ${pNames[p.name]} ${smtLit(p.kind, c.params[p.name])})`),
+            ...flow.fields.map((f) => `(= ${pre.s[f.name]} ${f.kind === "state" ? smtInt(enc.stateIndex.get(String(c.snapshot.s[f.name]))) : smtLit(f.kind, c.snapshot.s[f.name])})`),
+            ...flow.actors.flatMap((g) => pre.actors[g.name].flatMap((av, i) => g.fields.map((f) => `(= ${av[f.name]} ${smtLit(f.kind, c.snapshot.actors[g.name][i][f.name])})`))),
+        ];
+        const argPins = inst.t.args.map((a) => `(= ${aNames[a.name]} ${smtLit(a.kind, c.args[a.name])})`);
+        queries.push({ decls: enc.argDecls(inst.t, aNames), assertions: [...pins, ...argPins, enc.transitionExpr(inst, pre, aNames, pNames, post)], getValues: postVarList }, { assertions: [...pins, ...invBinds], getValues: invVarList });
+    }
+    const batch = await backend.runBatch(preamble, queries);
+    return cases.map((_, idx) => {
+        const tRes = batch[idx * 2];
+        const iRes = batch[idx * 2 + 1];
+        return {
+            enabled: tRes.status === "sat",
+            nextSnapshot: tRes.status === "sat" && tRes.values ? enc.decodeValuesToSnapshot(tRes.values, post) : undefined,
+            invariants: Object.fromEntries(flow.invariants.map((inv) => [inv.name, iRes.values?.get(invVars[inv.name]) === "true"])),
+        };
+    });
+}
+export async function diffFlowSources(base, head) {
+    const start = performance.now();
+    const bFlow = parseFlowsFromSource(base.source, base.label)[0];
+    const hFlow = parseFlowsFromSource(head.source, head.label)[0];
+    if (!bFlow || !hFlow)
+        throw new Error("Both base and head sources must contain a defineFlow(...)");
+    const baseEnc = createSmtEncoder(bFlow);
+    const headEnc = createSmtEncoder(hFlow);
+    const pNames = baseEnc.paramNames("d");
+    const snap = baseEnc.snapshotNames("d");
+    const preamble = [
+        ...baseEnc.paramDecls(pNames), ...baseEnc.snapshotDecls(snap),
+        ...[...baseEnc.paramAssertions(pNames), ...baseEnc.domainAssertions(snap)].map((a) => `(assert ${a})`),
+    ];
+    const valVars = [...Object.values(pNames), ...baseEnc.snapshotVarList(snap)];
+    const baseMap = new Map(bFlow.invariants.map((i) => [i.name, i]));
+    const headMap = new Map(hFlow.invariants.map((i) => [i.name, i]));
+    const entries = [];
+    const shared = [];
+    const queries = [];
+    for (const name of new Set([...baseMap.keys(), ...headMap.keys()])) {
+        const bInv = baseMap.get(name), hInv = headMap.get(name);
+        if (bInv && !hInv)
+            entries.push({ name, status: "removed", baseSource: bInv.source });
+        else if (!bInv && hInv)
+            entries.push({ name, status: "added", headSource: hInv.source });
+        else if (bInv && hInv) {
+            shared.push(name);
+            const bE = baseEnc.invariantExpr(bInv, snap, pNames);
+            const hE = headEnc.invariantExpr(hInv, snap, pNames);
+            queries.push({ assertions: [hE, `(not ${bE})`], getValues: valVars }, { assertions: [bE, `(not ${hE})`] });
+        }
+    }
+    const batch = await getSolverBackend().runBatch(preamble, queries);
+    shared.forEach((name, i) => {
+        const weak = batch[i * 2], strong = batch[i * 2 + 1];
+        const weakens = weak.status === "sat", tightens = strong.status === "sat";
+        const status = !weakens && !tightens ? "equivalent" : !weakens ? "strengthened" : !tightens ? "weakened" : "incomparable";
+        entries.push({
+            name, status, baseSource: baseMap.get(name).source, headSource: headMap.get(name).source,
+            weakeningWitness: weakens && weak.values
+                ? { params: baseEnc.decodeValuesToParams(weak.values, pNames), snapshot: baseEnc.decodeValuesToSnapshot(weak.values, snap) }
+                : undefined,
+        });
+    });
+    return { flowName: hFlow.name, baseLabel: base.label, headLabel: head.label, entries, durationMs: Math.round(performance.now() - start) };
+}
+export const diffFlowFiles = (baseFile, headFile) => diffFlowSources({ source: fs.readFileSync(baseFile, "utf8"), label: baseFile }, { source: fs.readFileSync(headFile, "utf8"), label: headFile });
+//# sourceMappingURL=verifier.js.map

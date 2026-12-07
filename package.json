@@ -1,6 +1,6 @@
 {
   "name": "invar-ts",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Compile-time formal invariants, multi-actor flow proofs, MCP server, and semantic PR guardrails for TypeScript.",
   "license": "MIT",
   "repository": {
@@ -33,7 +33,6 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js",
-    "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
     "verify:examples": "node dist/cli.js verify examples/quits-settlement.flow.ts examples/applico-checkout.fixed.flow.ts"

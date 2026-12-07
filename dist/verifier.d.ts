@@ -1,0 +1,107 @@
+export { parseFlowsFromFile, parseFlowsFromSource, type ParsedFlow } from "./parser.js";
+export interface DecodedSnapshot {
+    s: Record<string, string | number | boolean>;
+    actors?: Record<string, Record<string, string | number | boolean>[]>;
+}
+export interface TraceStep {
+    action: string;
+    actorLabel?: string;
+    args?: Record<string, number | boolean>;
+    snapshot: DecodedSnapshot;
+}
+export interface ReplayResult {
+    status: "confirmed" | "mismatch" | "skipped";
+    reason?: string;
+}
+export interface InvariantResult {
+    name: string;
+    source: string;
+    status: "proven" | "violated" | "not_inductive";
+    proofMethod?: "1-induction" | "k-induction";
+    kInductionDepth?: number;
+    durationMs: number;
+    trace?: {
+        params: Record<string, number | boolean>;
+        initial: DecodedSnapshot;
+        steps: TraceStep[];
+    };
+    replay?: ReplayResult;
+    inductiveWitness?: {
+        action: string;
+        actorLabel?: string;
+        args?: Record<string, number | boolean>;
+        params: Record<string, number | boolean>;
+        before: DecodedSnapshot;
+        after: DecodedSnapshot;
+    };
+    repairHint?: string;
+}
+export interface VerifyOptions {
+    maxDepth?: number;
+    kInduction?: number;
+    checkReachability?: boolean;
+    replay?: boolean;
+    emitSmtDir?: string;
+}
+export interface ReachabilityResult {
+    transition: string;
+    reachable: boolean;
+    minSteps?: number;
+}
+export interface FlowVerificationReport {
+    flowName: string;
+    filePath: string;
+    solver: "native-z3" | "wasm-z3";
+    stateCount: number;
+    paramCount: number;
+    derivedCount: number;
+    actorSummary: string[];
+    transitionCount: number;
+    results: InvariantResult[];
+    reachability: ReachabilityResult[];
+    smtFiles?: string[];
+    totalDurationMs: number;
+}
+export interface InvariantDiffEntry {
+    name: string;
+    status: "equivalent" | "strengthened" | "weakened" | "incomparable" | "added" | "removed";
+    baseSource?: string;
+    headSource?: string;
+    weakeningWitness?: {
+        params: Record<string, number | boolean>;
+        snapshot: DecodedSnapshot;
+    };
+}
+export interface FlowDiffReport {
+    flowName: string;
+    baseLabel: string;
+    headLabel: string;
+    entries: InvariantDiffEntry[];
+    durationMs: number;
+}
+export interface StepEvalCase {
+    params: Record<string, number | boolean>;
+    snapshot: DecodedSnapshot;
+    action: string;
+    actorIndex?: number;
+    args?: Record<string, number | boolean>;
+}
+export interface StepEvalResult {
+    enabled: boolean;
+    nextSnapshot?: DecodedSnapshot;
+    invariants: Record<string, boolean>;
+}
+export declare const shutdownZ3: () => Promise<void>;
+export declare function replayTraceAgainstFlow(compiled: any, invName: string, trace: NonNullable<InvariantResult["trace"]>): ReplayResult;
+export declare function verifyFlowSource(source: string, filePath?: string, options?: VerifyOptions): Promise<FlowVerificationReport[]>;
+export declare function verifyFlowFiles(filePaths: string[], options?: VerifyOptions): Promise<FlowVerificationReport[]>;
+export declare function evaluateCasesInZ3(filePath: string, cases: StepEvalCase[]): Promise<StepEvalResult[]>;
+export declare function diffFlowSources(base: {
+    source: string;
+    label: string;
+}, head: {
+    source: string;
+    label: string;
+}): Promise<FlowDiffReport>;
+export declare const diffFlowFiles: (baseFile: string, headFile: string) => Promise<FlowDiffReport>;
+//# sourceMappingURL=verifier.d.ts.map

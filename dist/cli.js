@@ -1,0 +1,245 @@
+#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { discoverFlowFiles, runMcpServer } from "./mcp.js";
+import { diffFlowFiles, diffFlowSources, shutdownZ3, verifyFlowFiles, } from "./verifier.js";
+const c = { r: "\x1b[0m", b: "\x1b[1m", d: "\x1b[2m", g: "\x1b[32m", red: "\x1b[31m", y: "\x1b[33m", cy: "\x1b[36m", m: "\x1b[35m" };
+const fmtObj = (o) => `{ ${Object.entries(o).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ")} }`;
+const fmtSnap = (snap) => {
+    const base = fmtObj(snap.s);
+    if (!snap.actors)
+        return base;
+    return `${base} ${c.d}${Object.entries(snap.actors).map(([g, l]) => `${g}=[${l.map((a, i) => `#${i}:${fmtObj(a)}`).join(", ")}]`).join(" ")}${c.r}`;
+};
+const fmtCall = (action, actor, args) => `${actor ? `[${actor}] ` : ""}${action}(${args ? Object.entries(args).map(([k, v]) => `${k}=${v}`).join(",") : ""})`;
+function printReport(r) {
+    const rel = path.relative(process.cwd(), r.filePath);
+    const meta = [
+        `${r.stateCount} states`, `${r.transitionCount} transitions`,
+        ...(r.paramCount ? [`${r.paramCount} symbolic params`] : []),
+        ...(r.derivedCount ? [`${r.derivedCount} derived`] : []),
+        ...(r.actorSummary.length ? [`actors: ${r.actorSummary.join(", ")}`] : []),
+        r.solver,
+    ];
+    console.log(`\n${c.b}${c.cy}▸ ${r.flowName}${c.r} ${c.d}(${rel} · ${meta.join(" · ")})${c.r}`);
+    for (const res of r.results) {
+        if (res.status === "proven") {
+            const kTag = res.proofMethod === "k-induction" ? ` · ${res.kInductionDepth}-induction` : "";
+            console.log(`  ${c.g}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.d}(∀ params/inputs, ∞ steps${kTag} · ${res.durationMs}ms)${c.r}\n    ${c.d}rule: ${res.source}${c.r}`);
+        }
+        else if (res.status === "violated") {
+            console.log(`  ${c.red}✗ VIOLATED${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${res.durationMs}ms)${c.r}\n    ${c.d}rule: ${res.source}${c.r}`);
+            if (res.trace) {
+                const pTxt = Object.keys(res.trace.params).length ? ` with params ${fmtObj(res.trace.params)}` : "";
+                console.log(`    ${c.red}Counterexample found by Z3${pTxt}:${c.r}\n      0. init → ${fmtSnap(res.trace.initial)}`);
+                res.trace.steps.forEach((st, i) => {
+                    const mark = i === res.trace.steps.length - 1 ? ` ${c.red}← BREAKS ${res.name}${c.r}` : "";
+                    console.log(`      ${i + 1}. ${fmtCall(st.action, st.actorLabel, st.args)} → ${fmtSnap(st.snapshot)}${mark}`);
+                });
+            }
+            if (res.replay?.status === "confirmed")
+                console.log(`    ${c.g}✓ replay confirmed${c.r} ${c.d}(re-executed through real JS runtime; exact match)${c.r}`);
+            else if (res.replay?.status === "mismatch")
+                console.log(`    ${c.red}⚠ TRANSLATOR MISMATCH ${res.replay.reason}${c.r}`);
+        }
+        else {
+            console.log(`  ${c.y}! NOT INDUCTIVE${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${res.durationMs}ms)${c.r}`);
+            if (res.inductiveWitness) {
+                const w = res.inductiveWitness;
+                console.log(`    ${c.d}spurious step: ${fmtCall(w.action, w.actorLabel, w.args)} from ${fmtSnap(w.before)}${c.r}`);
+            }
+        }
+    }
+    const dead = r.reachability.filter((x) => !x.reachable);
+    if (r.reachability.length) {
+        if (dead.length === 0)
+            console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  All ${r.reachability.length} transitions verified reachable from init`);
+        else
+            dead.forEach((d) => console.log(`  ${c.y}⚠ DEAD TRANSITION${c.r}  ${c.b}${d.transition}${c.r} ${c.d}(unreachable from init)${c.r}`));
+    }
+    if (r.smtFiles?.length)
+        console.log(`  ${c.cy}⎙ SMT-LIB2${c.r}  Exported ${r.smtFiles.length} proof obligation(s)`);
+    const proven = r.results.filter((x) => x.status === "proven").length;
+    const ok = proven === r.results.length && dead.length === 0;
+    console.log(`  ${ok ? c.g : c.red}${proven}/${r.results.length} invariants proven${dead.length ? `, ${dead.length} dead transition(s)` : ""}${c.r} ${c.d}(${r.totalDurationMs}ms)${c.r}`);
+}
+function formatVerifyMarkdown(reports) {
+    const lines = ["### `invar-ts` Formal Verification Report", ""];
+    for (const r of reports) {
+        const dead = r.reachability.filter((x) => !x.reachable);
+        const proven = r.results.filter((x) => x.status === "proven").length;
+        const icon = proven === r.results.length && dead.length === 0 ? "✅" : "❌";
+        lines.push(`#### ${icon} ${r.flowName} (\`${path.relative(process.cwd(), r.filePath)}\` · ${r.totalDurationMs}ms · ${r.solver})`);
+        lines.push("| Invariant | Status | Details |", "|---|---|---|");
+        for (const res of r.results) {
+            const badge = res.status === "proven"
+                ? (res.proofMethod === "k-induction" ? `✅ Proven (${res.kInductionDepth}-ind)` : "✅ Proven")
+                : res.status === "violated" ? "❌ Violated" : "⚠️ Not inductive";
+            const detail = res.repairHint ? res.repairHint : `\`${res.source}\``;
+            lines.push(`| \`${res.name}\` | ${badge} | ${detail} |`);
+        }
+        if (dead.length)
+            lines.push("", `> ⚠️ Dead transitions: ${dead.map((d) => `\`${d.transition}\``).join(", ")}`);
+        lines.push("");
+    }
+    return lines.join("\n");
+}
+function printDiff(diff) {
+    console.log(`\n${c.b}${c.m}⇄ Semantic Invariant Diff${c.r} ${c.d}(${diff.baseLabel} → ${diff.headLabel} · ${diff.durationMs}ms)${c.r}`);
+    for (const e of diff.entries) {
+        if (e.status === "equivalent")
+            console.log(`  ${c.g}≡ EQUIVALENT${c.r}    ${c.b}${e.name}${c.r}`);
+        else if (e.status === "strengthened")
+            console.log(`  ${c.cy}↑ STRENGTHENED${c.r}  ${c.b}${e.name}${c.r}\n    ${c.d}base: ${e.baseSource}\n    head: ${e.headSource}${c.r}`);
+        else if (e.status === "added")
+            console.log(`  ${c.g}+ ADDED${c.r}         ${c.b}${e.name}${c.r}\n    ${c.d}rule: ${e.headSource}${c.r}`);
+        else if (e.status === "removed")
+            console.log(`  ${c.red}⚠ REMOVED${c.r}       ${c.b}${e.name}${c.r} ${c.red}(guarantee deleted!)${c.r}\n    ${c.d}was:  ${e.baseSource}${c.r}`);
+        else {
+            console.log(`  ${c.red}${e.status === "weakened" ? "⚠ WEAKENED" : "⚠ INCOMPARABLE"}${c.r}     ${c.b}${e.name}${c.r}\n    ${c.d}base: ${e.baseSource}\n    head: ${e.headSource}${c.r}`);
+            if (e.weakeningWitness) {
+                const pTxt = Object.keys(e.weakeningWitness.params).length ? `params=${fmtObj(e.weakeningWitness.params)} ` : "";
+                console.log(`    ${c.red}State now allowed by head:${c.r} ${pTxt}${fmtSnap(e.weakeningWitness.snapshot)}`);
+            }
+        }
+    }
+}
+function formatDiffMarkdown(diffs) {
+    if (!diffs.length)
+        return "### `invar-ts` Semantic Diff\n\n✅ No previously committed `*.flow.ts` invariants changed.\n";
+    const lines = ["### `invar-ts` Semantic Invariant Diff", ""];
+    for (const d of diffs) {
+        lines.push(`#### \`${d.baseLabel}\` → \`${d.headLabel}\` (${d.durationMs}ms)`);
+        lines.push("| Invariant | Change | Notes |", "|---|---|---|");
+        for (const e of d.entries) {
+            const icon = { equivalent: "✅ Equivalent", strengthened: "⬆️ Strengthened", added: "➕ Added", weakened: "🚨 Weakened", removed: "🚨 Removed", incomparable: "🚨 Incomparable" }[e.status];
+            const note = e.weakeningWitness
+                ? `Allowed by head: \`${fmtObj(e.weakeningWitness.snapshot.s)}\``
+                : e.headSource ? `\`${e.headSource}\`` : `Was: \`${e.baseSource}\``;
+            lines.push(`| \`${e.name}\` | ${icon} | ${note} |`);
+        }
+        lines.push("");
+    }
+    return lines.join("\n");
+}
+function readGit(ref, rel) {
+    try {
+        return execFileSync("git", ["show", `${ref}:${rel.split(path.sep).join("/")}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    }
+    catch {
+        return null;
+    }
+}
+async function runWatch(files, opts) {
+    const runOnce = async (trigger) => {
+        const t0 = performance.now();
+        if (trigger)
+            console.log(`\n${c.d}[${new Date().toLocaleTimeString()}] Changed ${path.relative(process.cwd(), trigger)} — re-verifying...${c.r}`);
+        try {
+            const reports = await verifyFlowFiles(files, opts);
+            reports.forEach(printReport);
+            console.log(`${c.d}Watching ${files.length} flow file(s) (${Math.round(performance.now() - t0)}ms) · Ctrl+C to exit${c.r}`);
+        }
+        catch (err) {
+            console.error(`${c.red}Parse/verify error:${c.r} ${err instanceof Error ? err.message : String(err)}`);
+        }
+    };
+    await runOnce();
+    let timer;
+    const watchers = files.map((f) => fs.watch(f, () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => { void runOnce(f); }, 60);
+    }));
+    const cleanup = async () => { watchers.forEach((w) => w.close()); await shutdownZ3(); process.exit(0); };
+    process.on("SIGINT", () => { void cleanup(); });
+    process.on("SIGTERM", () => { void cleanup(); });
+    await new Promise(() => { });
+}
+async function main() {
+    const raw = process.argv.slice(2);
+    if (!raw.length || raw.includes("--help") || raw.includes("-h")) {
+        console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--no-reachability] [--no-replay] [--emit-smt <dir>] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar mcp\n`);
+        process.exit(0);
+    }
+    let json = false, markdown = false, checkReachability = true, replay = true, maxDepth = 6, kInduction = 3;
+    let emitSmtDir;
+    const pos = [];
+    for (let i = 0; i < raw.length; i++) {
+        const a = raw[i];
+        if (a === "--json")
+            json = true;
+        else if (a === "--markdown")
+            markdown = true;
+        else if (a === "--no-reachability")
+            checkReachability = false;
+        else if (a === "--no-replay")
+            replay = false;
+        else if (a === "--emit-smt")
+            emitSmtDir = path.resolve(process.cwd(), raw[++i]);
+        else if (a === "--max-depth")
+            maxDepth = Number(raw[++i]);
+        else if (a === "--k-induction")
+            kInduction = Number(raw[++i]);
+        else
+            pos.push(a);
+    }
+    const [cmd, ...rest] = pos;
+    if (cmd === "mcp") {
+        await runMcpServer();
+        return;
+    }
+    if (cmd === "diff") {
+        const diffs = [];
+        if (rest.length === 2 && fs.existsSync(path.resolve(rest[0])) && fs.existsSync(path.resolve(rest[1]))) {
+            diffs.push(await diffFlowFiles(path.resolve(rest[0]), path.resolve(rest[1])));
+        }
+        else {
+            const [ref, ...fileArgs] = rest;
+            const files = fileArgs.length ? fileArgs.map((p) => path.resolve(p)) : discoverFlowFiles(process.cwd());
+            for (const f of files) {
+                const rel = path.relative(process.cwd(), f);
+                const base = readGit(ref, rel);
+                if (base !== null)
+                    diffs.push(await diffFlowSources({ source: base, label: `${ref}:${rel}` }, { source: fs.readFileSync(f, "utf8"), label: rel }));
+            }
+        }
+        if (json)
+            console.log(JSON.stringify(diffs, null, 2));
+        else if (markdown)
+            console.log(formatDiffMarkdown(diffs));
+        else if (!diffs.length)
+            console.log(`\n${c.g}✓ No previously committed *.flow.ts files were modified.${c.r}\n`);
+        else {
+            diffs.forEach(printDiff);
+            console.log("");
+        }
+        const unsafe = diffs.some((d) => d.entries.some((e) => e.status === "weakened" || e.status === "removed" || e.status === "incomparable"));
+        await shutdownZ3();
+        process.exit(unsafe ? 1 : 0);
+    }
+    const fileArgs = cmd === "verify" || cmd === "check" || cmd === "watch" ? rest : pos;
+    const files = fileArgs.length ? fileArgs.map((p) => path.resolve(p)) : discoverFlowFiles(process.cwd());
+    if (!files.length) {
+        console.error("No *.flow.ts files found.");
+        process.exit(1);
+    }
+    if (cmd === "watch") {
+        await runWatch(files, { maxDepth, kInduction, checkReachability, replay });
+        return;
+    }
+    const reports = await verifyFlowFiles(files, { maxDepth, kInduction, checkReachability, replay, emitSmtDir });
+    if (json)
+        console.log(JSON.stringify(reports, null, 2));
+    else if (markdown)
+        console.log(formatVerifyMarkdown(reports));
+    else {
+        reports.forEach(printReport);
+        console.log("");
+    }
+    const failed = reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable));
+    await shutdownZ3();
+    process.exit(failed ? 1 : 0);
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+//# sourceMappingURL=cli.js.map

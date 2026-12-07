@@ -152,7 +152,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - uses: MartinPTielemans/invar-ts@v0.2.0
+      - uses: MartinPTielemans/invar-ts@v0.2.1
 ```
 
 Z3 checks logical implication between `main` and your branch:
