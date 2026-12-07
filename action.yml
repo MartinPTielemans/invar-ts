@@ -20,6 +20,10 @@ inputs:
     description: "Install native Z3 on Linux runners for ~2.5ms verification (falls back to WASM otherwise)."
     required: false
     default: "true"
+  k-induction:
+    description: "Maximum k-induction depth for proving non-1-inductive invariants."
+    required: false
+    default: "3"
   github-token:
     description: "GitHub token used to post PR comments."
     required: false
@@ -51,10 +55,11 @@ runs:
         INVAR_CLI: ${{ github.action_path }}/dist/cli.js
         INPUT_FILES: ${{ inputs.files }}
         INPUT_BASE_REF: ${{ inputs.base-ref }}
+        INPUT_K_INDUCTION: ${{ inputs.k-induction }}
         PR_BASE: ${{ github.event.pull_request.base.ref }}
       run: |
         set +e
-        VERIFY_MD=$(node "$INVAR_CLI" verify $INPUT_FILES --markdown 2>&1)
+        VERIFY_MD=$(node "$INVAR_CLI" verify $INPUT_FILES --k-induction "${INPUT_K_INDUCTION:-3}" --markdown 2>&1)
         VERIFY_CODE=$?
         echo "$VERIFY_MD"
 
@@ -62,7 +67,8 @@ runs:
         DIFF_MD=""
         BASE="${INPUT_BASE_REF:-${PR_BASE:+origin/$PR_BASE}}"
         if [ -n "$BASE" ]; then
-          git fetch --no-tags --depth=1 origin "$PR_BASE" >/dev/null 2>&1 || true
+          FETCH_BRANCH="${BASE#origin/}"
+          git fetch --no-tags --depth=1 origin "$FETCH_BRANCH" >/dev/null 2>&1 || true
           DIFF_MD=$(node "$INVAR_CLI" diff "$BASE" $INPUT_FILES --markdown 2>&1)
           DIFF_CODE=$?
           echo "$DIFF_MD"

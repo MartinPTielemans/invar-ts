@@ -24,6 +24,7 @@ export interface ParsedTransition {
 export interface ActionInstance { t: ParsedTransition; actorIndex?: number; label: string; }
 export interface ParsedFlow {
   name: string;
+  exportName?: string;
   filePath: string;
   states: string[];
   params: ParamDef[];
@@ -165,7 +166,13 @@ export function parseFlowsFromSource(sourceText: string, filePath: string): Pars
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "defineFlow" && node.arguments[0]) {
       const arg = unwrap(node.arguments[0]);
-      if (ts.isObjectLiteralExpression(arg)) flows.push(parseFlowObj(arg, filePath, sf));
+      if (ts.isObjectLiteralExpression(arg)) {
+        const exportName =
+          ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)
+            ? node.parent.name.text
+            : undefined;
+        flows.push(parseFlowObj(arg, filePath, sf, exportName));
+      }
     }
     ts.forEachChild(node, visit);
   };
@@ -177,7 +184,7 @@ export function parseFlowsFromFile(filePath: string): ParsedFlow[] {
   return parseFlowsFromSource(fs.readFileSync(filePath, "utf8"), filePath);
 }
 
-function parseFlowObj(obj: ts.ObjectLiteralExpression, filePath: string, sf: ts.SourceFile): ParsedFlow {
+function parseFlowObj(obj: ts.ObjectLiteralExpression, filePath: string, sf: ts.SourceFile, exportName?: string): ParsedFlow {
   const props = objProps(obj);
   const name = props.get("name") ? String(parseLit(props.get("name")!)) : "UnnamedFlow";
   const states = asArr(props.get("states"), `[${name}].states`).elements.map((e) => String(parseLit(e)));
@@ -283,5 +290,5 @@ function parseFlowObj(obj: ts.ObjectLiteralExpression, filePath: string, sf: ts.
     transitions.push({ name: tName, from, to, actorGroup, args, guard, apply, applyActor });
   }
 
-  return { name, filePath, states, params, actors, derived, initialParamName, fields, invariants, transitions };
+  return { name, ...(exportName ? { exportName } : {}), filePath, states, params, actors, derived, initialParamName, fields, invariants, transitions };
 }

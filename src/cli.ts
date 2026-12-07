@@ -2,7 +2,9 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { writeCounterexampleTests, type TestRunner } from "./codegen.js";
 import { discoverFlowFiles, runMcpServer } from "./mcp.js";
+import { formatSetupSummary, readBundledSkill, runSetup, type SetupTarget } from "./setup.js";
 import {
   diffFlowFiles,
   diffFlowSources,
@@ -71,13 +73,23 @@ function printReport(r: FlowVerificationReport) {
   console.log(`  ${ok ? c.g : c.red}${proven}/${r.results.length} invariants proven${dead.length ? `, ${dead.length} dead transition(s)` : ""}${c.r} ${c.d}(${r.totalDurationMs}ms)${c.r}`);
 }
 
+function fmtSnapPlain(snap: DecodedSnapshot): string {
+  const base = fmtObj(snap.s);
+  if (!snap.actors) return base;
+  const actorStr = Object.entries(snap.actors)
+    .map(([g, l]) => `${g}=[${l.map((a, i) => `#${i}:${fmtObj(a)}`).join(", ")}]`)
+    .join(" ");
+  return `${base} ${actorStr}`;
+}
+
 function formatVerifyMarkdown(reports: FlowVerificationReport[]): string {
   const lines = ["### `invar-ts` Formal Verification Report", ""];
   for (const r of reports) {
+    const rel = path.relative(process.cwd(), r.filePath);
     const dead = r.reachability.filter((x) => !x.reachable);
     const proven = r.results.filter((x) => x.status === "proven").length;
     const icon = proven === r.results.length && dead.length === 0 ? "✅" : "❌";
-    lines.push(`#### ${icon} ${r.flowName} (\`${path.relative(process.cwd(), r.filePath)}\` · ${r.totalDurationMs}ms · ${r.solver})`);
+    lines.push(`#### ${icon} ${r.flowName} (\`${rel}\` · ${r.totalDurationMs}ms · ${r.solver})`);
     lines.push("| Invariant | Status | Details |", "|---|---|---|");
     for (const res of r.results) {
       const badge = res.status === "proven"
@@ -85,6 +97,27 @@ function formatVerifyMarkdown(reports: FlowVerificationReport[]): string {
         : res.status === "violated" ? "❌ Violated" : "⚠️ Not inductive";
       const detail = res.repairHint ? res.repairHint : `\`${res.source}\``;
       lines.push(`| \`${res.name}\` | ${badge} | ${detail} |`);
+    }
+    const violatedWithTrace = r.results.filter((x) => x.status === "violated" && x.trace);
+    for (const res of violatedWithTrace) {
+      const trace = res.trace!;
+      const pTxt = Object.keys(trace.params).length ? ` with params \`${fmtObj(trace.params)}\`` : "";
+      lines.push("");
+      lines.push(`<details open><summary><strong>Counterexample for <code>${res.name}</code></strong>${pTxt}</summary>`);
+      lines.push("");
+      lines.push("```text");
+      lines.push(`0. init -> ${fmtSnapPlain(trace.initial)}`);
+      trace.steps.forEach((st, i) => {
+        const mark = i === trace.steps.length - 1 ? ` <- BREAKS ${res.name}` : "";
+        lines.push(`${i + 1}. ${fmtCall(st.action, st.actorLabel, st.args)} -> ${fmtSnapPlain(st.snapshot)}${mark}`);
+      });
+      if (res.replay?.status === "confirmed") {
+        lines.push("✓ replay confirmed (re-executed through real JS runtime; exact match)");
+      }
+      lines.push("```");
+      lines.push("");
+      lines.push(`Export a regression test: \`npx invar-ts verify ${rel} --emit-tests ./tests\``);
+      lines.push("</details>");
     }
     if (dead.length) lines.push("", `> ⚠️ Dead transitions: ${dead.map((d) => `\`${d.transition}\``).join(", ")}`);
     lines.push("");
@@ -118,7 +151,7 @@ function formatDiffMarkdown(diffs: FlowDiffReport[]): string {
     for (const e of d.entries) {
       const icon = { equivalent: "✅ Equivalent", strengthened: "⬆️ Strengthened", added: "➕ Added", weakened: "🚨 Weakened", removed: "🚨 Removed", incomparable: "🚨 Incomparable" }[e.status];
       const note = e.weakeningWitness
-        ? `Allowed by head: \`${fmtObj(e.weakeningWitness.snapshot.s)}\``
+        ? `Allowed by head: \`${Object.keys(e.weakeningWitness.params).length ? `params=${fmtObj(e.weakeningWitness.params)} ` : ""}${fmtSnapPlain(e.weakeningWitness.snapshot)}\``
         : e.headSource ? `\`${e.headSource}\`` : `Was: \`${e.baseSource}\``;
       lines.push(`| \`${e.name}\` | ${icon} | ${note} |`);
     }
@@ -161,12 +194,14 @@ async function runWatch(files: string[], opts: { maxDepth: number; kInduction: n
 async function main() {
   const raw = process.argv.slice(2);
   if (!raw.length || raw.includes("--help") || raw.includes("-h")) {
-    console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--no-reachability] [--no-replay] [--emit-smt <dir>] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar mcp\n`);
+    console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--no-reachability] [--no-replay] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
     process.exit(0);
   }
 
-  let json = false, markdown = false, checkReachability = true, replay = true, maxDepth = 6, kInduction = 3;
+  let json = false, markdown = false, checkReachability = true, replay = true, writeSetup = false, printSkill = false, maxDepth = 6, kInduction = 3;
   let emitSmtDir: string | undefined;
+  let emitTestsDir: string | undefined;
+  let testRunner: TestRunner = "vitest";
   const pos: string[] = [];
   for (let i = 0; i < raw.length; i++) {
     const a = raw[i];
@@ -174,7 +209,18 @@ async function main() {
     else if (a === "--markdown") markdown = true;
     else if (a === "--no-reachability") checkReachability = false;
     else if (a === "--no-replay") replay = false;
+    else if (a === "--write") writeSetup = true;
+    else if (a === "--skill") printSkill = true;
     else if (a === "--emit-smt") emitSmtDir = path.resolve(process.cwd(), raw[++i]);
+    else if (a === "--emit-tests") emitTestsDir = path.resolve(process.cwd(), raw[++i]);
+    else if (a === "--test-runner") {
+      const val = raw[++i];
+      if (val !== "vitest" && val !== "node") {
+        console.error(`Invalid --test-runner "${val}". Expected "vitest" or "node".`);
+        process.exit(1);
+      }
+      testRunner = val;
+    }
     else if (a === "--max-depth") maxDepth = Number(raw[++i]);
     else if (a === "--k-induction") kInduction = Number(raw[++i]);
     else pos.push(a);
@@ -183,6 +229,22 @@ async function main() {
   const [cmd, ...rest] = pos;
   if (cmd === "mcp") {
     await runMcpServer();
+    return;
+  }
+
+  if (cmd === "setup") {
+    if (printSkill) {
+      process.stdout.write(readBundledSkill());
+      return;
+    }
+    const rawTarget = rest[0] ?? "all";
+    if (!["claude", "cursor", "codex", "t3", "all"].includes(rawTarget)) {
+      console.error(`Invalid setup target "${rawTarget}". Expected claude, cursor, codex, t3, or all.`);
+      process.exit(1);
+    }
+    const result = runSetup({ target: rawTarget as SetupTarget, write: writeSetup, cwd: process.cwd() });
+    if (json) console.log(JSON.stringify(result, null, 2));
+    else console.log(`\n${formatSetupSummary(result, process.cwd(), writeSetup)}\n`);
     return;
   }
 
@@ -218,9 +280,17 @@ async function main() {
   }
 
   const reports = await verifyFlowFiles(files, { maxDepth, kInduction, checkReachability, replay, emitSmtDir });
-  if (json) console.log(JSON.stringify(reports, null, 2));
+  const emittedTests = emitTestsDir ? writeCounterexampleTests(reports, emitTestsDir, { runner: testRunner }) : [];
+  if (json) console.log(JSON.stringify(emitTestsDir ? { reports, emittedTests } : reports, null, 2));
   else if (markdown) console.log(formatVerifyMarkdown(reports));
-  else { reports.forEach(printReport); console.log(""); }
+  else {
+    reports.forEach(printReport);
+    if (emittedTests.length > 0) {
+      console.log(`\n  ${c.cy}⎙ TESTS${c.r}  Generated ${emittedTests.length} counterexample test file(s):`);
+      emittedTests.forEach((f) => console.log(`    ${c.d}${path.relative(process.cwd(), f)}${c.r}`));
+    }
+    console.log("");
+  }
 
   const failed = reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable));
   await shutdownZ3();

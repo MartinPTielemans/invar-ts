@@ -15,7 +15,7 @@ Tests sample a few examples. Types check static shapes. Neither catches multi-st
 * **~2 ms end-to-end proofs** — direct TS-AST → SMT-LIB2 compilation over a persistent native `z3 -in` pipe (with automatic `z3-solver` WASM fallback when native Z3 isn't installed).
 * **1-induction + automatic `k`-induction** — proves invariants for *all* symbolic inputs and *unbounded* steps without forcing boilerplate helper invariants, or prints the shortest failing trace.
 * **First-class concurrency & collections (`actors`)** — write each transition once; Z3 interleaves N concurrent workers/sessions and verifies `.some()`, `.every()`, `.filter().length`, `.reduce()`, and indexed slot invariants.
-* **AI-coding & PR guardrails** — automatic **anti-vacuity** (flags dead transitions), **Z3 semantic `invar diff main`** (flags weakened or deleted guarantees), a **built-in MCP server (`invar mcp`)**, and a reusable **GitHub Action**.
+* **AI-coding & PR guardrails** — automatic **anti-vacuity** (flags dead transitions), **Z3 semantic `invar diff main`** (flags weakened or deleted guarantees), **runtime trace conformance (`invar-ts/test`)**, **counterexample test export (`--emit-tests`)**, a **built-in MCP server + bundled agent skill (`invar setup`)**, and a reusable **GitHub Action** with inline counterexample PR comments.
 
 ---
 
@@ -166,8 +166,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - uses: MartinPTielemans/invar-ts@v0.2.2
+      - uses: MartinPTielemans/invar-ts@v0.3.0
 ```
+
+PR comments automatically include full collapsible Z3 counterexample traces (params, actor interleavings, replay confirmation, and regression test commands) whenever an invariant fails or weakens.
 
 Z3 checks logical implication between `main` and your branch:
 * **`≡ EQUIVALENT`** — safe refactor (even if syntax changed)
@@ -176,9 +178,58 @@ Z3 checks logical implication between `main` and your branch:
 
 ---
 
-## Agent-Native MCP Server (`invar mcp`)
+## Closing the Model ↔ Real Code Gap (`invar-ts/test`)
 
-Give coding agents (Claude Code, Cursor, T3 Code, Codex) sub-5 ms formal verification and counterexample repair hints over stdio MCP:
+Verify your `.flow.ts` spec with Z3, then **bind it directly to your real service/DB tests** so production code can never drift from the proven model:
+
+```ts
+import { createConformanceTracker } from "invar-ts/test";
+import { MedusaPaymentLedger } from "./medusa-payment-ledger.flow";
+
+const tracker = createConformanceTracker(MedusaPaymentLedger, {
+  params: { authorizedAmount: 1000 },
+  initialObserved: { status: "authorized", capturedAmount: 0, refundedAmount: 0 },
+});
+
+// Run your real service / DB handler and verify observed state against the proven model:
+const row = await paymentService.capture(paymentId, 400);
+tracker.record("capturePayment", {
+  args: { amount: 400 },
+  observed: { status: row.status, capturedAmount: row.captured_amount },
+});
+
+// Verify rejected actions are also rejected by the spec:
+tracker.expectRejected("capturePayment", { args: { amount: 900 } });
+```
+
+And whenever Z3 finds a bug, export a runnable Vitest or `node:test` regression test for the exact failing interleaving in one command:
+
+```bash
+npx invar-ts verify examples/medusa-concurrent-capture.buggy.flow.ts --emit-tests ./tests
+# or for node:test:
+npx invar-ts verify examples/medusa-concurrent-capture.buggy.flow.ts --emit-tests ./tests --test-runner node
+```
+
+---
+
+## Agent-Native Setup: MCP Server + Bundled Skill (`invar setup`)
+
+Install the `invar-ts` MCP server and bundled `SKILL.md` for Claude Code, Cursor, Codex, or T3 Code in one command:
+
+```bash
+# Preview configs & paths (dry-run)
+npx invar-ts setup
+
+# Install project-local MCP config + SKILL.md (safely merges existing .mcp.json)
+npx invar-ts setup claude --write
+npx invar-ts setup cursor --write
+npx invar-ts setup all --write
+
+# Print the bundled agent SKILL.md
+npx invar-ts setup --skill
+```
+
+Or configure the stdio MCP server manually:
 
 ```json
 {
@@ -194,6 +245,7 @@ Give coding agents (Claude Code, Cursor, T3 Code, Codex) sub-5 ms formal verific
 Tools exposed:
 * `invar_verify` — verify `*.flow.ts` files or inline TypeScript source; returns proven status, shortest traces, replay confirmations, and `repairHint` strings.
 * `invar_diff` — Z3 semantic invariant diff against a git ref (`main`) or inline base/head sources.
+* `invar_generate_test` — generate runnable Vitest / `node:test` counterexample regression tests from any Z3 violation.
 * `invar_list_flows` — discover all flows in a workspace with state/invariant/transition summaries.
 
 ---
@@ -207,6 +259,9 @@ npx invar-ts verify                # alias: npx invar check
 # Live ~2ms verification on every file save
 npx invar-ts watch
 
+# Export runnable regression tests from Z3 counterexamples
+npx invar-ts verify --emit-tests ./tests [--test-runner vitest|node]
+
 # Machine-readable JSON or Markdown output, custom k-induction depth, or SMT-LIB2 export
 npx invar-ts verify src/billing/payment.flow.ts --json
 npx invar-ts verify --k-induction 4 --markdown
@@ -215,6 +270,9 @@ npx invar-ts verify --emit-smt ./smt-proofs
 # Semantic invariant diff against git ref or two files
 npx invar-ts diff main --markdown
 npx invar-ts diff base.flow.ts head.flow.ts
+
+# Install MCP config + bundled agent skill (Claude Code, Cursor, Codex, T3 Code)
+npx invar-ts setup [claude|cursor|codex|t3|all] [--write] [--skill]
 
 # Start stdio MCP server for coding agents
 npx invar-ts mcp

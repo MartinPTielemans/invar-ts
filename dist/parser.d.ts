@@ -78,6 +78,7 @@ export interface ActionInstance {
 }
 export interface ParsedFlow {
     name: string;
+    exportName?: string;
     filePath: string;
     states: string[];
     params: ParamDef[];

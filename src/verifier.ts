@@ -7,6 +7,13 @@ import { createSmtEncoder, parseSmtInt, smtAnd, smtInt, smtLit, smtOr, type SmtS
 import { getSolverBackend, shutdownSolver, type BatchQuery, type SmtSolverBackend } from "./solver.js";
 
 export { parseFlowsFromFile, parseFlowsFromSource, type ParsedFlow } from "./parser.js";
+export {
+  generateCounterexampleTest,
+  writeCounterexampleTests,
+  type GeneratedTestFile,
+  type GenerateTestOptions,
+  type TestRunner,
+} from "./codegen.js";
 
 export interface DecodedSnapshot {
   s: Record<string, string | number | boolean>;
@@ -48,6 +55,7 @@ export interface VerifyOptions {
 export interface ReachabilityResult { transition: string; reachable: boolean; minSteps?: number; }
 export interface FlowVerificationReport {
   flowName: string;
+  exportName?: string;
   filePath: string;
   solver: "native-z3" | "wasm-z3";
   stateCount: number;
@@ -488,7 +496,7 @@ async function verifySingleFlow(
   }
 
   return {
-    flowName: flow.name, filePath: flow.filePath, solver: backend.kind,
+    flowName: flow.name, ...(flow.exportName ? { exportName: flow.exportName } : {}), filePath: flow.filePath, solver: backend.kind,
     stateCount: flow.states.length, paramCount: flow.params.length, derivedCount: flow.derived.length,
     actorSummary: flow.actors.map((a) => `${a.name}×${a.count}`), transitionCount: flow.transitions.length,
     results, reachability, ...(emitSmtDir ? { smtFiles } : {}),

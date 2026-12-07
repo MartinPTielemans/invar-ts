@@ -23,3 +23,18 @@ export {
   type TransitionCtx,
   type TransitionDef,
 } from "./flow.js";
+export {
+  assertTraceConforms,
+  ConformanceError,
+  createConformanceTracker,
+  verifyTrace,
+  type ConformanceFailureKind,
+  type ConformanceFieldDiff,
+  type ConformanceTracker,
+  type ObservedActorState,
+  type ObservedSnapshot,
+  type RecordedConformanceStep,
+  type TraceCheckInput,
+  type TraceCheckResult,
+  type TraceEvent,
+} from "./conformance.js";

@@ -6,6 +6,7 @@ import { parseFlowsFromFile, parseFlowsFromSource } from "./parser.js";
 import { createSmtEncoder, parseSmtInt, smtAnd, smtInt, smtLit, smtOr } from "./smt.js";
 import { getSolverBackend, shutdownSolver } from "./solver.js";
 export { parseFlowsFromFile, parseFlowsFromSource } from "./parser.js";
+export { generateCounterexampleTest, writeCounterexampleTests, } from "./codegen.js";
 export const shutdownZ3 = () => shutdownSolver();
 const slug = (s) => s.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").toLowerCase() || "flow";
 function snapshotsEqual(a, b) {
@@ -368,7 +369,7 @@ async function verifySingleFlow(backend, flow, opts) {
         }
     }
     return {
-        flowName: flow.name, filePath: flow.filePath, solver: backend.kind,
+        flowName: flow.name, ...(flow.exportName ? { exportName: flow.exportName } : {}), filePath: flow.filePath, solver: backend.kind,
         stateCount: flow.states.length, paramCount: flow.params.length, derivedCount: flow.derived.length,
         actorSummary: flow.actors.map((a) => `${a.name}×${a.count}`), transitionCount: flow.transitions.length,
         results, reachability, ...(emitSmtDir ? { smtFiles } : {}),

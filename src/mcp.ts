@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { parseFlowsFromFile } from "./parser.js";
+import { generateCounterexampleTest, writeCounterexampleTests, type TestRunner } from "./codegen.js";
 import { diffFlowFiles, diffFlowSources, shutdownZ3, verifyFlowFiles, verifyFlowSource } from "./verifier.js";
 
 const IGNORE = new Set(["node_modules", ".git", "dist", "build", ".next", ".turbo"]);
@@ -60,6 +61,22 @@ const TOOLS = [
       type: "object",
       properties: {
         cwd: { type: "string", description: "Directory to scan (defaults to process.cwd())." },
+      },
+    },
+  },
+  {
+    name: "invar_generate_test",
+    description:
+      "Verify *.flow.ts file(s) or inline source and generate runnable Vitest or node:test counterexample regression test file(s) for any violated invariant(s). Optionally writes them to outDir.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        files: { type: "array", items: { type: "string" }, description: "Paths to *.flow.ts files." },
+        source: { type: "string", description: "Optional inline TypeScript source containing defineFlow(...)." },
+        runner: { type: "string", enum: ["vitest", "node"], description: "Test runner syntax (default 'vitest')." },
+        outDir: { type: "string", description: "Optional output directory to write *.counterexample.test.ts files into." },
+        maxDepth: { type: "number", description: "Max BMC depth (default 6)." },
+        cwd: { type: "string" },
       },
     },
   },
@@ -130,6 +147,29 @@ async function handleToolCall(name: string, args: Record<string, any> = {}) {
     return { ok: !unsafe, diffs };
   }
 
+  if (name === "invar_generate_test") {
+    const runner: TestRunner = args.runner === "node" ? "node" : "vitest";
+    const opts = {
+      maxDepth: typeof args.maxDepth === "number" ? args.maxDepth : 6,
+      kInduction: 1,
+      checkReachability: false,
+    };
+    const reports = typeof args.source === "string"
+      ? await verifyFlowSource(args.source, path.join(cwd, "<inline>.flow.ts"), { ...opts, replay: false })
+      : await verifyFlowFiles(
+          Array.isArray(args.files) && args.files.length > 0
+            ? args.files.map((f: string) => path.resolve(cwd, f))
+            : discoverFlowFiles(cwd),
+          opts,
+        );
+    const outDir = typeof args.outDir === "string" ? path.resolve(cwd, args.outDir) : undefined;
+    const generated = reports
+      .map((r) => generateCounterexampleTest(r, { runner, testDir: outDir }))
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+    const writtenFiles = outDir ? writeCounterexampleTests(reports, outDir, { runner }) : [];
+    return { ok: true, count: generated.length, writtenFiles, tests: generated };
+  }
+
   throw new Error(`Unknown tool: ${name}`);
 }
 
@@ -152,7 +192,7 @@ export async function runMcpServer(): Promise<void> {
           result: {
             protocolVersion: req.params?.protocolVersion ?? "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "invar-ts", version: "0.2.4" },
+            serverInfo: { name: "invar-ts", version: "0.3.0" },
           },
         });
       } else if (req.method === "ping") {

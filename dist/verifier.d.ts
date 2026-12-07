@@ -1,4 +1,5 @@
 export { parseFlowsFromFile, parseFlowsFromSource, type ParsedFlow } from "./parser.js";
+export { generateCounterexampleTest, writeCounterexampleTests, type GeneratedTestFile, type GenerateTestOptions, type TestRunner, } from "./codegen.js";
 export interface DecodedSnapshot {
     s: Record<string, string | number | boolean>;
     actors?: Record<string, Record<string, string | number | boolean>[]>;
@@ -50,6 +51,7 @@ export interface ReachabilityResult {
 }
 export interface FlowVerificationReport {
     flowName: string;
+    exportName?: string;
     filePath: string;
     solver: "native-z3" | "wasm-z3";
     stateCount: number;
