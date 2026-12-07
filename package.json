@@ -35,7 +35,7 @@
     "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
-    "verify:examples": "node dist/cli.js verify examples/quits-settlement.flow.ts examples/applico-checkout.fixed.flow.ts"
+    "verify:examples": "node dist/cli.js verify examples/medusa-payment-ledger.flow.ts examples/medusa-concurrent-capture.fixed.flow.ts examples/bullmq-job-lease.flow.ts"
   },
   "keywords": [
     "typescript",

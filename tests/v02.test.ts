@@ -144,7 +144,7 @@ describe("invar-ts v0.2: k-induction, bounded collections, and MCP server", () =
 
       const verified = await rpc(4, "tools/call", {
         name: "invar_verify",
-        arguments: { files: ["examples/quits-settlement.flow.ts"] },
+        arguments: { files: ["examples/medusa-payment-ledger.flow.ts"] },
       });
       const verPayload = JSON.parse(verified.result.content[0].text);
       assert.equal(verPayload.ok, true);

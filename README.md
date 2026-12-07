@@ -2,74 +2,73 @@
 
 **Compile-time formal invariants, multi-actor flow proofs, MCP server, and semantic PR guardrails for TypeScript.**
 
-Write critical app flows (billing ledgers, Stripe checkouts, permissions, sync engines) **once** in pure TypeScript. Run that exact code in production—and mathematically prove its invariants across **every possible input, timeline, and concurrent actor** using Z3 in **~2.5 ms**.
+Write critical app flows (payment ledgers, concurrent row locks, job leases, permissions, sync engines) **once** in pure TypeScript. Run that exact code in production—and mathematically prove its invariants across **every possible input, timeline, and concurrent actor** using Z3 in **~2 ms**.
 
 ---
 
 ## Why
 
-Tests sample a few examples. Types check static shapes. Neither catches multi-step ledger math mistakes or multi-tab race conditions—especially in AI-coded repositories.
+Tests sample a few examples. Types check static shapes. Neither catches multi-step ledger math mistakes or concurrent read-check-write races—especially in AI-coded repositories.
 
 `invar-ts` gives you:
 * **Single source of truth** — one runnable `defineFlow(...)` object (no separate TLA+/Alloy specs to drift out of sync).
-* **~2.5 ms end-to-end proofs** — direct TS-AST → SMT-LIB2 compilation over a persistent native `z3 -in` pipe (with automatic `z3-solver` WASM fallback when native Z3 isn't installed).
+* **~2 ms end-to-end proofs** — direct TS-AST → SMT-LIB2 compilation over a persistent native `z3 -in` pipe (with automatic `z3-solver` WASM fallback when native Z3 isn't installed).
 * **1-induction + automatic `k`-induction** — proves invariants for *all* symbolic inputs and *unbounded* steps without forcing boilerplate helper invariants, or prints the shortest failing trace.
-* **First-class concurrency & collections (`actors`)** — write each transition once; Z3 interleaves N concurrent tabs/webhooks and verifies `.some()`, `.every()`, `.filter().length`, `.reduce()`, and indexed slot invariants.
+* **First-class concurrency & collections (`actors`)** — write each transition once; Z3 interleaves N concurrent workers/sessions and verifies `.some()`, `.every()`, `.filter().length`, `.reduce()`, and indexed slot invariants.
 * **AI-coding & PR guardrails** — automatic **anti-vacuity** (flags dead transitions), **Z3 semantic `invar diff main`** (flags weakened or deleted guarantees), a **built-in MCP server (`invar mcp`)**, and a reusable **GitHub Action**.
 
 ---
 
-## Quick Example
+## Quick Example (Medusa Payment Ledger)
+
+Modeled after [Medusa's Payment Module](https://github.com/medusajs/medusa) (`capturePayment`, `refundPayment`, `cancelPayment`):
 
 ```ts
 import { defineFlow } from "invar-ts";
 
-export const LedgerFlow = defineFlow({
-  name: "Settlement Ledger",
-  states: ["sent", "paid", "credited"] as const,
+export const MedusaPaymentLedger = defineFlow({
+  name: "Medusa · Payment Ledger",
+  states: ["authorized", "captured", "canceled"] as const,
   params: {
-    invoiceTotal: { min: 1 },
-    receiptGross: { min: 1 },
+    authorizedAmount: { min: 1 },
   },
   initial: () => ({
-    status: "sent" as "sent" | "paid" | "credited",
-    amountPaid: 0,
-    amountCredited: 0,
-    receiptAllocated: 0,
-    receiptRefunded: 0,
-    receiptReversed: false as boolean,
+    status: "authorized" as "authorized" | "captured" | "canceled",
+    capturedAmount: 0,
+    refundedAmount: 0,
   }),
   derived: {
-    available: ({ s, p }) =>
-      s.receiptReversed ? 0 : p.receiptGross - s.receiptAllocated - s.receiptRefunded,
-    balanceDue: ({ s, p }) =>
-      Math.max(Math.max(p.invoiceTotal - s.amountCredited, 0) - s.amountPaid, 0),
+    remainingToCapture: ({ s, p }) =>
+      s.status === "canceled" ? 0 : p.authorizedAmount - s.capturedAmount,
+    refundable: ({ s }) => s.capturedAmount - s.refundedAmount,
   },
   invariants: {
-    receiptConservation: ({ s, p }) =>
-      s.receiptAllocated + s.receiptRefunded <= p.receiptGross,
-    availableNeverNegative: ({ d }) => d.available >= 0,
-    creditWithinInvoiceTotal: ({ s, p }) => s.amountCredited <= p.invoiceTotal,
+    capturedWithinAuthorized: ({ s, p }) => s.capturedAmount <= p.authorizedAmount,
+    refundedWithinCaptured: ({ s }) => s.refundedAmount <= s.capturedAmount,
+    remainingNeverNegative: ({ d }) => d.remainingToCapture >= 0,
+    refundableNeverNegative: ({ d }) => d.refundable >= 0,
+    canceledNeverCaptured: ({ s }) =>
+      s.status !== "canceled" || (s.capturedAmount === 0 && s.refundedAmount === 0),
   },
   transitions: (t) => ({
-    allocateReceipt: t.on({
-      from: ["sent", "paid"],
+    capturePayment: t.on({
+      from: ["authorized"],
       args: { amount: "int" },
-      guard: ({ s, d, args }) =>
-        !s.receiptReversed &&
-        args.amount > 0 &&
-        args.amount <= d.available &&
-        args.amount <= d.balanceDue,
+      guard: ({ d, args }) => args.amount > 0 && args.amount <= d.remainingToCapture,
       apply: ({ s, p, args }) => {
-        const nextPaid = s.amountPaid + args.amount;
-        const payable = Math.max(p.invoiceTotal - s.amountCredited, 0);
+        const nextCaptured = s.capturedAmount + args.amount;
         return {
           ...s,
-          receiptAllocated: s.receiptAllocated + args.amount,
-          amountPaid: nextPaid,
-          status: payable > 0 && nextPaid >= payable ? "paid" : s.status,
+          capturedAmount: nextCaptured,
+          status: nextCaptured >= p.authorizedAmount ? "captured" : "authorized",
         };
       },
+    }),
+    refundPayment: t.on({
+      from: ["authorized", "captured"],
+      args: { amount: "int" },
+      guard: ({ d, args }) => args.amount > 0 && args.amount <= d.refundable,
+      apply: ({ s, args }) => ({ ...s, refundedAmount: s.refundedAmount + args.amount }),
     }),
   }),
 });
@@ -78,26 +77,26 @@ export const LedgerFlow = defineFlow({
 Run it directly in production:
 
 ```ts
-let inst = LedgerFlow.init({ invoiceTotal: 49900, receiptGross: 60000 });
-inst = LedgerFlow.step(inst, "allocateReceipt", { args: { amount: 49900 } });
+let inst = MedusaPaymentLedger.init({ authorizedAmount: 49900 });
+inst = MedusaPaymentLedger.step(inst, "capturePayment", { args: { amount: 49900 } });
 ```
 
 Prove it in CI or live on save:
 
 ```bash
-npx invar verify          # or: npx invar check
-npx invar watch           # live ~2.5ms re-verification on every file save
+npx invar-ts verify          # or: npx invar check
+npx invar-ts watch           # live ~2ms re-verification on every file save
 ```
 
 ```text
-▸ Quits · Settlement Ledger (examples/quits-settlement.flow.ts · 3 states · 5 transitions · 2 symbolic params · 3 derived · native-z3)
-  ✓ PROVEN  receiptConservation (∀ params/inputs, ∞ steps · 1ms)
-  ✓ PROVEN  availableNeverNegative (∀ params/inputs, ∞ steps · 1ms)
-  ✓ PROVEN  reversedReceiptEmpty (∀ params/inputs, ∞ steps · 1ms)
-  ✓ PROVEN  creditWithinInvoiceTotal (∀ params/inputs, ∞ steps · 1ms)
-  ✓ PROVEN  receiptAllocatedSubsetOfPaid (∀ params/inputs, ∞ steps · 1ms)
-  ✓ PROVEN  nonNegativeLedger (∀ params/inputs, ∞ steps · 1ms)
-  ✓ ANTI-VACUITY  All 5 transitions verified reachable from init
+▸ Medusa · Payment Ledger (examples/medusa-payment-ledger.flow.ts · 3 states · 3 transitions · 1 symbolic params · 2 derived · native-z3)
+  ✓ PROVEN  capturedWithinAuthorized (∀ params/inputs, ∞ steps · 1ms)
+  ✓ PROVEN  refundedWithinCaptured (∀ params/inputs, ∞ steps · 1ms)
+  ✓ PROVEN  remainingNeverNegative (∀ params/inputs, ∞ steps · 1ms)
+  ✓ PROVEN  refundableNeverNegative (∀ params/inputs, ∞ steps · 1ms)
+  ✓ PROVEN  canceledNeverCaptured (∀ params/inputs, ∞ steps · 1ms)
+  ✓ PROVEN  nonNegativeAmounts (∀ params/inputs, ∞ steps · 1ms)
+  ✓ ANTI-VACUITY  All 3 transitions verified reachable from init
   6/6 invariants proven (2ms)
 ```
 
@@ -105,31 +104,46 @@ npx invar watch           # live ~2.5ms re-verification on every file save
 
 ## Benchmarks (Warm End-to-End: TS Parse + Z3 Proofs + Anti-Vacuity)
 
-| Flow | Solver | Time |
-|---|---|---:|
-| Quits Settlement Ledger (6 invariants, 5 transitions, 2 symbolic params, 3 derived) | native Z3 | **2.5 ms** |
-| Applico Multi-Tab Checkout (2 concurrent actors, 6 transitions) | native Z3 | **2.8 ms** |
-| Semantic PR Invariant Diff (`invar diff`) | native Z3 | **1.6 ms** |
+| Example Flow | Modeled From | Solver | Time |
+|---|---|---|---:|
+| Payment Capture & Refund Ledger (6 invariants, 3 transitions, 2 derived) | `medusajs/medusa` | native Z3 | **1.9 ms** |
+| Concurrent Capture `FOR UPDATE` Row Lock (2 actors, 4 invariants) | `medusajs/medusa` | native Z3 | **1.7 ms** |
+| Semantic PR Invariant Diff (`invar diff`) | `medusajs/medusa` | native Z3 | **2.3 ms** |
+| Worker Job Lease & Lock Tokens (2 actors, automatic `3-induction`) | `taskforcesh/bullmq` | native Z3 | **45.8 ms** |
 
 Install native Z3 (`brew install z3` / `apt-get install z3`) for sub-3 ms runs; `invar-ts` falls back automatically to bundled `z3-solver` WASM (`INVAR_SOLVER=wasm`) when native Z3 is absent.
 
 ---
 
-## Catching Real Multi-Tab Races
+## Catching Real Concurrent Races
 
-Declare `actors: { session: { count: 2, initial: ... } }` and write each transition once. When a per-user lock is missing (e.g. two checkout tabs racing before a Stripe webhook lands), `invar verify` prints the exact interleaving and confirms it via JS runtime replay:
+Declare `actors: { worker: { count: 2, initial: ... } }` and write each transition once. Without Medusa's `SELECT ... FOR UPDATE` row lock, two concurrent captures read a stale total and over-capture the payment—`invar-ts` prints the exact 4-step interleaving and confirms it via JS runtime replay:
 
 ```text
-▸ Applico · Checkout (Multi-Tab Race) (2 states · 6 transitions · actors: session×2 · native-z3)
-  ✗ VIOLATED  atMostOneLiveStripeSub (12ms)
-    Counterexample found by Z3:
-      1. [session#1] createSetup()
-      2. [session#0] createSetup()
-      3. [session#1] startProcessing()
-      4. [session#1] stripeCreateSub()  → stripeLiveSubs=1
-      5. [session#0] startProcessing()
-      6. [session#0] stripeCreateSub()  → stripeLiveSubs=2 ← BREAKS atMostOneLiveStripeSub
+▸ Medusa · Concurrent Capture (No Row Lock) (1 states · 2 transitions · 1 symbolic params · actors: worker×2 · native-z3)
+  ✗ VIOLATED  capturedWithinAuthorized (17ms)
+    rule: s.capturedAmount <= p.authorizedAmount
+    Counterexample found by Z3 with params { authorizedAmount=1 }:
+      1. [worker#1] readCapturedTotal(amount=1) → capturedAmount=0
+      2. [worker#0] readCapturedTotal(amount=1) → capturedAmount=0
+      3. [worker#0] commitCapture()             → capturedAmount=1
+      4. [worker#1] commitCapture()             → capturedAmount=2 ← BREAKS capturedWithinAuthorized
     ✓ replay confirmed (re-executed through real JS runtime; exact match)
+```
+
+With the `FOR UPDATE` guard ([examples/medusa-concurrent-capture.fixed.flow.ts](examples/medusa-concurrent-capture.fixed.flow.ts)), Z3 proves `capturedWithinAuthorized` for all positive amounts and unbounded interleavings in **1.7 ms**.
+
+And for protocols whose invariants aren't 1-inductive—like monotonic lock tokens in [examples/bullmq-job-lease.flow.ts](examples/bullmq-job-lease.flow.ts)—`invar-ts` automatically closes the proof via **`k`-induction**:
+
+```text
+▸ BullMQ · Worker Job Lease (examples/bullmq-job-lease.flow.ts · 4 states · 4 transitions · actors: worker×2 · native-z3)
+  ✓ PROVEN  completedAtMostOnce (∀ params/inputs, ∞ steps · 1ms)
+  ✓ PROVEN  attemptsWithinLimit (∀ params/inputs, ∞ steps · 1ms)
+  ✓ PROVEN  atMostOneValidLeaseHolder (∀ params/inputs, ∞ steps · 3-induction · 40ms)
+  ✓ PROVEN  completedHasExactCount (∀ params/inputs, ∞ steps · 1ms)
+  ✓ PROVEN  nonNegativeCounters (∀ params/inputs, ∞ steps · 1ms)
+  ✓ ANTI-VACUITY  All 4 transitions verified reachable from init
+  5/5 invariants proven (46ms)
 ```
 
 ---
@@ -151,8 +165,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-      - uses: MartinPTielemans/invar-ts@v0.2.1
+          node-version: 24
+      - uses: MartinPTielemans/invar-ts@v0.2.2
 ```
 
 Z3 checks logical implication between `main` and your branch:
@@ -188,22 +202,22 @@ Tools exposed:
 
 ```bash
 # Auto-discover and verify all **/*.flow.ts files
-npx invar verify                # alias: npx invar check
+npx invar-ts verify                # alias: npx invar check
 
-# Live ~2.5ms verification on every file save
-npx invar watch
+# Live ~2ms verification on every file save
+npx invar-ts watch
 
 # Machine-readable JSON or Markdown output, custom k-induction depth, or SMT-LIB2 export
-npx invar verify src/billing/checkout.flow.ts --json
-npx invar verify --k-induction 4 --markdown
-npx invar verify --emit-smt ./smt-proofs
+npx invar-ts verify src/billing/payment.flow.ts --json
+npx invar-ts verify --k-induction 4 --markdown
+npx invar-ts verify --emit-smt ./smt-proofs
 
 # Semantic invariant diff against git ref or two files
-npx invar diff main --markdown
-npx invar diff base.flow.ts head.flow.ts
+npx invar-ts diff main --markdown
+npx invar-ts diff base.flow.ts head.flow.ts
 
 # Start stdio MCP server for coding agents
-npx invar mcp
+npx invar-ts mcp
 ```
 
 ## Trusting the Verifier

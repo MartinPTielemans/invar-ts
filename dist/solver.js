@@ -174,7 +174,7 @@ class WasmZ3Backend {
                     const model = solver.model();
                     const values = new Map();
                     for (const decl of model.decls()) {
-                        const v = model.getConstInterp(decl);
+                        const v = model.get(decl);
                         if (v)
                             values.set(decl.name().toString(), v.toString());
                     }

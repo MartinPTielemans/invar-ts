@@ -2,8 +2,8 @@ import { after, describe, it } from "node:test";
 import * as assert from "node:assert/strict";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
-import { QuitsSettlementFlow } from "../examples/quits-settlement.flow.ts";
-import { ApplicoCheckoutFixed } from "../examples/applico-checkout.fixed.flow.ts";
+import { MedusaPaymentLedger } from "../examples/medusa-payment-ledger.flow.ts";
+import { MedusaConcurrentCaptureFixed } from "../examples/medusa-concurrent-capture.fixed.flow.ts";
 import { diffFlowSources, shutdownZ3, verifyFlowFiles } from "invar-ts/verifier";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -12,63 +12,73 @@ after(async () => {
 });
 
 describe("invar-ts runtime", () => {
-  it("executes QuitsSettlementFlow with derived fields and strict args", () => {
-    let inst = QuitsSettlementFlow.init({ invoiceTotal: 49900, receiptGross: 60000 });
-    assert.equal(QuitsSettlementFlow.derive(inst).available, 60000);
-    assert.equal(QuitsSettlementFlow.derive(inst).balanceDue, 49900);
+  it("executes MedusaPaymentLedger with derived fields and strict args", () => {
+    let inst = MedusaPaymentLedger.init({ authorizedAmount: 49900 });
+    assert.equal(MedusaPaymentLedger.derive(inst).remainingToCapture, 49900);
+    assert.equal(MedusaPaymentLedger.derive(inst).refundable, 0);
 
-    inst = QuitsSettlementFlow.step(inst, "allocateReceipt", { args: { amount: 49900 } });
-    assert.equal(inst.s.status, "paid");
-    assert.equal(QuitsSettlementFlow.derive(inst).available, 10100);
-    assert.equal(QuitsSettlementFlow.derive(inst).balanceDue, 0);
+    inst = MedusaPaymentLedger.step(inst, "capturePayment", { args: { amount: 49900 } });
+    assert.equal(inst.s.status, "captured");
+    assert.equal(MedusaPaymentLedger.derive(inst).remainingToCapture, 0);
+    assert.equal(MedusaPaymentLedger.derive(inst).refundable, 49900);
 
-    inst = QuitsSettlementFlow.step(inst, "refundReceipt", { args: { amount: 10100 } });
-    assert.equal(QuitsSettlementFlow.derive(inst).available, 0);
-    assert.equal(QuitsSettlementFlow.can(inst, "refundReceipt", { args: { amount: 1 } }), false);
-    assert.throws(() => QuitsSettlementFlow.step(inst, "refundReceipt", { args: { amount: 1 } }));
+    inst = MedusaPaymentLedger.step(inst, "refundPayment", { args: { amount: 49900 } });
+    assert.equal(MedusaPaymentLedger.derive(inst).refundable, 0);
+    assert.equal(MedusaPaymentLedger.can(inst, "refundPayment", { args: { amount: 1 } }), false);
+    assert.throws(() => MedusaPaymentLedger.step(inst, "refundPayment", { args: { amount: 1 } }));
   });
 
   it("enforces param bounds on init()", () => {
-    assert.throws(() => QuitsSettlementFlow.init({ invoiceTotal: 0, receiptGross: 100 }));
+    assert.throws(() => MedusaPaymentLedger.init({ authorizedAmount: 0 }));
   });
 
-  it("executes multi-actor ApplicoCheckoutFixed and blocks concurrent tab#1", () => {
-    let inst = ApplicoCheckoutFixed.init();
-    inst = ApplicoCheckoutFixed.step(inst, "createSetup", { actorIndex: 0 });
-    inst = ApplicoCheckoutFixed.step(inst, "createSetup", { actorIndex: 1 });
-    inst = ApplicoCheckoutFixed.step(inst, "startProcessing", { actorIndex: 0 });
-    assert.equal(ApplicoCheckoutFixed.can(inst, "startProcessing", { actorIndex: 1 }), false);
+  it("executes multi-actor MedusaConcurrentCaptureFixed and serializes worker#1", () => {
+    let inst = MedusaConcurrentCaptureFixed.init({ authorizedAmount: 1000 });
+    inst = MedusaConcurrentCaptureFixed.step(inst, "lockAndValidateCapture", { actorIndex: 0, args: { amount: 600 } });
+    assert.equal(
+      MedusaConcurrentCaptureFixed.can(inst, "lockAndValidateCapture", { actorIndex: 1, args: { amount: 600 } }),
+      false,
+    );
 
-    inst = ApplicoCheckoutFixed.step(inst, "stripeCreateSub", { actorIndex: 0 });
-    inst = ApplicoCheckoutFixed.step(inst, "completeSucceeded", { actorIndex: 0 });
-    assert.equal(inst.s.stripeLiveSubs, 1);
-    assert.equal(inst.actors.session[0].stage, 3);
-    assert.equal(inst.actors.session[1].stage, 1);
+    inst = MedusaConcurrentCaptureFixed.step(inst, "commitCaptureAndUnlock", { actorIndex: 0 });
+    assert.equal(inst.s.capturedAmount, 600);
+    assert.equal(
+      MedusaConcurrentCaptureFixed.can(inst, "lockAndValidateCapture", { actorIndex: 1, args: { amount: 600 } }),
+      false,
+    );
+    assert.equal(
+      MedusaConcurrentCaptureFixed.can(inst, "lockAndValidateCapture", { actorIndex: 1, args: { amount: 400 } }),
+      true,
+    );
   });
 });
 
 describe("invar-ts Z3 verifier", () => {
-  it("proves Quits settlement ledger across all symbolic params with zero dead transitions", async () => {
-    const [report] = await verifyFlowFiles([
-      path.join(root, "examples/quits-settlement.flow.ts"),
+  it("proves Medusa payment ledger and BullMQ job lease across all symbolic params with zero dead transitions", async () => {
+    const [medusa, bullmq] = await verifyFlowFiles([
+      path.join(root, "examples/medusa-payment-ledger.flow.ts"),
+      path.join(root, "examples/bullmq-job-lease.flow.ts"),
     ]);
-    assert.equal(report.paramCount, 2);
-    assert.equal(report.derivedCount, 3);
-    assert.ok(report.results.every((r) => r.status === "proven"));
-    assert.ok(report.reachability.every((r) => r.reachable));
+    assert.equal(medusa.paramCount, 1);
+    assert.equal(medusa.derivedCount, 2);
+    assert.ok(medusa.results.every((r) => r.status === "proven"));
+    assert.ok(medusa.reachability.every((r) => r.reachable));
+
+    assert.ok(bullmq.results.every((r) => r.status === "proven"));
+    assert.ok(bullmq.reachability.every((r) => r.reachable));
   });
 
-  it("catches multi-tab double-subscription race in Applico buggy flow and proves the fix", async () => {
+  it("catches concurrent over-capture race in Medusa buggy flow and proves the FOR UPDATE fix", async () => {
     const [buggy, fixed] = await verifyFlowFiles([
-      path.join(root, "examples/applico-checkout.buggy.flow.ts"),
-      path.join(root, "examples/applico-checkout.fixed.flow.ts"),
+      path.join(root, "examples/medusa-concurrent-capture.buggy.flow.ts"),
+      path.join(root, "examples/medusa-concurrent-capture.fixed.flow.ts"),
     ]);
 
-    const violated = buggy.results.find((r) => r.name === "atMostOneLiveStripeSub");
+    const violated = buggy.results.find((r) => r.name === "capturedWithinAuthorized");
     assert.equal(violated?.status, "violated");
     assert.ok(violated?.trace && violated.trace.steps.length >= 2);
     const lastState = violated!.trace!.steps.at(-1)!.snapshot.s;
-    assert.equal(lastState.stripeLiveSubs, 2);
+    assert.ok(Number(lastState.capturedAmount) > Number(violated!.trace!.params.authorizedAmount));
 
     assert.ok(fixed.results.every((r) => r.status === "proven"));
     assert.ok(fixed.reachability.every((r) => r.reachable));
@@ -132,7 +142,7 @@ describe("invar-ts Z3 verifier", () => {
         path.join(root, "dist/cli.js"),
         "verify",
         "--json",
-        path.join(root, "examples/quits-settlement.flow.ts"),
+        path.join(root, "examples/medusa-payment-ledger.flow.ts"),
       ],
       { encoding: "utf8" },
     );

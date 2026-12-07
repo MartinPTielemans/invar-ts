@@ -181,7 +181,7 @@ class WasmZ3Backend implements SmtSolverBackend {
           const model = solver.model();
           const values = new Map<string, string>();
           for (const decl of model.decls()) {
-            const v = model.getConstInterp(decl);
+            const v = model.get(decl);
             if (v) values.set(decl.name().toString(), v.toString());
           }
           results.push({ status, values });
