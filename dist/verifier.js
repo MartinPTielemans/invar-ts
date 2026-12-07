@@ -108,7 +108,7 @@ function buildUnrolledSystem(enc, depth, prefix, allowStutter, includeInit = tru
     }
     return { pNames, snaps, decls, asserts, actNames, argGrid, valVars };
 }
-export async function verifyFlowSource(source, filePath = "<inline>.flow.ts", options = {}) {
+export async function verifyFlowSourceWithBackend(source, backend, filePath = "<inline>.flow.ts", options = {}) {
     const maxDepth = options.maxDepth ?? 6;
     const kInduction = options.kInduction ?? 3;
     const checkReachability = options.checkReachability ?? true;
@@ -116,12 +116,14 @@ export async function verifyFlowSource(source, filePath = "<inline>.flow.ts", op
     const emitSmtDir = options.emitSmtDir;
     if (emitSmtDir)
         fs.mkdirSync(emitSmtDir, { recursive: true });
-    const backend = getSolverBackend();
     const reports = [];
     for (const flow of parseFlowsFromSource(source, filePath)) {
         reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir }));
     }
     return reports;
+}
+export async function verifyFlowSource(source, filePath = "<inline>.flow.ts", options = {}) {
+    return verifyFlowSourceWithBackend(source, getSolverBackend(), filePath, options);
 }
 export async function verifyFlowFiles(filePaths, options = {}) {
     const maxDepth = options.maxDepth ?? 6;

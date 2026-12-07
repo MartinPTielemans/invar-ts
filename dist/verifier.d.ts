@@ -1,3 +1,4 @@
+import { type SmtSolverBackend } from "./solver.js";
 export { parseFlowsFromFile, parseFlowsFromSource, type ParsedFlow } from "./parser.js";
 export { generateCounterexampleTest, writeCounterexampleTests, type GeneratedTestFile, type GenerateTestOptions, type TestRunner, } from "./codegen.js";
 export interface DecodedSnapshot {
@@ -95,6 +96,7 @@ export interface StepEvalResult {
 }
 export declare const shutdownZ3: () => Promise<void>;
 export declare function replayTraceAgainstFlow(compiled: any, invName: string, trace: NonNullable<InvariantResult["trace"]>): ReplayResult;
+export declare function verifyFlowSourceWithBackend(source: string, backend: SmtSolverBackend, filePath?: string, options?: VerifyOptions): Promise<FlowVerificationReport[]>;
 export declare function verifyFlowSource(source: string, filePath?: string, options?: VerifyOptions): Promise<FlowVerificationReport[]>;
 export declare function verifyFlowFiles(filePaths: string[], options?: VerifyOptions): Promise<FlowVerificationReport[]>;
 export declare function evaluateCasesInZ3(filePath: string, cases: StepEvalCase[]): Promise<StepEvalResult[]>;
