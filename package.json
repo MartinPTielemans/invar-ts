@@ -1,0 +1,52 @@
+{
+  "name": "invar-ts",
+  "version": "0.1.0",
+  "description": "Compile-time formal invariants, multi-actor flow proofs, and semantic PR guardrails for TypeScript.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./verifier": {
+      "types": "./dist/verifier.d.ts",
+      "import": "./dist/verifier.js"
+    }
+  },
+  "bin": {
+    "invar": "./dist/cli.js",
+    "invar-ts": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "verify:examples": "node dist/cli.js verify examples/quits-settlement.flow.ts examples/applico-checkout.fixed.flow.ts"
+  },
+  "keywords": [
+    "typescript",
+    "formal-verification",
+    "invariants",
+    "z3",
+    "smt",
+    "state-machine",
+    "model-checking",
+    "ai-guardrails"
+  ],
+  "dependencies": {
+    "typescript": "^5.8.2",
+    "z3-solver": "^4.14.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
