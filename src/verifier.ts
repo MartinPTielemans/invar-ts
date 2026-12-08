@@ -1525,6 +1525,7 @@ async function verifySingleFlow(
           return expr;
         };
         let fkFullCount = 0;
+        let boolFkCount = 0;
         let enumFkCount = 0;
         for (const rA of flow.records) {
           const rowsPreA = pre.records[rA.name];
@@ -1533,9 +1534,18 @@ async function verifySingleFlow(
           const aInts = rA.fields.filter((f) => f.kind === "int").slice(0, 3);
           const aEnums = rA.fields.filter((f) => f.kind === "enum").slice(0, 3);
           const aEqFields = rA.fields.filter((f) => f.kind === "int" || f.kind === "enum").slice(0, 5);
-          // Sentinel FK non-negativity guarded by row enum: records.A.every((r) => r.eA !== symA || r.fk >= 0)
+          // Sentinel FK non-negativity guarded by row bool or row enum: records.A.every((r) => !r.b || r.fk >= 0) / (r.eA !== symA || r.fk >= 0)
           for (const fk of aInts) {
             if (fk.initialLiteral !== -1) continue;
+            for (const b1 of aBools) {
+              if (boolFkCount >= 48) break;
+              pushCand({
+                label: `records.${rA.name}.every((r) => !r.${b1.name} || r.${fk.name} >= 0)`,
+                preExpr: smtAnd(rowsPreA.map((row) => `(=> ${row[b1.name]} (>= ${row[fk.name]} 0))`)),
+                postExpr: smtAnd(rowsPostA.map((row) => `(=> ${row[b1.name]} (>= ${row[fk.name]} 0))`)),
+              });
+              boolFkCount++;
+            }
             for (const eA of aEnums) {
               const initSymA = typeof eA.initialLiteral === "string" ? eA.initialLiteral : undefined;
               for (const symA of (eA.enumValues ?? []).slice(0, 5)) {
@@ -1576,9 +1586,20 @@ async function verifySingleFlow(
                 }
               }
               if (rA === rB) continue;
+              // Unconditional / sentinel-guarded & bool-guarded cross-table FK liveness (dedicated budget so xA===xB cannot starve it)
+              for (const b2 of bBools) {
+                if (boolFkCount < 48) {
+                  pushCand({
+                    label: `records.${rA.name}.every((r) => r.${fk.name} < 0 || records.${rB.name}[r.${fk.name}].${b2.name})`,
+                    preExpr: smtAnd(rowsPreA.map((row) => `(=> (>= ${row[fk.name]} 0) ${fkLookup(row[fk.name], rowsPreB, b2.name)})`)),
+                    postExpr: smtAnd(rowsPostA.map((row) => `(=> (>= ${row[fk.name]} 0) ${fkLookup(row[fk.name], rowsPostB, b2.name)})`)),
+                  });
+                  boolFkCount++;
+                }
+              }
               for (const b1 of aBools) {
                 for (const b2 of bBools) {
-                  if (fkFullCount >= 24) break;
+                  if (boolFkCount >= 48) break;
                   pushCand({
                     label: `records.${rA.name}.every((r) => !r.${b1.name} || records.${rB.name}[r.${fk.name}].${b2.name})`,
                     preExpr: smtAnd(rowsPreA.map((row) => `(=> ${row[b1.name]} ${fkLookup(row[fk.name], rowsPreB, b2.name)})`)),
@@ -1589,7 +1610,7 @@ async function verifySingleFlow(
                     preExpr: smtAnd(rowsPreA.map((row) => `(=> ${row[b1.name]} (not ${fkLookup(row[fk.name], rowsPreB, b2.name)}))`)),
                     postExpr: smtAnd(rowsPostA.map((row) => `(=> ${row[b1.name]} (not ${fkLookup(row[fk.name], rowsPostB, b2.name)}))`)),
                   });
-                  fkFullCount += 2;
+                  boolFkCount += 2;
                 }
               }
               // Enum-guarded cross-table FK liveness: records.A.every((r) => r.eA !== symA || (!)?records.B[r.fk].b2)
@@ -1720,6 +1741,22 @@ async function verifySingleFlow(
                   postExpr: `(=> (and ${b1.postVar} (= ${post.s[sf.name]} (- 1))) ${b2.postVar})`,
                 });
                 sentinelLockCount++;
+              }
+            }
+          }
+          // Bool-guarded scalar integer orderings on global state: !s.b || s.a <= s.b (e.g., multi-credential epoch checks)
+          let boolIntFullCount = 0;
+          const sInts6 = ints.filter((x) => x.owner === "s").slice(0, 6);
+          for (const fl of sBools6) {
+            for (const a of sInts6) {
+              for (const b of sInts6) {
+                if (a === b || boolIntFullCount >= 96) continue;
+                pushCand({
+                  label: `!${fl.label} || ${a.label} <= ${b.label}`,
+                  preExpr: `(=> ${fl.preVar} (<= ${a.preVar} ${b.preVar}))`,
+                  postExpr: `(=> ${fl.postVar} (<= ${a.postVar} ${b.postVar}))`,
+                });
+                boolIntFullCount++;
               }
             }
           }
@@ -2696,23 +2733,32 @@ async function verifySingleFlow(
           }
         }
 
-        // Family 6: Bool-guarded integer comparisons (!fl || a < b, !fl || a <= b, fl || a < b)
+        // Family 6: Bool-guarded integer comparisons (!fl || a <= b, !fl || a < b, fl || a < b)
+        // Prioritize <= (weaker / more often inductive) across all bools before strict < so multi-credential epoch models don't starve later bools.
         famCount = 0;
+        for (const fl of bools) {
+          if (fl.rawVal !== "true") continue;
+          for (const a of ints) {
+            const av = parseSmtInt(a.rawVal ?? "0");
+            for (const b of ints) {
+              if (a === b || famCount >= 64) continue;
+              const bv = parseSmtInt(b.rawVal ?? "0");
+              if (av > bv) {
+                pushCand({ label: `!${fl.label} || ${a.label} <= ${b.label}`, preExpr: `(=> ${fl.preVar} (<= ${a.preVar} ${b.preVar}))`, postExpr: `(=> ${fl.postVar} (<= ${a.postVar} ${b.postVar}))` });
+                famCount++;
+              }
+            }
+          }
+        }
         for (const fl of bools) {
           for (const a of ints) {
             const av = parseSmtInt(a.rawVal ?? "0");
             for (const b of ints) {
-              if (a === b || famCount >= 32) continue;
+              if (a === b || famCount >= 96) continue;
               const bv = parseSmtInt(b.rawVal ?? "0");
-              if (fl.rawVal === "true") {
-                if (av >= bv) {
-                  pushCand({ label: `!${fl.label} || ${a.label} < ${b.label}`, preExpr: `(=> ${fl.preVar} (< ${a.preVar} ${b.preVar}))`, postExpr: `(=> ${fl.postVar} (< ${a.postVar} ${b.postVar}))` });
-                  famCount++;
-                }
-                if (av > bv && famCount < 32) {
-                  pushCand({ label: `!${fl.label} || ${a.label} <= ${b.label}`, preExpr: `(=> ${fl.preVar} (<= ${a.preVar} ${b.preVar}))`, postExpr: `(=> ${fl.postVar} (<= ${a.postVar} ${b.postVar}))` });
-                  famCount++;
-                }
+              if (fl.rawVal === "true" && av >= bv) {
+                pushCand({ label: `!${fl.label} || ${a.label} < ${b.label}`, preExpr: `(=> ${fl.preVar} (< ${a.preVar} ${b.preVar}))`, postExpr: `(=> ${fl.postVar} (< ${a.postVar} ${b.postVar}))` });
+                famCount++;
               } else if (fl.rawVal === "false" && av >= bv) {
                 pushCand({ label: `${fl.label} || ${a.label} < ${b.label}`, preExpr: `(=> (not ${fl.preVar}) (< ${a.preVar} ${b.preVar}))`, postExpr: `(=> (not ${fl.postVar}) (< ${a.postVar} ${b.postVar}))` });
                 famCount++;

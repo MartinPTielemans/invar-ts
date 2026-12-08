@@ -2598,4 +2598,139 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       `expected per-symbol actor enum -> global bool auto-lemma, got ${JSON.stringify(repSent.results[0].autoLemmas)}`,
     );
   });
+
+  test("v0.5.24: unstarved cross-table FK bool liveness & multi-credential bool-guarded scalar ordering Houdini synthesis", async () => {
+    // 1. Multi-table cross-table FK bool liveness must not be starved by xA === xB candidates
+    const multiTableFkSrc = `
+      import { defineFlow } from "invar-ts";
+      export const MultiTableFkBoolFlow = defineFlow({
+        name: "MultiTableFkBoolFlow",
+        states: ["active"] as const,
+        records: {
+          objects: { count: 3, initial: (i) => ({ exists: i === 0, ownerWs: i === 0 ? -1 : i === 1 ? 0 : 1 }) },
+          data: { count: 2, initial: (i) => ({ exists: i === 0, filename: i === 0 ? 0 : -1 }) },
+          blobs: { count: 3, initial: (i) => ({ ws: i === 0 || i === 2 ? 1 : 0, live: i === 0, dataIdx: i === 0 ? 0 : -1 }) },
+        },
+        initial: () => ({}),
+        invariants: {
+          victimBlobsResolvable: ({ records }) =>
+            records.blobs.every(
+              (b) =>
+                !(b.live && b.ws === 1) ||
+                (b.dataIdx >= 0 &&
+                  records.data[b.dataIdx].exists &&
+                  records.data[b.dataIdx].filename >= 0 &&
+                  records.objects[records.data[b.dataIdx].filename].exists),
+            ),
+        },
+        transitions: (t) => ({
+          uploadObj: t.on({
+            from: "active",
+            args: { k: { type: "int", min: 1, max: 2 } },
+            guard: ({ records, args }) => !records.objects[args.k].exists,
+            applyRecords: {
+              objects: { at: ({ args }) => args.k, update: ({ record }) => ({ ...record, exists: true }) },
+            },
+          }),
+          createData: t.on({
+            from: "active",
+            args: { ws: { type: "int", min: 0, max: 1 }, k: { type: "index", record: "objects" }, slot: { type: "index", record: "blobs" } },
+            guard: ({ records, args }) =>
+              records.objects[args.k].exists &&
+              records.objects[args.k].ownerWs === args.ws &&
+              records.blobs[args.slot].ws === args.ws,
+            applyRecords: {
+              objects: {
+                at: ({ args }) => args.k,
+                update: ({ record, records, args }) =>
+                  records.data[1].exists && records.data[1].filename !== args.k ? { ...record, exists: false } : record,
+              },
+              data: {
+                at: () => 1,
+                update: ({ record, args }) => (record.exists ? record : { exists: true, filename: args.k }),
+              },
+              blobs: {
+                at: ({ args }) => args.slot,
+                update: ({ record }) => ({ ...record, live: true, dataIdx: 1 }),
+              },
+            },
+          }),
+        }),
+      });
+    `;
+    const [repFk] = await verifyFlowSource(multiTableFkSrc, "multi-table-fk-bool.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repFk.results[0].status, "proven");
+    assert.ok(
+      repFk.results[0].autoLemmas?.some((l) => l.includes("records.data.every") && l.includes("records.objects[r.filename].exists")),
+      `expected cross-table FK bool auto-lemma, got ${JSON.stringify(repFk.results[0].autoLemmas)}`,
+    );
+
+    // 2. Multi-credential delete-epoch lifecycle: 4 bools x 5 ints must not starve later bool-guarded <= lemmas
+    const multiCredSrc = `
+      import { defineFlow } from "invar-ts";
+      export const MultiCredEpochFlow = defineFlow({
+        name: "MultiCredEpochFlow",
+        states: ["active"] as const,
+        initial: () => ({
+          deleteEpoch: 0,
+          hasApp: true,
+          appEpoch: 0,
+          hasOAuth: true,
+          oauthEpoch: 0,
+          hasDevice: true,
+          deviceEpoch: 0,
+          staleUse: false,
+        }),
+        invariants: {
+          noStaleUse: ({ s }) => !s.staleUse,
+        },
+        transitions: (t) => ({
+          mint: t.on({
+            from: "active",
+            apply: ({ s }) => ({
+              ...s,
+              hasApp: true,
+              appEpoch: s.deleteEpoch,
+              hasOAuth: true,
+              oauthEpoch: s.deleteEpoch,
+              hasDevice: true,
+              deviceEpoch: s.deleteEpoch,
+            }),
+          }),
+          deleteAccount: t.on({
+            from: "active",
+            guard: ({ s }) => s.deleteEpoch < 4,
+            apply: ({ s }) => ({
+              ...s,
+              deleteEpoch: s.deleteEpoch + 1,
+              hasApp: false,
+              hasOAuth: false,
+              hasDevice: false,
+            }),
+          }),
+          useApp: t.on({
+            from: "active",
+            guard: ({ s }) => s.hasApp,
+            apply: ({ s }) => ({ ...s, staleUse: s.staleUse || s.appEpoch < s.deleteEpoch }),
+          }),
+          useOAuth: t.on({
+            from: "active",
+            guard: ({ s }) => s.hasOAuth,
+            apply: ({ s }) => ({ ...s, staleUse: s.staleUse || s.oauthEpoch < s.deleteEpoch }),
+          }),
+          useDevice: t.on({
+            from: "active",
+            guard: ({ s }) => s.hasDevice,
+            apply: ({ s }) => ({ ...s, staleUse: s.staleUse || s.deviceEpoch < s.deleteEpoch }),
+          }),
+        }),
+      });
+    `;
+    const [repCred] = await verifyFlowSource(multiCredSrc, "multi-cred-epoch.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repCred.results[0].status, "proven");
+    assert.ok(
+      repCred.results[0].autoLemmas?.some((l) => l.includes("s.deleteEpoch <=")),
+      `expected bool-guarded epoch <= auto-lemma, got ${JSON.stringify(repCred.results[0].autoLemmas)}`,
+    );
+  });
 });
