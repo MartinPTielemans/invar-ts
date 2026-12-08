@@ -933,12 +933,12 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
     );
     assert.equal(rep1.results[1].status, "proven");
 
-    // Transitive disabledByExclude: excluding verify makes claim unreachable -> disabledByExclude: true (not dead)
+    // Transitive unreachableDueToExclude: excluding verify makes claim unreachable -> unreachableDueToExclude: true (not dead)
     const [repExcl] = await verifyFlowSource(helperAndBoolParamSrc, "helper-boolparam.flow.ts", {
       replay: false, excludeTransitions: ["verify"],
     });
     assert.equal(repExcl.reachability.find((r) => r.transition === "verify")?.disabledByExclude, true);
-    assert.equal(repExcl.reachability.find((r) => r.transition === "claim")?.disabledByExclude, true);
+    assert.equal(repExcl.reachability.find((r) => r.transition === "claim")?.unreachableDueToExclude, true);
 
     // 2. 3-literal cross-table FK enum-pair synthesis: !r.live || r.role !== "admin" || records.users[r.inviter].role !== "member"
     const fkEnumSrc = `
@@ -993,5 +993,76 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
     const [fkRep] = await verifyFlowSource(fkEnumSrc, "fk-enum-rank.flow.ts", { replay: false, kInduction: 1 });
     assert.equal(fkRep.results[0].status, "proven");
     assert.equal(fkRep.results[0].proofMethod, "houdini-synthesis");
+  });
+
+  test("v0.5.10: cross-table FK int-eq & FK bool+enum synthesis and helpers accepting global state s", async () => {
+    const src = `
+      import { defineFlow } from "invar-ts";
+      type Role = "none" | "viewer" | "editor";
+      const isClean = (st: { leaked: boolean; wrote: boolean }) => !st.leaked && !st.wrote;
+      export const FkTokenSocketFlow = defineFlow({
+        name: "FkTokenSocketFlow",
+        states: ["active"] as const,
+        records: {
+          tokens: { count: 2, initial: () => ({ minted: false, docId: 0, readOnly: true }) },
+          sockets: { count: 1, initial: () => ({ open: false, tok: 0, docId: 0, role: "none" as Role }) },
+        },
+        initial: () => ({ status: "active" as const, leaked: false, wrote: false }),
+        invariants: {
+          cleanState: ({ s }) => isClean(s),
+        },
+        transitions: (t) => ({
+          mint: t.on({
+            from: ["active"],
+            args: { tid: { type: "index", record: "tokens" }, docId: { type: "int", min: 0, max: 1 }, ro: { type: "bool" } },
+            guard: ({ records, args }) => !records.tokens[args.tid].minted,
+            apply: ({ s }) => ({ ...s }),
+            applyRecords: { tokens: { at: ({ args }) => args.tid, update: ({ args }) => ({ minted: true, docId: args.docId, readOnly: args.ro }) } },
+          }),
+          openSock: t.on({
+            from: ["active"],
+            args: { tid: { type: "index", record: "tokens" }, docId: { type: "int", min: 0, max: 1 } },
+            guard: ({ records, args }) =>
+              !records.sockets[0].open && records.tokens[args.tid].minted && records.tokens[args.tid].docId === args.docId,
+            apply: ({ s }) => ({ ...s }),
+            applyRecords: {
+              sockets: {
+                at: () => 0,
+                update: ({ records, args }) => ({
+                  open: true,
+                  tok: args.tid,
+                  docId: args.docId,
+                  role: (records.tokens[args.tid].readOnly ? "viewer" : "editor") as Role,
+                }),
+              },
+            },
+          }),
+          readOrWrite: t.on({
+            from: ["active"],
+            guard: ({ records }) => records.sockets[0].open,
+            apply: ({ s, records }) => {
+              const k = records.sockets[0];
+              const tok = records.tokens[k.tok];
+              return {
+                ...s,
+                leaked: s.leaked || tok.docId !== k.docId,
+                wrote: s.wrote || (tok.readOnly && k.role === "editor"),
+              };
+            },
+          }),
+        }),
+      });
+    `;
+    const [rep] = await verifyFlowSource(src, "fk-token-socket.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(rep.results[0].status, "proven");
+    assert.equal(rep.results[0].proofMethod, "houdini-synthesis");
+    assert.ok(
+      rep.results[0].autoLemmas?.some((l) => l.includes("records.tokens[r.tok].docId === r.docId")),
+      `expected FK int-eq auto-lemma, got ${JSON.stringify(rep.results[0].autoLemmas)}`,
+    );
+    assert.ok(
+      rep.results[0].autoLemmas?.some((l) => l.includes("records.tokens[r.tok].readOnly") && l.includes("editor")),
+      `expected FK bool+enum auto-lemma, got ${JSON.stringify(rep.results[0].autoLemmas)}`,
+    );
   });
 });

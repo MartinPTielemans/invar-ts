@@ -136,7 +136,7 @@ export function createSmtEncoder(flow: ParsedFlow) {
       if (!p) throw new Error(`Unknown param "${k}" in --assume (available: ${flow.params.map((x) => x.name).join(", ") || "none"})`);
       if (p.kind === "bool") {
         const b = typeof rawVal === "boolean" ? rawVal : rawVal === "true" ? true : rawVal === "false" ? false : undefined;
-        if (b === undefined) throw new Error(`Invalid bool value "${rawVal}" for --assume ${k}`);
+        if (b === undefined) throw new Error(`Invalid bool value "${rawVal}" for --assume ${k} (expected true or false)`);
         out.push(`(= ${pNames[k]} ${smtBool(b)})`);
       } else if (p.kind === "enum") {
         const s = String(rawVal);
@@ -378,6 +378,10 @@ export function createSmtEncoder(flow: ParsedFlow) {
             }
           }
           if (ts.isIdentifier(argExpr)) {
+            if (argExpr.text === env.bindings.s) {
+              callActorLocals[pName] = env.snap.s;
+              continue;
+            }
             if (argExpr.text === env.bindings.record && env.currentRecord) {
               callActorLocals[pName] = env.currentRecord;
               continue;

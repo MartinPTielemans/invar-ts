@@ -67,6 +67,7 @@ export interface ReachabilityResult {
   minSteps?: number;
   disabledByAssume?: boolean;
   disabledByExclude?: boolean;
+  unreachableDueToExclude?: boolean;
 }
 export interface FlowVerificationReport {
   flowName: string;
@@ -1174,21 +1175,23 @@ async function verifySingleFlow(
           const rowsPostA = post.records[rA.name];
           const aBools = rA.fields.filter((f) => f.kind === "bool");
           const aInts = rA.fields.filter((f) => f.kind === "int");
+          const aEnums = rA.fields.filter((f) => f.kind === "enum");
           for (const rB of flow.records) {
             if (rA === rB || rB.count === 0) continue;
             const rowsPreB = pre.records[rB.name];
             const rowsPostB = post.records[rB.name];
             const bBools = rB.fields.filter((f) => f.kind === "bool");
+            const bInts = rB.fields.filter((f) => f.kind === "int");
             const bEnums = rB.fields.filter((f) => f.kind === "enum");
             for (const fk of aInts) {
               for (const b1 of aBools) {
                 for (const row of rowsPreA) {
-                  if (fkWitnessCount >= 32) break;
+                  if (fkWitnessCount >= 56) break;
                   if (witnessVals.get(row[b1.name]) !== "true") continue;
                   const j = parseSmtInt(witnessVals.get(row[fk.name]) ?? "-1");
                   if (j < 0 || j >= rB.count) continue;
                   for (const b2 of bBools) {
-                    if (fkWitnessCount >= 32) break;
+                    if (fkWitnessCount >= 56) break;
                     const bv = witnessVals.get(rowsPreB[j][b2.name]);
                     if (bv === "false") {
                       pushCand({
@@ -1197,6 +1200,19 @@ async function verifySingleFlow(
                         postExpr: smtAnd(rowsPostA.map((rw) => `(=> ${rw[b1.name]} ${fkLookupW(rw[fk.name], rowsPostB, b2.name)})`)),
                       });
                       fkWitnessCount++;
+                      for (const e1 of aEnums) {
+                        if (fkWitnessCount >= 56) break;
+                        const e1Idx = parseSmtInt(witnessVals.get(row[e1.name]) ?? "-1");
+                        const sym1 = e1Idx >= 0 ? enc.symbolTable[e1Idx] : undefined;
+                        if (sym1 !== undefined) {
+                          pushCand({
+                            label: `records.${rA.name}.every((r) => !r.${b1.name} || records.${rB.name}[r.${fk.name}].${b2.name} || r.${e1.name} !== ${JSON.stringify(sym1)})`,
+                            preExpr: smtAnd(rowsPreA.map((rw) => `(=> (and ${rw[b1.name]} (not ${fkLookupW(rw[fk.name], rowsPreB, b2.name)})) (not (= ${rw[e1.name]} ${smtInt(e1Idx)})))`)),
+                            postExpr: smtAnd(rowsPostA.map((rw) => `(=> (and ${rw[b1.name]} (not ${fkLookupW(rw[fk.name], rowsPostB, b2.name)})) (not (= ${rw[e1.name]} ${smtInt(e1Idx)})))`)),
+                          });
+                          fkWitnessCount++;
+                        }
+                      }
                     } else if (bv === "true") {
                       pushCand({
                         label: `records.${rA.name}.every((r) => !r.${b1.name} || !records.${rB.name}[r.${fk.name}].${b2.name})`,
@@ -1204,11 +1220,40 @@ async function verifySingleFlow(
                         postExpr: smtAnd(rowsPostA.map((rw) => `(=> ${rw[b1.name]} (not ${fkLookupW(rw[fk.name], rowsPostB, b2.name)}))`)),
                       });
                       fkWitnessCount++;
+                      for (const e1 of aEnums) {
+                        if (fkWitnessCount >= 56) break;
+                        const e1Idx = parseSmtInt(witnessVals.get(row[e1.name]) ?? "-1");
+                        const sym1 = e1Idx >= 0 ? enc.symbolTable[e1Idx] : undefined;
+                        if (sym1 !== undefined) {
+                          pushCand({
+                            label: `records.${rA.name}.every((r) => !r.${b1.name} || !records.${rB.name}[r.${fk.name}].${b2.name} || r.${e1.name} !== ${JSON.stringify(sym1)})`,
+                            preExpr: smtAnd(rowsPreA.map((rw) => `(=> (and ${rw[b1.name]} ${fkLookupW(rw[fk.name], rowsPreB, b2.name)}) (not (= ${rw[e1.name]} ${smtInt(e1Idx)})))`)),
+                            postExpr: smtAnd(rowsPostA.map((rw) => `(=> (and ${rw[b1.name]} ${fkLookupW(rw[fk.name], rowsPostB, b2.name)}) (not (= ${rw[e1.name]} ${smtInt(e1Idx)})))`)),
+                          });
+                          fkWitnessCount++;
+                        }
+                      }
                     }
                   }
-                  const aEnums = rA.fields.filter((f) => f.kind === "enum");
+                  // Cross-table FK int equality: !r.b1 || records.B[r.fk].x === r.y
+                  for (const xA of aInts) {
+                    if (xA === fk || fkWitnessCount >= 56) continue;
+                    const xAv = parseSmtInt(witnessVals.get(row[xA.name]) ?? "0");
+                    for (const xB of bInts) {
+                      if (fkWitnessCount >= 56) break;
+                      const xBv = parseSmtInt(witnessVals.get(rowsPreB[j][xB.name]) ?? "0");
+                      if (xAv !== xBv) {
+                        pushCand({
+                          label: `records.${rA.name}.every((r) => !r.${b1.name} || records.${rB.name}[r.${fk.name}].${xB.name} === r.${xA.name})`,
+                          preExpr: smtAnd(rowsPreA.map((rw) => `(=> ${rw[b1.name]} (= ${fkLookupW(rw[fk.name], rowsPreB, xB.name)} ${rw[xA.name]}))`)),
+                          postExpr: smtAnd(rowsPostA.map((rw) => `(=> ${rw[b1.name]} (= ${fkLookupW(rw[fk.name], rowsPostB, xB.name)} ${rw[xA.name]}))`)),
+                        });
+                        fkWitnessCount++;
+                      }
+                    }
+                  }
                   for (const e2 of bEnums) {
-                    if (fkWitnessCount >= 44) break;
+                    if (fkWitnessCount >= 56) break;
                     const eIdx = parseSmtInt(witnessVals.get(rowsPreB[j][e2.name]) ?? "-1");
                     const sym = eIdx >= 0 ? enc.symbolTable[eIdx] : undefined;
                     if (sym !== undefined) {
@@ -1220,7 +1265,7 @@ async function verifySingleFlow(
                       fkWitnessCount++;
                       // 3-literal cross-table FK enum guard: !r.b1 || r.e1 !== sym1 || records.B[r.fk].e2 !== sym2
                       for (const e1 of aEnums) {
-                        if (fkWitnessCount >= 44) break;
+                        if (fkWitnessCount >= 56) break;
                         const e1Idx = parseSmtInt(witnessVals.get(row[e1.name]) ?? "-1");
                         const sym1 = e1Idx >= 0 ? enc.symbolTable[e1Idx] : undefined;
                         if (sym1 !== undefined) {
@@ -1935,7 +1980,7 @@ async function verifySingleFlow(
         const uRes = await backend.runBatch(uPreamble, uQueries);
         remainingUnreached.forEach((tIdx, i) => {
           if (uRes[i].status === "sat") {
-            reachability[tIdx] = { transition: flow.transitions[tIdx].name, reachable: false, disabledByExclude: true };
+            reachability[tIdx] = { transition: flow.transitions[tIdx].name, reachable: false, unreachableDueToExclude: true };
           }
         });
       }

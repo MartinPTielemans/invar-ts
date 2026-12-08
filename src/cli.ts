@@ -136,18 +136,20 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6, kIn
     }
   }
 
-  const dead = r.reachability.filter((x) => !x.reachable && !x.disabledByAssume && !x.disabledByExclude);
+  const dead = r.reachability.filter((x) => !x.reachable && !x.disabledByAssume && !x.disabledByExclude && !x.unreachableDueToExclude);
   const disabledByAssume = r.reachability.filter((x) => !x.reachable && x.disabledByAssume);
   const disabledByExclude = r.reachability.filter((x) => !x.reachable && x.disabledByExclude);
+  const unreachDueToExcl = r.reachability.filter((x) => !x.reachable && x.unreachableDueToExclude);
   if (r.reachability.length) {
-    if (dead.length === 0 && disabledByAssume.length === 0 && disabledByExclude.length === 0) {
+    if (dead.length === 0 && disabledByAssume.length === 0 && disabledByExclude.length === 0 && unreachDueToExcl.length === 0) {
       console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  All ${r.reachability.length} transitions verified reachable from init`);
     } else {
       const notes: string[] = [];
       if (disabledByAssume.length > 0) notes.push(`${disabledByAssume.length} disabled by --assume: ${disabledByAssume.map((d) => d.transition).join(", ")}`);
       if (disabledByExclude.length > 0) notes.push(`${disabledByExclude.length} excluded: ${disabledByExclude.map((d) => d.transition).join(", ")}`);
+      if (unreachDueToExcl.length > 0) notes.push(`${unreachDueToExcl.length} unreachable due to exclusions: ${unreachDueToExcl.map((d) => d.transition).join(", ")}`);
       if (notes.length > 0) {
-        const activeReachable = r.reachability.length - dead.length - disabledByAssume.length - disabledByExclude.length;
+        const activeReachable = r.reachability.length - dead.length - disabledByAssume.length - disabledByExclude.length - unreachDueToExcl.length;
         console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  ${activeReachable}/${r.reachability.length} reachable (${notes.join("; ")})`);
       }
       dead.forEach((d) => console.log(`  ${c.y}⚠ DEAD TRANSITION${c.r}  ${c.b}${d.transition}${c.r} ${c.d}(not reached within --max-depth ${maxDepth}; raise --max-depth if deeper)${c.r}`));
@@ -422,7 +424,7 @@ async function main() {
     console.log("");
   }
 
-  const failed = reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable && !x.disabledByAssume && !x.disabledByExclude));
+  const failed = reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable && !x.disabledByAssume && !x.disabledByExclude && !x.unreachableDueToExclude));
   await shutdownZ3();
   process.exit(failed ? 1 : 0);
 }
