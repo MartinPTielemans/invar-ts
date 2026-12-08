@@ -402,6 +402,100 @@ async function tryLoadFlow(filePath: string, flowName: string): Promise<any | nu
 }
 
 /** Shared unrolled-trajectory builder used by BMC counterexamples, k-induction, and Z3 reachability. */
+interface ParsedExcludes {
+  whole: Set<string>;
+  argFilters: Map<string, Array<{ argName: string; smtVal: string }>>;
+  labels: string[];
+}
+
+function parseExcludes(
+  flow: ParsedFlow,
+  enc: ReturnType<typeof createSmtEncoder>,
+  excludeTransitions?: string[],
+): ParsedExcludes {
+  const whole = new Set<string>();
+  const argFilters = new Map<string, Array<{ argName: string; smtVal: string }>>();
+  const labels: string[] = [];
+  const transByName = new Map(flow.transitions.map((t) => [t.name, t]));
+  const avail = flow.transitions.map((t) => t.name).join(", ");
+
+  for (const rawSpec of excludeTransitions ?? []) {
+    const spec = rawSpec.trim();
+    if (!spec) continue;
+    const m = spec.match(/^([A-Za-z_$][A-Za-z0-9_$]*)(?:\[([A-Za-z_$][A-Za-z0-9_$]*)=([^\]]+)\])?$/);
+    if (!m) {
+      throw new Error(`Invalid --exclude "${spec}". Expected transition name or transition[arg=value].`);
+    }
+    const [, tName, argName, rawVal] = m;
+    const t = transByName.get(tName);
+    if (!t) {
+      throw new Error(`Unknown transition "${tName}" in --exclude for "${flow.name}" (available: ${avail}).`);
+    }
+    if (argName === undefined) {
+      if (!whole.has(tName)) {
+        whole.add(tName);
+        labels.push(tName);
+      }
+      continue;
+    }
+    const arg = t.args.find((a) => a.name === argName);
+    if (!arg) {
+      throw new Error(
+        `Unknown arg "${argName}" on transition "${tName}" in --exclude (available: ${t.args.map((a) => a.name).join(", ") || "none"}).`,
+      );
+    }
+    let parsedVal: string | number | boolean;
+    if (arg.kind === "bool") {
+      if (rawVal !== "true" && rawVal !== "false") {
+        throw new Error(`Invalid bool value "${rawVal}" for --exclude ${spec} (expected true or false).`);
+      }
+      parsedVal = rawVal === "true";
+    } else if (arg.kind === "enum") {
+      const cleanVal = rawVal.replace(/^["']|["']$/g, "");
+      if (arg.enumValues && !arg.enumValues.includes(cleanVal)) {
+        throw new Error(`Invalid enum value "${cleanVal}" for --exclude ${spec} (allowed: ${arg.enumValues.join(", ")}).`);
+      }
+      parsedVal = cleanVal;
+    } else {
+      const n = Number(rawVal);
+      if (!Number.isInteger(n)) {
+        throw new Error(`Invalid integer value "${rawVal}" for --exclude ${spec}.`);
+      }
+      if (arg.kind === "index") {
+        const rec = flow.records.find((r) => r.name === arg.record);
+        if (rec && (n < 0 || n >= rec.count)) {
+          throw new Error(`Out-of-range index ${n} for --exclude ${spec} (valid: 0..${rec.count - 1}).`);
+        }
+      } else {
+        if (arg.min !== undefined && n < arg.min) throw new Error(`Out-of-range value ${n} for --exclude ${spec} (min is ${arg.min}).`);
+        if (arg.max !== undefined && n > arg.max) throw new Error(`Out-of-range value ${n} for --exclude ${spec} (max is ${arg.max}).`);
+      }
+      parsedVal = n;
+    }
+    const list = argFilters.get(tName) ?? [];
+    list.push({ argName, smtVal: enc.encodeValue(arg.kind, parsedVal) });
+    argFilters.set(tName, list);
+    labels.push(spec);
+  }
+  return { whole, argFilters, labels };
+}
+
+function transitionExprWithExclude(
+  enc: ReturnType<typeof createSmtEncoder>,
+  inst: ReturnType<typeof createSmtEncoder>["actionInstances"][number],
+  pre: SmtSnapshotNames,
+  aN: Record<string, string>,
+  pNames: Record<string, string>,
+  post: SmtSnapshotNames,
+  excludes?: ParsedExcludes,
+): string {
+  if (excludes?.whole.has(inst.t.name)) return "false";
+  const base = enc.transitionExpr(inst, pre, aN, pNames, post);
+  const filters = excludes?.argFilters.get(inst.t.name);
+  if (!filters || filters.length === 0) return base;
+  return smtAnd([base, ...filters.map((f) => `(not (= ${aN[f.argName]} ${f.smtVal}))`)]);
+}
+
 function buildUnrolledSystem(
   enc: ReturnType<typeof createSmtEncoder>,
   depth: number,
@@ -409,7 +503,7 @@ function buildUnrolledSystem(
   allowStutter: boolean,
   includeInit = true,
   assume?: Record<string, string | number | boolean>,
-  excludeSet?: Set<string>,
+  excludes?: ParsedExcludes,
 ) {
   const numActions = enc.actionInstances.length;
   const pNames = enc.paramNames(prefix);
@@ -443,7 +537,7 @@ function buildUnrolledSystem(
       stepArgs.push(aN);
       decls.push(...enc.argDecls(inst.t, aN));
       valVars.push(...Object.values(aN));
-      const tExpr = excludeSet?.has(inst.t.name) ? "false" : enc.transitionExpr(inst, snaps[k], aN, pNames, snaps[k + 1]);
+      const tExpr = transitionExprWithExclude(enc, inst, snaps[k], aN, pNames, snaps[k + 1], excludes);
       asserts.push(`(=> (= ${act} ${aIdx}) ${tExpr})`);
     }
     argGrid.push(stepArgs);
@@ -525,15 +619,8 @@ async function verifySingleFlow(
 ): Promise<FlowVerificationReport> {
   const { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir, assume, excludeTransitions } = opts;
   const flowStart = performance.now();
-  const validTrans = new Set(flow.transitions.map((t) => t.name));
-  const excludeSet = new Set<string>();
-  for (const name of excludeTransitions ?? []) {
-    if (!validTrans.has(name)) {
-      throw new Error(`Unknown transition "${name}" in --exclude for "${flow.name}" (available: ${flow.transitions.map((t) => t.name).join(", ")}).`);
-    }
-    excludeSet.add(name);
-  }
   const enc = createSmtEncoder(flow);
+  const excludes = parseExcludes(flow, enc, excludeTransitions);
   const smtFiles: string[] = [];
 
   const pNames = enc.paramNames("v");
@@ -562,7 +649,7 @@ async function verifySingleFlow(
   const actionArgNames = enc.actionInstances.map((inst, i) => enc.argNames(inst.t, `a${i}`));
   const allArgDecls = enc.actionInstances.flatMap((inst, i) => enc.argDecls(inst.t, actionArgNames[i]));
   const actionTransExprs = enc.actionInstances.map((inst, i) =>
-    excludeSet.has(inst.t.name) ? "false" : enc.transitionExpr(inst, pre, actionArgNames[i], pNames, post),
+    transitionExprWithExclude(enc, inst, pre, actionArgNames[i], pNames, post, excludes),
   );
 
   // Batched proof: base + disjunctive induction (+ init satisfiability check when paramConstraints/assume present)
@@ -701,7 +788,7 @@ async function verifySingleFlow(
 
     const findCounterexample = async (inv: ParsedInvariant) => {
       for (let depth = 1; depth <= maxDepth; depth++) {
-        const u = buildUnrolledSystem(enc, depth, `b${depth}`, false, true, assume, excludeSet);
+        const u = buildUnrolledSystem(enc, depth, `b${depth}`, false, true, assume, excludes);
         const [res] = await backend.runBatch([], [{
           decls: u.decls,
           assertions: [...u.asserts, `(not ${enc.invariantExpr(inv, u.snaps[depth], u.pNames)})`],
@@ -742,7 +829,7 @@ async function verifySingleFlow(
       if (limit < 2) return null;
       const assumed = [...knownProvenInvs, inv];
       for (let k = 2; k <= limit; k++) {
-        const u = buildUnrolledSystem(enc, k, `k${k}`, false, false, assume, excludeSet);
+        const u = buildUnrolledSystem(enc, k, `k${k}`, false, false, assume, excludes);
         const hyp = Array.from({ length: k }, (_, step) =>
           assumed.map((a) => enc.invariantExpr(a, u.snaps[step], u.pNames)),
         ).flat();
@@ -1005,11 +1092,44 @@ async function verifySingleFlow(
               addQ(`${v}.${x.name} === ${v}.${y.name}`, (row) => `(= ${row[x.name]} ${row[y.name]})`, (row) => `(= ${row[x.name]} ${row[y.name]})`);
             }
           }
+          const globalEnums = flow.fields.filter(
+            (sf) => writtenState.has(sf.name) && (sf.kind === "enum" || (sf.kind === "state" && flow.states.length > 1)),
+          );
+          for (const e of qEnums) {
+            if (!writtenSet.has(e.name)) continue;
+            for (const sym of (e.enumValues ?? []).slice(0, 6)) {
+              const eIdx = enc.symbolIndex.get(sym);
+              if (eIdx === undefined) continue;
+              if (rowsPre.length >= 2 && famCount < 88) {
+                const countPre = `(+ ${rowsPre.map((row) => `(ite (= ${row[e.name]} ${smtInt(eIdx)}) 1 0)`).join(" ")})`;
+                const countPost = `(+ ${rowsPost.map((row) => `(ite (= ${row[e.name]} ${smtInt(eIdx)}) 1 0)`).join(" ")})`;
+                pushCand({
+                  label: `${prefix}.${name}.filter((${v}) => ${v}.${e.name} === ${JSON.stringify(sym)}).length <= 1`,
+                  preExpr: `(<= ${countPre} 1)`,
+                  postExpr: `(<= ${countPost} 1)`,
+                });
+                famCount++;
+              }
+              for (const sf of globalEnums.slice(0, 3)) {
+                const gVals = sf.kind === "state" ? flow.states : (sf.enumValues ?? []);
+                for (const gSym of gVals.slice(0, 5)) {
+                  const gIdx = enc.symbolIndex.get(gSym);
+                  if (gIdx === undefined || famCount >= 104) continue;
+                  pushCand({
+                    label: `${prefix}.${name}.every((${v}) => ${v}.${e.name} !== ${JSON.stringify(sym)} || s.${sf.name} === ${JSON.stringify(gSym)})`,
+                    preExpr: smtAnd(rowsPre.map((row) => `(=> (= ${row[e.name]} ${smtInt(eIdx)}) (= ${pre.s[sf.name]} ${smtInt(gIdx)}))`)),
+                    postExpr: smtAnd(rowsPost.map((row) => `(=> (= ${row[e.name]} ${smtInt(eIdx)}) (= ${post.s[sf.name]} ${smtInt(gIdx)}))`)),
+                  });
+                  famCount++;
+                }
+              }
+            }
+          }
         };
         for (const r of flow.records) emitFullQuantified("records", r.name, r.fields, pre.records[r.name], post.records[r.name], writtenRec.get(r.name));
         for (const g of flow.actors) emitFullQuantified("actors", g.name, g.fields, pre.actors[g.name], post.actors[g.name], writtenActor.get(g.name));
 
-        // Cross-table foreign-key quantified templates: records.A.every((r) => !r.b1 || records.B[r.fk].b2)
+        // Cross-table & self-referential foreign-key quantified templates
         const fkLookup = (idxVar: string, bRows: Record<string, string>[], bField: string): string => {
           let expr = bRows[bRows.length - 1][bField];
           for (let j = bRows.length - 2; j >= 0; j--) {
@@ -1023,25 +1143,32 @@ async function verifySingleFlow(
           const rowsPostA = post.records[rA.name];
           const aBools = rA.fields.filter((f) => f.kind === "bool").slice(0, 4);
           const aInts = rA.fields.filter((f) => f.kind === "int").slice(0, 3);
+          const aEqFields = rA.fields.filter((f) => f.kind === "int" || f.kind === "enum").slice(0, 5);
           for (const rB of flow.records) {
-            if (rA === rB || rB.count === 0) continue;
+            if (rB.count === 0) continue;
             const rowsPreB = pre.records[rB.name];
             const rowsPostB = post.records[rB.name];
             const bBools = rB.fields.filter((f) => f.kind === "bool").slice(0, 4);
-            const bInts = rB.fields.filter((f) => f.kind === "int").slice(0, 3);
+            const bEqFields = rB.fields.filter((f) => f.kind === "int" || f.kind === "enum").slice(0, 5);
             for (const fk of aInts) {
-              for (const xA of aInts) {
-                if (xA === fk || fkFullCount >= 32) continue;
-                for (const xB of bInts) {
-                  if (fkFullCount >= 32) break;
+              for (const xA of aEqFields) {
+                if (xA === fk || fkFullCount >= 48) continue;
+                for (const xB of bEqFields) {
+                  if (xB.kind !== xA.kind || fkFullCount >= 48) continue;
                   pushCand({
                     label: `records.${rA.name}.every((r) => records.${rB.name}[r.${fk.name}].${xB.name} === r.${xA.name})`,
                     preExpr: smtAnd(rowsPreA.map((row) => `(= ${fkLookup(row[fk.name], rowsPreB, xB.name)} ${row[xA.name]})`)),
                     postExpr: smtAnd(rowsPostA.map((row) => `(= ${fkLookup(row[fk.name], rowsPostB, xB.name)} ${row[xA.name]})`)),
                   });
-                  fkFullCount++;
+                  pushCand({
+                    label: `records.${rA.name}.every((r) => r.${fk.name} < 0 || records.${rB.name}[r.${fk.name}].${xB.name} === r.${xA.name})`,
+                    preExpr: smtAnd(rowsPreA.map((row) => `(=> (>= ${row[fk.name]} 0) (= ${fkLookup(row[fk.name], rowsPreB, xB.name)} ${row[xA.name]}))`)),
+                    postExpr: smtAnd(rowsPostA.map((row) => `(=> (>= ${row[fk.name]} 0) (= ${fkLookup(row[fk.name], rowsPostB, xB.name)} ${row[xA.name]}))`)),
+                  });
+                  fkFullCount += 2;
                 }
               }
+              if (rA === rB) continue;
               for (const b1 of aBools) {
                 for (const b2 of bBools) {
                   if (fkFullCount >= 24) break;
@@ -1310,6 +1437,46 @@ async function verifySingleFlow(
               }
             }
           }
+          // Enum cardinality (<= 1) and mixed quantified-to-global enum implication
+          const globalEnumsW = flow.fields.filter(
+            (sf) => writtenState.has(sf.name) && (sf.kind === "enum" || (sf.kind === "state" && flow.states.length > 1)),
+          );
+          for (const e of qEnums) {
+            if (!writtenSet.has(e.name)) continue;
+            const symCounts = new Map<number, number>();
+            for (const row of rowsPre) {
+              const eIdx = parseSmtInt(witnessVals.get(row[e.name]) ?? "-1");
+              if (eIdx >= 0) symCounts.set(eIdx, (symCounts.get(eIdx) ?? 0) + 1);
+            }
+            for (const [eIdx, cnt] of symCounts.entries()) {
+              const sym = enc.symbolTable[eIdx];
+              if (sym === undefined) continue;
+              if (rowsPre.length >= 2 && cnt > 1 && famCount < 76) {
+                const countPre = `(+ ${rowsPre.map((row) => `(ite (= ${row[e.name]} ${smtInt(eIdx)}) 1 0)`).join(" ")})`;
+                const countPost = `(+ ${rowsPost.map((row) => `(ite (= ${row[e.name]} ${smtInt(eIdx)}) 1 0)`).join(" ")})`;
+                pushCand({
+                  label: `${prefix}.${name}.filter((${v}) => ${v}.${e.name} === ${JSON.stringify(sym)}).length <= 1`,
+                  preExpr: `(<= ${countPre} 1)`,
+                  postExpr: `(<= ${countPost} 1)`,
+                });
+                famCount++;
+              }
+              for (const sf of globalEnumsW.slice(0, 3)) {
+                const gVals = sf.kind === "state" ? flow.states : (sf.enumValues ?? []);
+                const wVal = parseSmtInt(witnessVals.get(pre.s[sf.name]) ?? "-1");
+                for (const gSym of gVals.slice(0, 5)) {
+                  const gIdx = enc.symbolIndex.get(gSym);
+                  if (gIdx === undefined || gIdx === wVal || famCount >= 88) continue;
+                  pushCand({
+                    label: `${prefix}.${name}.every((${v}) => ${v}.${e.name} !== ${JSON.stringify(sym)} || s.${sf.name} === ${JSON.stringify(gSym)})`,
+                    preExpr: smtAnd(rowsPre.map((row) => `(=> (= ${row[e.name]} ${smtInt(eIdx)}) (= ${pre.s[sf.name]} ${smtInt(gIdx)}))`)),
+                    postExpr: smtAnd(rowsPost.map((row) => `(=> (= ${row[e.name]} ${smtInt(eIdx)}) (= ${post.s[sf.name]} ${smtInt(gIdx)}))`)),
+                  });
+                  famCount++;
+                }
+              }
+            }
+          }
         };
         for (const r of flow.records) {
           emitQuantifiedForGroup("records", r.name, r.fields, pre.records[r.name], post.records[r.name], writtenRec.get(r.name));
@@ -1318,7 +1485,7 @@ async function verifySingleFlow(
           emitQuantifiedForGroup("actors", g.name, g.fields, pre.actors[g.name], post.actors[g.name], writtenActor.get(g.name));
         }
 
-        // Cross-table foreign-key quantified templates (witness-directed): records.A.every((r) => !r.b1 || records.B[r.fk].b2)
+        // Cross-table & self-referential foreign-key quantified templates (witness-directed)
         const fkLookupW = (idxVar: string, bRows: Record<string, string>[], bField: string): string => {
           let expr = bRows[bRows.length - 1][bField];
           for (let j = bRows.length - 2; j >= 0; j--) {
@@ -1333,24 +1500,26 @@ async function verifySingleFlow(
           const aBools = rA.fields.filter((f) => f.kind === "bool");
           const aInts = rA.fields.filter((f) => f.kind === "int");
           const aEnums = rA.fields.filter((f) => f.kind === "enum");
+          const aEqFields = rA.fields.filter((f) => f.kind === "int" || f.kind === "enum");
           for (const rB of flow.records) {
-            if (rA === rB || rB.count === 0) continue;
+            if (rB.count === 0) continue;
             const rowsPreB = pre.records[rB.name];
             const rowsPostB = post.records[rB.name];
             const bBools = rB.fields.filter((f) => f.kind === "bool");
             const bInts = rB.fields.filter((f) => f.kind === "int");
             const bEnums = rB.fields.filter((f) => f.kind === "enum");
+            const bEqFields = rB.fields.filter((f) => f.kind === "int" || f.kind === "enum");
             for (const fk of aInts) {
-              // Unconditional cross-table FK int equality: records.A.every((r) => records.B[r.fk].xB === r.xA)
+              // Unconditional & nullable-sentinel FK equality (int or enum, incl. self-referential rA === rB)
               for (const row of rowsPreA) {
-                if (fkWitnessCount >= 64) break;
+                if (fkWitnessCount >= 72) break;
                 const j = parseSmtInt(witnessVals.get(row[fk.name]) ?? "-1");
                 if (j < 0 || j >= rB.count) continue;
-                for (const xA of aInts) {
-                  if (xA === fk || fkWitnessCount >= 64) continue;
+                for (const xA of aEqFields) {
+                  if (xA === fk || fkWitnessCount >= 72) continue;
                   const xAv = parseSmtInt(witnessVals.get(row[xA.name]) ?? "0");
-                  for (const xB of bInts) {
-                    if (fkWitnessCount >= 64) break;
+                  for (const xB of bEqFields) {
+                    if (xB.kind !== xA.kind || fkWitnessCount >= 72) continue;
                     const xBv = parseSmtInt(witnessVals.get(rowsPreB[j][xB.name]) ?? "0");
                     if (xAv !== xBv) {
                       pushCand({
@@ -1358,11 +1527,17 @@ async function verifySingleFlow(
                         preExpr: smtAnd(rowsPreA.map((rw) => `(= ${fkLookupW(rw[fk.name], rowsPreB, xB.name)} ${rw[xA.name]})`)),
                         postExpr: smtAnd(rowsPostA.map((rw) => `(= ${fkLookupW(rw[fk.name], rowsPostB, xB.name)} ${rw[xA.name]})`)),
                       });
-                      fkWitnessCount++;
+                      pushCand({
+                        label: `records.${rA.name}.every((r) => r.${fk.name} < 0 || records.${rB.name}[r.${fk.name}].${xB.name} === r.${xA.name})`,
+                        preExpr: smtAnd(rowsPreA.map((rw) => `(=> (>= ${rw[fk.name]} 0) (= ${fkLookupW(rw[fk.name], rowsPreB, xB.name)} ${rw[xA.name]}))`)),
+                        postExpr: smtAnd(rowsPostA.map((rw) => `(=> (>= ${rw[fk.name]} 0) (= ${fkLookupW(rw[fk.name], rowsPostB, xB.name)} ${rw[xA.name]}))`)),
+                      });
+                      fkWitnessCount += 2;
                     }
                   }
                 }
               }
+              if (rA === rB) continue;
               for (const b1 of aBools) {
                 for (const row of rowsPreA) {
                   if (fkWitnessCount >= 56) break;
@@ -2202,26 +2377,27 @@ async function verifySingleFlow(
   }
 
   // Two-tier anti-vacuity reachability: ~0.08ms BFS first, Z3 stutter fallback only for unreached
+  const hasAnyExclude = excludes.labels.length > 0;
   const reachability: ReachabilityResult[] = flow.transitions.map((t) => ({
     transition: t.name,
     reachable: false,
-    ...(excludeSet.has(t.name) ? { disabledByExclude: true } : {}),
+    ...(excludes.whole.has(t.name) ? { disabledByExclude: true } : {}),
   }));
   if (checkReachability && flow.transitions.length > 0) {
-    const activeActionInstances = excludeSet.size > 0
-      ? enc.actionInstances.filter((inst) => !excludeSet.has(inst.t.name))
+    const activeActionInstances = hasAnyExclude
+      ? enc.actionInstances.filter((inst) => !excludes.whole.has(inst.t.name) && !excludes.argFilters.has(inst.t.name))
       : enc.actionInstances;
     const fast = findFastReachableTransitions(flow, activeActionInstances, maxDepth, 128, assume);
     const unreached: number[] = [];
     flow.transitions.forEach((t, i) => {
-      if (excludeSet.has(t.name)) return;
+      if (excludes.whole.has(t.name)) return;
       const steps = fast.get(t.name);
       if (steps !== undefined) reachability[i] = { transition: t.name, reachable: true, minSteps: steps };
       else unreached.push(i);
     });
 
     if (unreached.length > 0) {
-      const u = buildUnrolledSystem(enc, maxDepth, "r", true, true, assume, excludeSet);
+      const u = buildUnrolledSystem(enc, maxDepth, "r", true, true, assume, excludes);
       const preamble = [...u.decls, ...u.asserts.map((a) => `(assert ${a})`)];
       const queries = unreached.map((tIdx) => {
         const name = flow.transitions[tIdx].name;
@@ -2235,11 +2411,11 @@ async function verifySingleFlow(
         else stillUnreached.push(tIdx);
       });
 
-      // When --assume pins params or --exclude removes transitions, distinguish genuinely dead transitions
+      // When --assume pins params or --exclude removes transitions/args, distinguish genuinely dead transitions
       // from ones made unreachable solely by the assumption or exclusion.
       let remainingUnreached = stillUnreached;
       if (assume && Object.keys(assume).length > 0 && remainingUnreached.length > 0) {
-        const uUnassumed = buildUnrolledSystem(enc, maxDepth, "ru", true, true, undefined, excludeSet);
+        const uUnassumed = buildUnrolledSystem(enc, maxDepth, "ru", true, true, undefined, excludes);
         const uPreamble = [...uUnassumed.decls, ...uUnassumed.asserts.map((a) => `(assert ${a})`)];
         const uQueries = remainingUnreached.map((tIdx) => {
           const name = flow.transitions[tIdx].name;
@@ -2257,7 +2433,7 @@ async function verifySingleFlow(
         });
         remainingUnreached = nextRemaining;
       }
-      if (excludeSet.size > 0 && remainingUnreached.length > 0) {
+      if (hasAnyExclude && remainingUnreached.length > 0) {
         const uUnexcl = buildUnrolledSystem(enc, maxDepth, "re", true, true, assume);
         const uPreamble = [...uUnexcl.decls, ...uUnexcl.asserts.map((a) => `(assert ${a})`)];
         const uQueries = remainingUnreached.map((tIdx) => {
@@ -2282,7 +2458,7 @@ async function verifySingleFlow(
     recordSummary: flow.records.map((r) => `${r.name}×${r.count}`),
     transitionCount: flow.transitions.length,
     ...(assume && Object.keys(assume).length > 0 ? { assumedParams: assume } : {}),
-    ...(excludeSet.size > 0 ? { excludedTransitions: Array.from(excludeSet) } : {}),
+    ...(hasAnyExclude ? { excludedTransitions: excludes.labels } : {}),
     results, reachability, ...(emitSmtDir ? { smtFiles } : {}),
     totalDurationMs: Math.round(performance.now() - flowStart),
   };

@@ -1423,4 +1423,144 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("v0.5.15: self-ref nullable-sentinel FK, enum cardinality <= 1 + quantified-to-global enum synthesis, and per-arg --exclude", async () => {
+    // 1. Self-referential nullable-sentinel FK equality: r.parent < 0 || records.envs[r.parent].org === r.org
+    const selfFkSrc = `
+      import { defineFlow } from "invar-ts";
+      type Org = "victim" | "attacker";
+      export const SelfRefFkFlow = defineFlow({
+        name: "SelfRefFkFlow",
+        states: ["active"] as const,
+        records: {
+          envs: {
+            count: 3,
+            initial: (i) => ({ org: (i === 0 ? "attacker" : "victim") as Org, parent: i === 2 ? 1 : -1, leaked: false }),
+          },
+        },
+        initial: () => ({ status: "active" as const }),
+        invariants: {
+          noLeak: ({ records }) => records.envs.every((e) => !e.leaked),
+        },
+        transitions: (t) => ({
+          setParent: t.on({
+            from: ["active"],
+            args: { caller: ["victim", "attacker"] as const, envId: { type: "index", record: "envs" }, parentId: { type: "index", record: "envs" } },
+            guard: ({ records, args }) =>
+              records.envs[args.envId].org === args.caller &&
+              records.envs[args.parentId].org === args.caller &&
+              args.parentId !== args.envId,
+            apply: ({ s }) => s,
+            applyRecords: { envs: { at: ({ args }) => args.envId, update: ({ record, args }) => ({ ...record, parent: args.parentId }) } },
+          }),
+          promote: t.on({
+            from: ["active"],
+            args: { caller: ["victim", "attacker"] as const, src: { type: "index", record: "envs" } },
+            guard: ({ records, args }) => records.envs[args.src].org === args.caller && records.envs[args.src].parent === -1,
+            apply: ({ s }) => s,
+            applyRecords: {
+              envs: {
+                where: ({ record, args }) => record.parent === args.src,
+                update: ({ record, args }) => ({ ...record, leaked: record.leaked || record.org !== args.caller }),
+              },
+            },
+          }),
+        }),
+      });
+    `;
+    const [repFk] = await verifyFlowSource(selfFkSrc, "self-ref-fk.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repFk.results[0].status, "proven");
+    assert.ok(
+      repFk.results[0].autoLemmas?.some((l) => l.includes("r.parent < 0") && l.includes("records.envs[r.parent].org === r.org")),
+      `expected self-ref sentinel FK auto-lemma, got ${JSON.stringify(repFk.results[0].autoLemmas)}`,
+    );
+
+    // 2. Enum cardinality (<= 1) + mixed quantified-to-global enum implication
+    const cardSrc = `
+      import { defineFlow } from "invar-ts";
+      type GState = "purchased" | "redeemed" | "consumed" | "refunded";
+      type MState = "free" | "gift" | "paid";
+      export const GiftCardFlow = defineFlow({
+        name: "GiftCardFlow",
+        states: ["live"] as const,
+        records: {
+          gifts: { count: 2, initial: () => ({ status: "purchased" as GState, refunded: false }) },
+        },
+        initial: () => ({ status: "live" as const, member: "free" as MState }),
+        invariants: {
+          liveGiftKeepsAccess: ({ s, records }) => records.gifts.every((g) => g.status !== "redeemed") || s.member !== "free",
+        },
+        transitions: (t) => ({
+          redeem: t.on({
+            from: ["live"],
+            args: { g: { type: "index", record: "gifts" } },
+            guard: ({ s, records, args }) => records.gifts[args.g].status === "purchased" && s.member === "free",
+            apply: ({ s }) => ({ ...s, member: "gift" as MState }),
+            applyRecords: { gifts: { at: ({ args }) => args.g, update: ({ record }) => ({ ...record, status: "redeemed" as GState }) } },
+          }),
+          consume: t.on({
+            from: ["live"],
+            args: { g: { type: "index", record: "gifts" } },
+            guard: ({ records, args }) => records.gifts[args.g].status === "redeemed",
+            apply: ({ s }) => ({ ...s, member: (s.member === "gift" ? "free" : s.member) as MState }),
+            applyRecords: { gifts: { at: ({ args }) => args.g, update: ({ record }) => ({ ...record, status: "consumed" as GState }) } },
+          }),
+          goPaid: t.on({
+            from: ["live"],
+            guard: ({ s }) => s.member !== "paid",
+            apply: ({ s }) => ({ ...s, member: "paid" as MState }),
+            applyRecords: { gifts: { where: ({ record }) => record.status === "redeemed", update: ({ record }) => ({ ...record, status: "consumed" as GState }) } },
+          }),
+          refund: t.on({
+            from: ["live"],
+            args: { g: { type: "index", record: "gifts" } },
+            guard: ({ records, args }) => !records.gifts[args.g].refunded,
+            apply: ({ s, records, args }) => ({
+              ...s,
+              member: (records.gifts[args.g].status === "redeemed" && s.member === "gift" ? "free" : s.member) as MState,
+            }),
+            applyRecords: { gifts: { at: ({ args }) => args.g, update: () => ({ status: "refunded" as GState, refunded: true }) } },
+          }),
+        }),
+      });
+    `;
+    const [repCard] = await verifyFlowSource(cardSrc, "gift-card.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repCard.results[0].status, "proven");
+    assert.ok(
+      repCard.results[0].autoLemmas?.some((l) => l.includes(".length <= 1")),
+      `expected cardinality <= 1 auto-lemma, got ${JSON.stringify(repCard.results[0].autoLemmas)}`,
+    );
+
+    // 3. Per-arg --exclude: request[route=r1] suppresses r1 and surfaces r2
+    const argExclSrc = `
+      import { defineFlow } from "invar-ts";
+      export const ArgExcludeFlow = defineFlow({
+        name: "ArgExcludeFlow",
+        states: ["active"] as const,
+        initial: () => ({ status: "active" as const, bad: false }),
+        invariants: { noBad: ({ s }) => !s.bad },
+        transitions: (t) => ({
+          request: t.on({
+            from: ["active"],
+            args: { route: ["r1", "r2", "safe"] as const },
+            apply: ({ s, args }) => ({ ...s, bad: s.bad || args.route !== "safe" }),
+          }),
+        }),
+      });
+    `;
+    const [repEx1] = await verifyFlowSource(argExclSrc, "arg-exclude.flow.ts", {
+      replay: false,
+      excludeTransitions: ["request[route=r1]"],
+    });
+    assert.equal(repEx1.results[0].status, "violated");
+    assert.equal(repEx1.results[0].trace?.steps[0].args?.route, "r2");
+    assert.deepEqual(repEx1.excludedTransitions, ["request[route=r1]"]);
+
+    const [repEx2] = await verifyFlowSource(argExclSrc, "arg-exclude.flow.ts", {
+      replay: false,
+      excludeTransitions: ["request[route=r1]", "request[route=r2]"],
+    });
+    assert.equal(repEx2.results[0].status, "proven");
+    assert.equal(repEx2.reachability[0].reachable, true);
+  });
 });
