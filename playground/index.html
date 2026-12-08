@@ -3,70 +3,113 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0d0d0c" />
     <title>invar-ts Playground — Formal Invariant Verification for TypeScript</title>
     <meta
       name="description"
       content="Run real Z3 WASM formal verification on TypeScript state machines and multi-actor concurrency flows directly in your browser."
+    />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23e8e6e1'/%3E%3Ctext x='16' y='23' font-family='ui-monospace,Menlo,monospace' font-size='20' font-weight='700' text-anchor='middle' fill='%230d0d0c'%3E%E2%88%80%3C/text%3E%3C/svg%3E"
     />
     <link rel="stylesheet" href="./styles.css" />
     <script src="./coi-serviceworker.js"></script>
     <script src="./z3-built.js"></script>
   </head>
   <body>
-    <header>
-      <div class="brand">
-        <span class="brand-mark">∀</span>
-        <div>
-          <h1>invar-ts <span class="subtitle">Z3 WASM Playground</span></h1>
-        </div>
-      </div>
-      <div class="header-actions">
-        <span id="z3-status" class="pill"><span class="dot"></span><span id="z3-status-text">Initializing Z3 WASM…</span></span>
-        <button id="share-btn" class="secondary" type="button">Copy Share Link</button>
-        <a class="header-link" href="https://github.com/MartinPTielemans/invar-ts" target="_blank" rel="noreferrer">GitHub</a>
-        <a class="header-link" href="https://www.npmjs.com/package/invar-ts" target="_blank" rel="noreferrer">npm</a>
+    <header class="topbar">
+      <a class="brand" href="./" aria-label="invar-ts playground home">
+        <span class="brand-mark" aria-hidden="true">∀</span>
+        <span class="brand-name">invar-ts</span>
+        <span class="brand-sep" aria-hidden="true">/</span>
+        <span class="brand-sub">playground</span>
+      </a>
+
+      <div class="topbar-right">
+        <span id="z3-status" class="status" role="status" aria-live="polite">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="z3-status-text">Initializing Z3 WASM…</span>
+        </span>
+
+        <button id="quickstart-btn" class="quickstart" type="button" title="Copy install command">
+          <span class="prompt" aria-hidden="true">$</span>
+          <code>npx invar-ts init</code>
+          <span class="copy-hint" data-label="copy">copy</span>
+        </button>
+
+        <button id="share-btn" class="btn ghost" type="button">Copy Share Link</button>
+        <nav class="links" aria-label="Project links">
+          <a href="https://github.com/MartinPTielemans/invar-ts" target="_blank" rel="noreferrer">GitHub</a>
+          <a href="https://www.npmjs.com/package/invar-ts" target="_blank" rel="noreferrer">npm</a>
+        </nav>
       </div>
     </header>
 
     <div class="toolbar">
-      <div id="example-buttons" class="examples"></div>
+      <div class="toolbar-label">Examples</div>
+      <div id="example-buttons" class="examples" role="tablist" aria-label="Example flows"></div>
       <div class="controls">
-        <label class="select-label">
-          k-induction
-          <select id="k-select">
+        <label class="select">
+          <span class="select-label">k-induction</span>
+          <select id="k-select" aria-label="k-induction depth">
             <option value="1">k = 1</option>
             <option value="2">k = 2</option>
             <option value="3" selected>k = 3</option>
             <option value="5">k = 5</option>
           </select>
         </label>
-        <button id="verify-btn" class="primary" type="button">
-          Verify with Z3 <span class="kbd">⌘↵</span>
+        <button id="verify-btn" class="btn primary" type="button">
+          <span class="verify-label">Verify with Z3</span>
+          <kbd id="verify-kbd" class="kbd">⌘↵</kbd>
         </button>
       </div>
     </div>
 
-    <main>
-      <section class="pane editor-pane">
+    <main class="workspace">
+      <section class="pane editor-pane" aria-label="Flow source">
         <div class="pane-header">
-          <span id="file-label" class="pane-title">medusa-concurrent-capture.buggy.flow.ts</span>
-          <span>100% client-side · TS AST → SMT-LIB2 → Z3 WASM</span>
+          <div class="file-tab">
+            <span class="file-icon" aria-hidden="true">TS</span>
+            <span id="file-label" class="file-name">medusa-concurrent-capture.buggy.flow.ts</span>
+          </div>
+          <span class="pane-meta">TS AST → SMT-LIB2 → Z3 WASM · 100% client-side</span>
         </div>
-        <div class="editor-wrap">
-          <textarea id="editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+        <div class="editor">
+          <pre id="gutter" class="gutter" aria-hidden="true">1</pre>
+          <textarea
+            id="editor"
+            wrap="off"
+            spellcheck="false"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            aria-label="Flow source code"
+          ></textarea>
+        </div>
+        <div class="statusbar">
+          <span id="cursor-pos">Ln 1, Col 1</span>
+          <span id="line-count">0 lines</span>
+          <span class="statusbar-spacer"></span>
+          <span>Spaces: 2</span>
+          <span>TypeScript</span>
         </div>
       </section>
 
-      <section class="pane results-pane">
+      <section class="pane results-pane" aria-label="Verification results">
         <div class="pane-header">
-          <div class="tabs">
-            <button id="tab-proof" class="tab-btn active" type="button">Verification</button>
-            <button id="tab-test" class="tab-btn" type="button">Generated Test</button>
+          <div class="tabs" role="tablist">
+            <button id="tab-proof" class="tab active" type="button" role="tab">Verification</button>
+            <button id="tab-test" class="tab" type="button" role="tab">Generated Test</button>
           </div>
-          <span id="timing-label"></span>
+          <span id="timing-label" class="pane-meta"></span>
         </div>
         <div id="results-body" class="results-body">
-          <div class="empty-state">Loading Z3 WebAssembly solver…</div>
+          <div class="empty-state">
+            <div class="spinner" aria-hidden="true"></div>
+            <span>Loading Z3 WebAssembly solver…</span>
+          </div>
         </div>
       </section>
     </main>

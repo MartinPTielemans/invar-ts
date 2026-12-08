@@ -56,6 +56,82 @@ function detectNativeZ3(): string | null {
   return cachedBin;
 }
 
+type SmtSender = (script: string) => Promise<string>;
+
+async function executeSmtBatch(send: SmtSender, preamble: string[], queries: BatchQuery[]): Promise<BatchQueryResult[]> {
+  if (queries.length === 0) return [];
+  const needsModels = queries.some((q) => q.getValues?.length);
+  const lines = ["(reset)", ...(needsModels ? ["(set-option :produce-models true)"] : []), "(set-logic QF_NIA)", ...preamble];
+
+  if (queries.length === 1) {
+    const q = queries[0];
+    if (q.decls) lines.push(...q.decls);
+    for (const a of q.assertions) lines.push(`(assert ${a})`);
+    lines.push("(check-sat)");
+  } else {
+    for (const q of queries) {
+      lines.push("(push 1)", ...(q.decls ?? []), ...q.assertions.map((a) => `(assert ${a})`), "(check-sat)", "(pop 1)");
+    }
+  }
+
+  const raw = await send(lines.join("\n"));
+  const statuses = raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l === "sat" || l === "unsat" || l === "unknown") as CheckStatus[];
+  if (statuses.length !== queries.length) throw new Error(`Z3 batch mismatch: expected ${queries.length}, got ${statuses.length}`);
+
+  const results: BatchQueryResult[] = statuses.map((status) => ({ status }));
+  // Single-query fast path: the model is still active in Z3 (no pop was issued), so fetch values without re-solving.
+  if (queries.length === 1 && results[0].status === "sat" && queries[0].getValues?.length) {
+    const valRaw = await send(`(get-value (${queries[0].getValues.join(" ")}))`);
+    results[0].values = parseGetValueOutput(valRaw);
+    return results;
+  }
+
+  const satValIdxs = results.map((r, i) => (r.status === "sat" && queries[i].getValues?.length ? i : -1)).filter((i) => i >= 0);
+  if (satValIdxs.length > 0) {
+    const valLines = ["(reset)", "(set-option :produce-models true)", "(set-logic QF_NIA)", ...preamble];
+    for (const idx of satValIdxs) {
+      const q = queries[idx];
+      valLines.push(
+        "(push 1)",
+        ...(q.decls ?? []),
+        ...q.assertions.map((a) => `(assert ${a})`),
+        "(check-sat)",
+        `(echo "__V${idx}__")`,
+        `(get-value (${q.getValues!.join(" ")}))`,
+        `(echo "__E${idx}__")`,
+        "(pop 1)",
+      );
+    }
+    const valRaw = await send(valLines.join("\n"));
+    for (const idx of satValIdxs) {
+      const s = valRaw.indexOf(`__V${idx}__`);
+      const e = valRaw.indexOf(`__E${idx}__`);
+      if (s !== -1 && e !== -1) results[idx].values = parseGetValueOutput(valRaw.slice(s + `__V${idx}__`.length, e));
+    }
+  }
+  return results;
+}
+
+async function executeSmtHornQuery(send: SmtSender, script: string, timeoutMs = 4000): Promise<CheckStatus> {
+  const lines = [
+    "(reset)",
+    `(set-option :timeout ${Math.max(250, Math.round(timeoutMs))})`,
+    "(set-logic HORN)",
+    script,
+    "(check-sat)",
+  ];
+  try {
+    const raw = await send(lines.join("\n"));
+    const statuses = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l === "sat" || l === "unsat" || l === "unknown") as CheckStatus[];
+    return statuses[statuses.length - 1] ?? "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 class NativeZ3Backend implements SmtSolverBackend {
   readonly kind = "native-z3" as const;
   private proc: ChildProcessWithoutNullStreams | null = null;
@@ -96,85 +172,27 @@ class NativeZ3Backend implements SmtSolverBackend {
     return (this.proc = proc);
   }
 
-  private send(script: string): Promise<string> {
-    const task = this.queue.then(
-      () => new Promise<string>((resolve, reject) => {
-        const proc = this.ensureProc();
-        const marker = `__INVAR_END_${++this.seq}__`;
-        this.waiter = { marker, resolve, reject };
-        proc.stdin.write(`${script}\n(echo "${marker}")\n`);
-      }),
-    );
+  private sendRaw(script: string): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      const proc = this.ensureProc();
+      const marker = `__INVAR_END_${++this.seq}__`;
+      this.waiter = { marker, resolve, reject };
+      proc.stdin.write(`${script}\n(echo "${marker}")\n`);
+    });
+  }
+
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const task = this.queue.then(fn);
     this.queue = task.catch(() => {});
     return task;
   }
 
-  async runBatch(preamble: string[], queries: BatchQuery[]): Promise<BatchQueryResult[]> {
-    if (queries.length === 0) return [];
-    const needsModels = queries.some((q) => q.getValues?.length);
-    const lines = ["(reset)", ...(needsModels ? ["(set-option :produce-models true)"] : []), "(set-logic QF_NIA)", ...preamble];
-
-    if (queries.length === 1) {
-      const q = queries[0];
-      if (q.decls) lines.push(...q.decls);
-      for (const a of q.assertions) lines.push(`(assert ${a})`);
-      lines.push("(check-sat)");
-    } else {
-      for (const q of queries) {
-        lines.push("(push 1)", ...(q.decls ?? []), ...q.assertions.map((a) => `(assert ${a})`), "(check-sat)", "(pop 1)");
-      }
-    }
-
-    const raw = await this.send(lines.join("\n"));
-    const statuses = raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l === "sat" || l === "unsat" || l === "unknown") as CheckStatus[];
-    if (statuses.length !== queries.length) throw new Error(`Z3 batch mismatch: expected ${queries.length}, got ${statuses.length}`);
-
-    const results: BatchQueryResult[] = statuses.map((status) => ({ status }));
-    const satValIdxs = results.map((r, i) => (r.status === "sat" && queries[i].getValues?.length ? i : -1)).filter((i) => i >= 0);
-
-    if (satValIdxs.length > 0) {
-      const valLines = ["(reset)", "(set-option :produce-models true)", "(set-logic QF_NIA)", ...preamble];
-      for (const idx of satValIdxs) {
-        const q = queries[idx];
-        valLines.push(
-          "(push 1)",
-          ...(q.decls ?? []),
-          ...q.assertions.map((a) => `(assert ${a})`),
-          "(check-sat)",
-          `(echo "__V${idx}__")`,
-          `(get-value (${q.getValues!.join(" ")}))`,
-          `(echo "__E${idx}__")`,
-          "(pop 1)",
-        );
-      }
-      const valRaw = await this.send(valLines.join("\n"));
-      for (const idx of satValIdxs) {
-        const s = valRaw.indexOf(`__V${idx}__`);
-        const e = valRaw.indexOf(`__E${idx}__`);
-        if (s !== -1 && e !== -1) results[idx].values = parseGetValueOutput(valRaw.slice(s + `__V${idx}__`.length, e));
-      }
-    }
-    return results;
+  runBatch(preamble: string[], queries: BatchQuery[]): Promise<BatchQueryResult[]> {
+    return this.serialize(() => executeSmtBatch((s) => this.sendRaw(s), preamble, queries));
   }
 
-  async runHornQuery(script: string, timeoutMs = 4000): Promise<CheckStatus> {
-    const lines = [
-      "(reset)",
-      `(set-option :timeout ${Math.max(250, Math.round(timeoutMs))})`,
-      "(set-logic HORN)",
-      script,
-      "(check-sat)",
-    ];
-    try {
-      const raw = await this.send(lines.join("\n"));
-      const statuses = raw
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter((l) => l === "sat" || l === "unsat" || l === "unknown") as CheckStatus[];
-      return statuses[statuses.length - 1] ?? "unknown";
-    } catch {
-      return "unknown";
-    }
+  runHornQuery(script: string, timeoutMs = 4000): Promise<CheckStatus> {
+    return this.serialize(() => executeSmtHornQuery((s) => this.sendRaw(s), script, timeoutMs));
   }
 
   async close(): Promise<void> {
@@ -186,52 +204,81 @@ class NativeZ3Backend implements SmtSolverBackend {
   }
 }
 
-class WasmZ3Backend implements SmtSolverBackend {
+/**
+ * Z3 WASM backend using the low-level `Z3.eval_smtlib2_string` API directly.
+ * Avoids `z3-solver`'s high-level `FinalizationRegistry` GC callbacks, which can call
+ * `Z3_dec_ref` / `Z3_solver_dec_ref` on the main thread while Z3's pthread worker is solving.
+ */
+export class WasmZ3Backend implements SmtSolverBackend {
   readonly kind = "wasm-z3" as const;
-  private instancePromise: Promise<{ Z3: any; em: any }> | null = null;
+  private statePromise: Promise<{ Z3: any; ctx: any; em: any }> | null = null;
+  private queue: Promise<unknown> = Promise.resolve();
 
-  private getInstance(): Promise<{ Z3: any; em: any }> {
-    return (this.instancePromise ??= initZ3().then(({ Context, em }) => ({
-      Z3: (Context as any)("wasm"),
-      em,
-    })));
-  }
-
-  async runBatch(preamble: string[], queries: BatchQuery[]): Promise<BatchQueryResult[]> {
-    if (queries.length === 0) return [];
-    const { Z3 } = await this.getInstance();
-    const results: BatchQueryResult[] = [];
-    for (const q of queries) {
-      const solver = new Z3.Solver();
-      solver.fromString(["(set-logic QF_NIA)", ...preamble, ...(q.decls ?? []), ...q.assertions.map((a) => `(assert ${a})`)].join("\n"));
-      const status = (await solver.check()) as CheckStatus;
-      if (status === "sat" && q.getValues?.length) {
-        const model = solver.model();
-        const values = new Map<string, string>();
-        for (const decl of model.decls()) {
-          const v = model.get(decl);
-          if (v) values.set(decl.name().toString(), v.toString());
-        }
-        results.push({ status, values });
-      } else {
-        results.push({ status });
-      }
+  private getState(): Promise<{ Z3: any; ctx: any; em: any }> {
+    if (!this.statePromise) {
+      this.statePromise = initZ3()
+        .then(({ Z3, em }) => {
+          const cfg = Z3.mk_config();
+          const ctx = Z3.mk_context(cfg);
+          Z3.del_config(cfg);
+          return { Z3, ctx, em };
+        })
+        .catch((err) => {
+          this.statePromise = null;
+          throw err;
+        });
     }
-    return results;
+    return this.statePromise;
   }
 
-  async runHornQuery(_script: string, _timeoutMs = 4000): Promise<CheckStatus> {
-    return "unknown";
+  async warmup(): Promise<void> {
+    await this.getState();
+  }
+
+  private async resetState(): Promise<void> {
+    if (!this.statePromise) return;
+    const p = this.statePromise;
+    this.statePromise = null;
+    try {
+      const { Z3, ctx, em } = await p;
+      try { Z3.del_context(ctx); } catch {}
+      em?.PThread?.terminateAllThreads?.();
+    } catch {}
+  }
+
+  private async sendRaw(script: string): Promise<string> {
+    const { Z3, ctx } = await this.getState();
+    return Z3.eval_smtlib2_string(ctx, script);
+  }
+
+  private runWithRecovery<T>(fn: (send: SmtSender) => Promise<T>): Promise<T> {
+    const task = this.queue.then(async () => {
+      try {
+        return await fn((s) => this.sendRaw(s));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/aborted|memory access|checkStackCookie|RuntimeError|heap/i.test(msg)) {
+          await this.resetState();
+          return await fn((s) => this.sendRaw(s));
+        }
+        throw err;
+      }
+    });
+    this.queue = task.catch(() => {});
+    return task;
+  }
+
+  runBatch(preamble: string[], queries: BatchQuery[]): Promise<BatchQueryResult[]> {
+    if (queries.length === 0) return Promise.resolve([]);
+    return this.runWithRecovery((send) => executeSmtBatch(send, preamble, queries));
+  }
+
+  runHornQuery(script: string, timeoutMs = 4000): Promise<CheckStatus> {
+    return this.runWithRecovery((send) => executeSmtHornQuery(send, script, timeoutMs));
   }
 
   async close(): Promise<void> {
-    if (!this.instancePromise) return;
-    const p = this.instancePromise;
-    this.instancePromise = null;
-    try {
-      const { em } = await p;
-      em?.PThread?.terminateAllThreads?.();
-    } catch {}
+    await this.resetState();
   }
 }
 

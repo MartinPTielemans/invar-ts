@@ -60,6 +60,72 @@ function detectNativeZ3() {
     }
     return cachedBin;
 }
+async function executeSmtBatch(send, preamble, queries) {
+    if (queries.length === 0)
+        return [];
+    const needsModels = queries.some((q) => q.getValues?.length);
+    const lines = ["(reset)", ...(needsModels ? ["(set-option :produce-models true)"] : []), "(set-logic QF_NIA)", ...preamble];
+    if (queries.length === 1) {
+        const q = queries[0];
+        if (q.decls)
+            lines.push(...q.decls);
+        for (const a of q.assertions)
+            lines.push(`(assert ${a})`);
+        lines.push("(check-sat)");
+    }
+    else {
+        for (const q of queries) {
+            lines.push("(push 1)", ...(q.decls ?? []), ...q.assertions.map((a) => `(assert ${a})`), "(check-sat)", "(pop 1)");
+        }
+    }
+    const raw = await send(lines.join("\n"));
+    const statuses = raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l === "sat" || l === "unsat" || l === "unknown");
+    if (statuses.length !== queries.length)
+        throw new Error(`Z3 batch mismatch: expected ${queries.length}, got ${statuses.length}`);
+    const results = statuses.map((status) => ({ status }));
+    // Single-query fast path: the model is still active in Z3 (no pop was issued), so fetch values without re-solving.
+    if (queries.length === 1 && results[0].status === "sat" && queries[0].getValues?.length) {
+        const valRaw = await send(`(get-value (${queries[0].getValues.join(" ")}))`);
+        results[0].values = parseGetValueOutput(valRaw);
+        return results;
+    }
+    const satValIdxs = results.map((r, i) => (r.status === "sat" && queries[i].getValues?.length ? i : -1)).filter((i) => i >= 0);
+    if (satValIdxs.length > 0) {
+        const valLines = ["(reset)", "(set-option :produce-models true)", "(set-logic QF_NIA)", ...preamble];
+        for (const idx of satValIdxs) {
+            const q = queries[idx];
+            valLines.push("(push 1)", ...(q.decls ?? []), ...q.assertions.map((a) => `(assert ${a})`), "(check-sat)", `(echo "__V${idx}__")`, `(get-value (${q.getValues.join(" ")}))`, `(echo "__E${idx}__")`, "(pop 1)");
+        }
+        const valRaw = await send(valLines.join("\n"));
+        for (const idx of satValIdxs) {
+            const s = valRaw.indexOf(`__V${idx}__`);
+            const e = valRaw.indexOf(`__E${idx}__`);
+            if (s !== -1 && e !== -1)
+                results[idx].values = parseGetValueOutput(valRaw.slice(s + `__V${idx}__`.length, e));
+        }
+    }
+    return results;
+}
+async function executeSmtHornQuery(send, script, timeoutMs = 4000) {
+    const lines = [
+        "(reset)",
+        `(set-option :timeout ${Math.max(250, Math.round(timeoutMs))})`,
+        "(set-logic HORN)",
+        script,
+        "(check-sat)",
+    ];
+    try {
+        const raw = await send(lines.join("\n"));
+        const statuses = raw
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => l === "sat" || l === "unsat" || l === "unknown");
+        return statuses[statuses.length - 1] ?? "unknown";
+    }
+    catch {
+        return "unknown";
+    }
+}
 class NativeZ3Backend {
     kind = "native-z3";
     proc = null;
@@ -98,75 +164,24 @@ class NativeZ3Backend {
         });
         return (this.proc = proc);
     }
-    send(script) {
-        const task = this.queue.then(() => new Promise((resolve, reject) => {
+    sendRaw(script) {
+        return new Promise((resolve, reject) => {
             const proc = this.ensureProc();
             const marker = `__INVAR_END_${++this.seq}__`;
             this.waiter = { marker, resolve, reject };
             proc.stdin.write(`${script}\n(echo "${marker}")\n`);
-        }));
+        });
+    }
+    serialize(fn) {
+        const task = this.queue.then(fn);
         this.queue = task.catch(() => { });
         return task;
     }
-    async runBatch(preamble, queries) {
-        if (queries.length === 0)
-            return [];
-        const needsModels = queries.some((q) => q.getValues?.length);
-        const lines = ["(reset)", ...(needsModels ? ["(set-option :produce-models true)"] : []), "(set-logic QF_NIA)", ...preamble];
-        if (queries.length === 1) {
-            const q = queries[0];
-            if (q.decls)
-                lines.push(...q.decls);
-            for (const a of q.assertions)
-                lines.push(`(assert ${a})`);
-            lines.push("(check-sat)");
-        }
-        else {
-            for (const q of queries) {
-                lines.push("(push 1)", ...(q.decls ?? []), ...q.assertions.map((a) => `(assert ${a})`), "(check-sat)", "(pop 1)");
-            }
-        }
-        const raw = await this.send(lines.join("\n"));
-        const statuses = raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l === "sat" || l === "unsat" || l === "unknown");
-        if (statuses.length !== queries.length)
-            throw new Error(`Z3 batch mismatch: expected ${queries.length}, got ${statuses.length}`);
-        const results = statuses.map((status) => ({ status }));
-        const satValIdxs = results.map((r, i) => (r.status === "sat" && queries[i].getValues?.length ? i : -1)).filter((i) => i >= 0);
-        if (satValIdxs.length > 0) {
-            const valLines = ["(reset)", "(set-option :produce-models true)", "(set-logic QF_NIA)", ...preamble];
-            for (const idx of satValIdxs) {
-                const q = queries[idx];
-                valLines.push("(push 1)", ...(q.decls ?? []), ...q.assertions.map((a) => `(assert ${a})`), "(check-sat)", `(echo "__V${idx}__")`, `(get-value (${q.getValues.join(" ")}))`, `(echo "__E${idx}__")`, "(pop 1)");
-            }
-            const valRaw = await this.send(valLines.join("\n"));
-            for (const idx of satValIdxs) {
-                const s = valRaw.indexOf(`__V${idx}__`);
-                const e = valRaw.indexOf(`__E${idx}__`);
-                if (s !== -1 && e !== -1)
-                    results[idx].values = parseGetValueOutput(valRaw.slice(s + `__V${idx}__`.length, e));
-            }
-        }
-        return results;
+    runBatch(preamble, queries) {
+        return this.serialize(() => executeSmtBatch((s) => this.sendRaw(s), preamble, queries));
     }
-    async runHornQuery(script, timeoutMs = 4000) {
-        const lines = [
-            "(reset)",
-            `(set-option :timeout ${Math.max(250, Math.round(timeoutMs))})`,
-            "(set-logic HORN)",
-            script,
-            "(check-sat)",
-        ];
-        try {
-            const raw = await this.send(lines.join("\n"));
-            const statuses = raw
-                .split(/\r?\n/)
-                .map((l) => l.trim())
-                .filter((l) => l === "sat" || l === "unsat" || l === "unknown");
-            return statuses[statuses.length - 1] ?? "unknown";
-        }
-        catch {
-            return "unknown";
-        }
+    runHornQuery(script, timeoutMs = 4000) {
+        return this.serialize(() => executeSmtHornQuery((s) => this.sendRaw(s), script, timeoutMs));
     }
     async close() {
         if (this.proc && !this.proc.killed) {
@@ -179,53 +194,80 @@ class NativeZ3Backend {
         }
     }
 }
-class WasmZ3Backend {
+/**
+ * Z3 WASM backend using the low-level `Z3.eval_smtlib2_string` API directly.
+ * Avoids `z3-solver`'s high-level `FinalizationRegistry` GC callbacks, which can call
+ * `Z3_dec_ref` / `Z3_solver_dec_ref` on the main thread while Z3's pthread worker is solving.
+ */
+export class WasmZ3Backend {
     kind = "wasm-z3";
-    instancePromise = null;
-    getInstance() {
-        return (this.instancePromise ??= initZ3().then(({ Context, em }) => ({
-            Z3: Context("wasm"),
-            em,
-        })));
-    }
-    async runBatch(preamble, queries) {
-        if (queries.length === 0)
-            return [];
-        const { Z3 } = await this.getInstance();
-        const results = [];
-        for (const q of queries) {
-            const solver = new Z3.Solver();
-            solver.fromString(["(set-logic QF_NIA)", ...preamble, ...(q.decls ?? []), ...q.assertions.map((a) => `(assert ${a})`)].join("\n"));
-            const status = (await solver.check());
-            if (status === "sat" && q.getValues?.length) {
-                const model = solver.model();
-                const values = new Map();
-                for (const decl of model.decls()) {
-                    const v = model.get(decl);
-                    if (v)
-                        values.set(decl.name().toString(), v.toString());
-                }
-                results.push({ status, values });
-            }
-            else {
-                results.push({ status });
-            }
+    statePromise = null;
+    queue = Promise.resolve();
+    getState() {
+        if (!this.statePromise) {
+            this.statePromise = initZ3()
+                .then(({ Z3, em }) => {
+                const cfg = Z3.mk_config();
+                const ctx = Z3.mk_context(cfg);
+                Z3.del_config(cfg);
+                return { Z3, ctx, em };
+            })
+                .catch((err) => {
+                this.statePromise = null;
+                throw err;
+            });
         }
-        return results;
+        return this.statePromise;
     }
-    async runHornQuery(_script, _timeoutMs = 4000) {
-        return "unknown";
+    async warmup() {
+        await this.getState();
     }
-    async close() {
-        if (!this.instancePromise)
+    async resetState() {
+        if (!this.statePromise)
             return;
-        const p = this.instancePromise;
-        this.instancePromise = null;
+        const p = this.statePromise;
+        this.statePromise = null;
         try {
-            const { em } = await p;
+            const { Z3, ctx, em } = await p;
+            try {
+                Z3.del_context(ctx);
+            }
+            catch { }
             em?.PThread?.terminateAllThreads?.();
         }
         catch { }
+    }
+    async sendRaw(script) {
+        const { Z3, ctx } = await this.getState();
+        return Z3.eval_smtlib2_string(ctx, script);
+    }
+    runWithRecovery(fn) {
+        const task = this.queue.then(async () => {
+            try {
+                return await fn((s) => this.sendRaw(s));
+            }
+            catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                if (/aborted|memory access|checkStackCookie|RuntimeError|heap/i.test(msg)) {
+                    await this.resetState();
+                    return await fn((s) => this.sendRaw(s));
+                }
+                throw err;
+            }
+        });
+        this.queue = task.catch(() => { });
+        return task;
+    }
+    runBatch(preamble, queries) {
+        if (queries.length === 0)
+            return Promise.resolve([]);
+        return this.runWithRecovery((send) => executeSmtBatch(send, preamble, queries));
+    }
+    runHornQuery(script, timeoutMs = 4000) {
+        return this.runWithRecovery((send) => executeSmtHornQuery(send, script, timeoutMs));
+    }
+    async close() {
+        await this.resetState();
     }
 }
 let activeBackend = null;
