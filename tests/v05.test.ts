@@ -596,4 +596,54 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
     assert.equal(mRep.results[0].status, "proven");
     assert.equal(mRep.results[0].proofMethod, "houdini-synthesis");
   });
+
+  test("v0.5.5: universally quantified per-table Houdini synthesis (records.T.every(...)) proves 5-row authz flow unaided", async () => {
+    const src = `
+      import { defineFlow } from "invar-ts";
+      export const QuantifiedRecordAuthzFlow = defineFlow({
+        name: "QuantifiedRecordAuthzFlow",
+        states: ["active"] as const,
+        records: {
+          docs: {
+            count: 5,
+            initial: (i) => ({ exists: i < 2, authoredByBuilder: i < 2 }),
+          },
+        },
+        initial: () => ({ status: "active" as const, ranUntrusted: false }),
+        invariants: {
+          neverRunsUntrustedDoc: ({ s }) => !s.ranUntrusted,
+        },
+        transitions: (t) => ({
+          builderCreate: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "docs" } },
+            guard: ({ records, args }) => !records.docs[args.id].exists,
+            apply: ({ s }) => ({ ...s }),
+            applyRecords: {
+              docs: {
+                at: ({ args }) => args.id,
+                update: ({ record }) => ({ ...record, exists: true, authoredByBuilder: true }),
+              },
+            },
+          }),
+          runDoc: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "docs" } },
+            guard: ({ records, args }) => records.docs[args.id].exists,
+            apply: ({ s, records, args }) => ({
+              ...s,
+              ranUntrusted: !records.docs[args.id].authoredByBuilder ? true : s.ranUntrusted,
+            }),
+          }),
+        }),
+      });
+    `;
+    const [rep] = await verifyFlowSource(src, "quantified-authz.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(rep.results[0].status, "proven");
+    assert.equal(rep.results[0].proofMethod, "houdini-synthesis");
+    assert.ok(
+      rep.results[0].autoLemmas?.some((l) => l.includes("records.docs.every(") && l.includes("authoredByBuilder")),
+      `expected quantified auto-lemma, got ${JSON.stringify(rep.results[0].autoLemmas)}`,
+    );
+  });
 });

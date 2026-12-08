@@ -615,8 +615,117 @@ async function verifySingleFlow(
       const enums = scalars.filter((x) => x.kind === "enum").slice(0, 10);
       const intParams = flow.params.filter((p) => p.kind === "int");
 
-      // Family 1: Non-negativity / positivity bounds
+      // Family 0: Universally quantified per-table / per-actor templates (records.T.every(...) / actors.G.every(...))
       let famCount = 0;
+      const emitQuantifiedForGroup = (
+        prefix: "records" | "actors",
+        name: string,
+        fields: ParsedFlow["fields"],
+        rowsPre: Record<string, string>[],
+        rowsPost: Record<string, string>[],
+        writtenSet: Set<string> | undefined,
+      ) => {
+        if (!writtenSet || rowsPre.length === 0) return;
+        const v = prefix === "records" ? "r" : "a";
+        const qBools = fields.filter((f) => f.kind === "bool");
+        const qInts = fields.filter((f) => f.kind === "int");
+        const qEnums = fields.filter((f) => f.kind === "enum");
+        const addQ = (bodyLabel: string, rowPreFn: (row: Record<string, string>) => string, rowPostFn: (row: Record<string, string>) => string) => {
+          if (famCount >= 64) return;
+          pushCand({
+            label: `${prefix}.${name}.every((${v}) => ${bodyLabel})`,
+            preExpr: smtAnd(rowsPre.map(rowPreFn)),
+            postExpr: smtAnd(rowsPost.map(rowPostFn)),
+          });
+          famCount++;
+        };
+        for (const b1 of qBools) {
+          for (const b2 of qBools) {
+            if (b1 === b2 || (!writtenSet.has(b1.name) && !writtenSet.has(b2.name))) continue;
+            const hasTF = rowsPre.some((row) => beforeVals.get(row[b1.name]) === "true" && beforeVals.get(row[b2.name]) === "false");
+            if (hasTF) {
+              addQ(`!${v}.${b1.name} || ${v}.${b2.name}`, (row) => `(=> ${row[b1.name]} ${row[b2.name]})`, (row) => `(=> ${row[b1.name]} ${row[b2.name]})`);
+              for (const e of qEnums) {
+                const syms = new Set<number>();
+                for (const row of rowsPre) {
+                  if (beforeVals.get(row[b1.name]) === "true" && beforeVals.get(row[b2.name]) === "false") {
+                    const eIdx = parseSmtInt(beforeVals.get(row[e.name]) ?? "-1");
+                    if (eIdx >= 0) syms.add(eIdx);
+                  }
+                }
+                for (const eIdx of syms) {
+                  const sym = enc.symbolTable[eIdx];
+                  if (sym !== undefined) {
+                    addQ(
+                      `${v}.${e.name} !== ${JSON.stringify(sym)} || !${v}.${b1.name} || ${v}.${b2.name}`,
+                      (row) => `(=> (and (= ${row[e.name]} ${smtInt(eIdx)}) ${row[b1.name]}) ${row[b2.name]})`,
+                      (row) => `(=> (and (= ${row[e.name]} ${smtInt(eIdx)}) ${row[b1.name]}) ${row[b2.name]})`,
+                    );
+                  }
+                }
+              }
+            }
+            if (b1.name < b2.name) {
+              const hasTT = rowsPre.some((row) => beforeVals.get(row[b1.name]) === "true" && beforeVals.get(row[b2.name]) === "true");
+              if (hasTT) addQ(`!${v}.${b1.name} || !${v}.${b2.name}`, (row) => `(=> ${row[b1.name]} (not ${row[b2.name]}))`, (row) => `(=> ${row[b1.name]} (not ${row[b2.name]}))`);
+            }
+          }
+          for (const x of qInts) {
+            if (!writtenSet.has(b1.name) && !writtenSet.has(x.name)) continue;
+            const hasFNz = rowsPre.some((row) => beforeVals.get(row[b1.name]) === "false" && parseSmtInt(beforeVals.get(row[x.name]) ?? "0") !== 0);
+            if (hasFNz) addQ(`${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> (not ${row[b1.name]}) (= ${row[x.name]} 0))`, (row) => `(=> (not ${row[b1.name]}) (= ${row[x.name]} 0))`);
+            const hasTNz = rowsPre.some((row) => beforeVals.get(row[b1.name]) === "true" && parseSmtInt(beforeVals.get(row[x.name]) ?? "0") !== 0);
+            if (hasTNz) addQ(`!${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`);
+          }
+          for (const e of qEnums) {
+            if (!writtenSet.has(b1.name) && !writtenSet.has(e.name)) continue;
+            const seenTrueSyms = new Set<number>();
+            const seenFalseSyms = new Set<number>();
+            for (const row of rowsPre) {
+              const bv = beforeVals.get(row[b1.name]);
+              const eIdx = parseSmtInt(beforeVals.get(row[e.name]) ?? "-1");
+              if (bv === "true" && eIdx >= 0) seenTrueSyms.add(eIdx);
+              if (bv === "false" && eIdx >= 0) seenFalseSyms.add(eIdx);
+            }
+            for (const eIdx of seenTrueSyms) {
+              const sym = enc.symbolTable[eIdx];
+              if (sym !== undefined) {
+                addQ(`!${v}.${b1.name} || ${v}.${e.name} !== ${JSON.stringify(sym)}`, (row) => `(=> ${row[b1.name]} (not (= ${row[e.name]} ${smtInt(eIdx)})))`, (row) => `(=> ${row[b1.name]} (not (= ${row[e.name]} ${smtInt(eIdx)})))`);
+              }
+            }
+            for (const eIdx of seenFalseSyms) {
+              const sym = enc.symbolTable[eIdx];
+              if (sym !== undefined) {
+                addQ(`${v}.${e.name} !== ${JSON.stringify(sym)} || ${v}.${b1.name}`, (row) => `(=> (= ${row[e.name]} ${smtInt(eIdx)}) ${row[b1.name]})`, (row) => `(=> (= ${row[e.name]} ${smtInt(eIdx)}) ${row[b1.name]})`);
+              }
+            }
+          }
+        }
+        for (const x of qInts) {
+          for (const y of qInts) {
+            if (x === y || (!writtenSet.has(x.name) && !writtenSet.has(y.name))) continue;
+            if (rowsPre.some((row) => parseSmtInt(beforeVals.get(row[x.name]) ?? "0") > parseSmtInt(beforeVals.get(row[y.name]) ?? "0"))) {
+              addQ(`${v}.${x.name} <= ${v}.${y.name}`, (row) => `(<= ${row[x.name]} ${row[y.name]})`, (row) => `(<= ${row[x.name]} ${row[y.name]})`);
+            }
+          }
+          for (const sf of flow.fields) {
+            if (sf.kind !== "int" || (!writtenSet.has(x.name) && !writtenState.has(sf.name))) continue;
+            const sv = parseSmtInt(beforeVals.get(pre.s[sf.name]) ?? "0");
+            if (rowsPre.some((row) => parseSmtInt(beforeVals.get(row[x.name]) ?? "0") > sv)) {
+              addQ(`${v}.${x.name} <= s.${sf.name}`, (row) => `(<= ${row[x.name]} ${pre.s[sf.name]})`, (row) => `(<= ${row[x.name]} ${post.s[sf.name]})`);
+            }
+          }
+        }
+      };
+      for (const r of flow.records) {
+        emitQuantifiedForGroup("records", r.name, r.fields, pre.records[r.name], post.records[r.name], writtenRec.get(r.name));
+      }
+      for (const g of flow.actors) {
+        emitQuantifiedForGroup("actors", g.name, g.fields, pre.actors[g.name], post.actors[g.name], writtenActor.get(g.name));
+      }
+
+      // Family 1: Non-negativity / positivity bounds
+      famCount = 0;
       for (const a of ints) {
         const av = parseSmtInt(a.rawVal ?? "0");
         if (av < 0 && famCount < 16) {

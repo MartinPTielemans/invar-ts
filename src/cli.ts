@@ -254,6 +254,12 @@ async function runWatch(files: string[], opts: { maxDepth: number; kInduction: n
 
 async function main() {
   const raw = process.argv.slice(2);
+  if (raw.includes("--version") || raw.includes("-v")) {
+    const pkgPath = path.resolve(import.meta.dirname, "../package.json");
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
+    console.log(pkg.version ?? "0.0.0");
+    process.exit(0);
+  }
   if (!raw.length || raw.includes("--help") || raw.includes("-h")) {
     console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
     process.exit(0);
