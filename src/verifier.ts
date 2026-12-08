@@ -312,6 +312,7 @@ function shrinkCounterexampleArgs(
   flow: ParsedFlow,
   invName: string,
   trace: NonNullable<InvariantResult["trace"]>,
+  excludes?: ParsedExcludes,
 ): void {
   if (trace.steps.length === 0) return;
   const transByName = new Map(flow.transitions.map((t) => [t.name, t]));
@@ -354,16 +355,21 @@ function shrinkCounterexampleArgs(
     if (!st.args) continue;
     const t = transByName.get(st.action);
     if (!t) continue;
+    const exclFilters = excludes?.argFilters.get(st.action);
     for (const a of t.args) {
       if (!(a.name in st.args)) continue;
       let defVal: string | number | boolean | undefined;
-      if (a.kind === "enum") defVal = a.enumValues?.[0];
-      else if (a.kind === "bool") defVal = false;
-      else if (a.kind === "index") defVal = 0;
-      else if (a.kind === "int") {
+      if (a.kind === "enum") {
+        defVal = a.enumValues?.find((v) => !exclFilters?.some((f) => f.argName === a.name && f.rawVal === v));
+      } else if (a.kind === "bool") {
+        defVal = false;
+      } else if (a.kind === "index") {
+        defVal = 0;
+      } else if (a.kind === "int") {
         defVal = a.min !== undefined && a.min > 0 ? a.min : a.max !== undefined && a.max < 0 ? a.max : 0;
       }
       if (defVal === undefined || st.args[a.name] === defVal) continue;
+      if (exclFilters?.some((f) => f.argName === a.name && f.rawVal === defVal)) continue;
       const trial = trace.steps.map((s, idx) =>
         idx === i ? { ...s, args: { ...s.args, [a.name]: defVal } } : s,
       );
@@ -404,7 +410,7 @@ async function tryLoadFlow(filePath: string, flowName: string): Promise<any | nu
 /** Shared unrolled-trajectory builder used by BMC counterexamples, k-induction, and Z3 reachability. */
 interface ParsedExcludes {
   whole: Set<string>;
-  argFilters: Map<string, Array<{ argName: string; smtVal: string }>>;
+  argFilters: Map<string, Array<{ argName: string; rawVal: string | number | boolean; smtVal: string }>>;
   labels: string[];
 }
 
@@ -414,7 +420,7 @@ function parseExcludes(
   excludeTransitions?: string[],
 ): ParsedExcludes {
   const whole = new Set<string>();
-  const argFilters = new Map<string, Array<{ argName: string; smtVal: string }>>();
+  const argFilters = new Map<string, Array<{ argName: string; rawVal: string | number | boolean; smtVal: string }>>();
   const labels: string[] = [];
   const transByName = new Map(flow.transitions.map((t) => [t.name, t]));
   const avail = flow.transitions.map((t) => t.name).join(", ");
@@ -473,7 +479,7 @@ function parseExcludes(
       parsedVal = n;
     }
     const list = argFilters.get(tName) ?? [];
-    list.push({ argName, smtVal: enc.encodeValue(arg.kind, parsedVal) });
+    list.push({ argName, rawVal: parsedVal, smtVal: enc.encodeValue(arg.kind, parsedVal) });
     argFilters.set(tName, list);
     labels.push(spec);
   }
@@ -782,7 +788,7 @@ async function verifySingleFlow(
       if (cachedCompiled === undefined) cachedCompiled = await tryLoadFlow(flow.filePath, flow.name);
       if (!cachedCompiled) return { status: "skipped" as const, reason: "Could not import flow module" };
       const res = replayTraceAgainstFlow(cachedCompiled, invName, trace);
-      if (res.status === "confirmed") shrinkCounterexampleArgs(cachedCompiled, flow, invName, trace);
+      if (res.status === "confirmed") shrinkCounterexampleArgs(cachedCompiled, flow, invName, trace, excludes);
       return res;
     };
 
@@ -969,7 +975,7 @@ async function verifySingleFlow(
       const bools = scalars.filter((x) => x.kind === "bool").slice(0, 12);
       const enums = scalars.filter((x) => x.kind === "enum").slice(0, 10);
       const intParams = flow.params.filter((p) => p.kind === "int");
-      const boolParams = flow.params.filter((p) => p.kind === "bool");
+      const boolParams = flow.params.filter((p) => p.kind === "bool" && !(assume && p.name in assume));
 
       // Family M: Mined domain predicates from transition guards & apply updates (e.g. enum !== "live" || canAssign(...))
       let famCount = 0;
@@ -1084,6 +1090,10 @@ async function verifySingleFlow(
               if (!writtenSet.has(b1.name) && !writtenSet.has(x.name)) continue;
               addQ(`${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> (not ${row[b1.name]}) (= ${row[x.name]} 0))`, (row) => `(=> (not ${row[b1.name]}) (= ${row[x.name]} 0))`);
               addQ(`!${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`);
+              for (const ip of intParams.slice(0, 3)) {
+                addQ(`!${v}.${b1.name} || ${v}.${x.name} === p.${ip.name}`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} ${pNames[ip.name]}))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} ${pNames[ip.name]}))`);
+                addQ(`!${v}.${b1.name} || ${v}.${x.name} <= p.${ip.name}`, (row) => `(=> ${row[b1.name]} (<= ${row[x.name]} ${pNames[ip.name]}))`, (row) => `(=> ${row[b1.name]} (<= ${row[x.name]} ${pNames[ip.name]}))`);
+              }
             }
           }
           for (const x of qInts) {
@@ -1092,9 +1102,36 @@ async function verifySingleFlow(
               addQ(`${v}.${x.name} === ${v}.${y.name}`, (row) => `(= ${row[x.name]} ${row[y.name]})`, (row) => `(= ${row[x.name]} ${row[y.name]})`);
             }
           }
+          for (const e1 of qEnums) {
+            for (const e2 of qEnums) {
+              if (e1.name >= e2.name || (!writtenSet.has(e1.name) && !writtenSet.has(e2.name))) continue;
+              addQ(`${v}.${e1.name} === ${v}.${e2.name}`, (row) => `(= ${row[e1.name]} ${row[e2.name]})`, (row) => `(= ${row[e1.name]} ${row[e2.name]})`);
+            }
+          }
           const globalEnums = flow.fields.filter(
             (sf) => writtenState.has(sf.name) && (sf.kind === "enum" || (sf.kind === "state" && flow.states.length > 1)),
           );
+          for (const sf of globalEnums.slice(0, 3)) {
+            const gVals = sf.kind === "state" ? flow.states : (sf.enumValues ?? []);
+            for (const gSym of gVals.slice(0, 5)) {
+              const gIdx = enc.symbolIndex.get(gSym);
+              if (gIdx === undefined) continue;
+              for (const b1 of qBools) {
+                if (famCount >= 112) break;
+                pushCand({
+                  label: `${prefix}.${name}.every((${v}) => s.${sf.name} !== ${JSON.stringify(gSym)} || ${v}.${b1.name})`,
+                  preExpr: smtAnd(rowsPre.map((row) => `(=> (= ${pre.s[sf.name]} ${smtInt(gIdx)}) ${row[b1.name]})`)),
+                  postExpr: smtAnd(rowsPost.map((row) => `(=> (= ${post.s[sf.name]} ${smtInt(gIdx)}) ${row[b1.name]})`)),
+                });
+                pushCand({
+                  label: `${prefix}.${name}.every((${v}) => s.${sf.name} !== ${JSON.stringify(gSym)} || !${v}.${b1.name})`,
+                  preExpr: smtAnd(rowsPre.map((row) => `(=> (= ${pre.s[sf.name]} ${smtInt(gIdx)}) (not ${row[b1.name]}))`)),
+                  postExpr: smtAnd(rowsPost.map((row) => `(=> (= ${post.s[sf.name]} ${smtInt(gIdx)}) (not ${row[b1.name]}))`)),
+                });
+                famCount += 2;
+              }
+            }
+          }
           for (const e of qEnums) {
             if (!writtenSet.has(e.name)) continue;
             for (const sym of (e.enumValues ?? []).slice(0, 6)) {
@@ -1374,6 +1411,15 @@ async function verifySingleFlow(
                   addQ(`!${v}.${b1.name} || ${v}.${x.name} === ${v}.${y.name}`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} ${row[y.name]}))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} ${row[y.name]}))`);
                 }
               }
+              for (const ip of intParams.slice(0, 3)) {
+                const pv = parseSmtInt(witnessVals.get(pNames[ip.name]) ?? "0");
+                if (rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && parseSmtInt(witnessVals.get(row[x.name]) ?? "0") !== pv)) {
+                  addQ(`!${v}.${b1.name} || ${v}.${x.name} === p.${ip.name}`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} ${pNames[ip.name]}))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} ${pNames[ip.name]}))`);
+                }
+                if (rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && parseSmtInt(witnessVals.get(row[x.name]) ?? "0") > pv)) {
+                  addQ(`!${v}.${b1.name} || ${v}.${x.name} <= p.${ip.name}`, (row) => `(=> ${row[b1.name]} (<= ${row[x.name]} ${pNames[ip.name]}))`, (row) => `(=> ${row[b1.name]} (<= ${row[x.name]} ${pNames[ip.name]}))`);
+                }
+              }
             }
             for (const e of qEnums) {
               if (!writtenSet.has(b1.name) && !writtenSet.has(e.name)) continue;
@@ -1437,10 +1483,43 @@ async function verifySingleFlow(
               }
             }
           }
+          // Same-row quantified enum equality (r.e1 === r.e2)
+          for (const e1 of qEnums) {
+            for (const e2 of qEnums) {
+              if (e1.name >= e2.name || (!writtenSet.has(e1.name) && !writtenSet.has(e2.name))) continue;
+              if (rowsPre.some((row) => parseSmtInt(witnessVals.get(row[e1.name]) ?? "-1") !== parseSmtInt(witnessVals.get(row[e2.name]) ?? "-2"))) {
+                addQ(`${v}.${e1.name} === ${v}.${e2.name}`, (row) => `(= ${row[e1.name]} ${row[e2.name]})`, (row) => `(= ${row[e1.name]} ${row[e2.name]})`);
+              }
+            }
+          }
           // Enum cardinality (<= 1) and mixed quantified-to-global enum implication
           const globalEnumsW = flow.fields.filter(
             (sf) => writtenState.has(sf.name) && (sf.kind === "enum" || (sf.kind === "state" && flow.states.length > 1)),
           );
+          for (const sf of globalEnumsW.slice(0, 3)) {
+            const wVal = parseSmtInt(witnessVals.get(pre.s[sf.name]) ?? "-1");
+            const gSym = wVal >= 0 ? enc.symbolTable[wVal] : undefined;
+            if (gSym === undefined) continue;
+            for (const b1 of qBools) {
+              if (famCount >= 92) break;
+              if (rowsPre.some((row) => witnessVals.get(row[b1.name]) === "false")) {
+                pushCand({
+                  label: `${prefix}.${name}.every((${v}) => s.${sf.name} !== ${JSON.stringify(gSym)} || ${v}.${b1.name})`,
+                  preExpr: smtAnd(rowsPre.map((row) => `(=> (= ${pre.s[sf.name]} ${smtInt(wVal)}) ${row[b1.name]})`)),
+                  postExpr: smtAnd(rowsPost.map((row) => `(=> (= ${post.s[sf.name]} ${smtInt(wVal)}) ${row[b1.name]})`)),
+                });
+                famCount++;
+              }
+              if (rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true")) {
+                pushCand({
+                  label: `${prefix}.${name}.every((${v}) => s.${sf.name} !== ${JSON.stringify(gSym)} || !${v}.${b1.name})`,
+                  preExpr: smtAnd(rowsPre.map((row) => `(=> (= ${pre.s[sf.name]} ${smtInt(wVal)}) (not ${row[b1.name]}))`)),
+                  postExpr: smtAnd(rowsPost.map((row) => `(=> (= ${post.s[sf.name]} ${smtInt(wVal)}) (not ${row[b1.name]}))`)),
+                });
+                famCount++;
+              }
+            }
+          }
           for (const e of qEnums) {
             if (!writtenSet.has(e.name)) continue;
             const symCounts = new Map<number, number>();

@@ -1563,4 +1563,200 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
     assert.equal(repEx2.results[0].status, "proven");
     assert.equal(repEx2.reachability[0].reachable, true);
   });
+
+  test("v0.5.16: strict unknown keys, arg-exclude shrinking, quantified enum-eq/param-eq/global-enum-bool synthesis", async () => {
+    // 1. Strict unknown-key rejection on transitions (e.g. applyActors typo), defineFlow, and applyRecords
+    const badTransitionKeySrc = `
+      import { defineFlow } from "invar-ts";
+      export const BadKeyFlow = defineFlow({
+        name: "BadKeyFlow",
+        states: ["active"] as const,
+        initial: () => ({ status: "active" as const }),
+        invariants: { ok: () => true },
+        transitions: (t) => ({
+          step: t.on({
+            from: ["active"],
+            apply: ({ s }) => s,
+            applyActors: {},
+          } as any),
+        }),
+      });
+    `;
+    await assert.rejects(
+      () => verifyFlowSource(badTransitionKeySrc, "bad-key.flow.ts", { replay: false }),
+      /Unknown property "applyActors"/,
+    );
+
+    const badTopKeySrc = `
+      import { defineFlow } from "invar-ts";
+      export const BadTopKeyFlow = defineFlow({
+        name: "BadTopKeyFlow",
+        states: ["active"] as const,
+        initial: () => ({ status: "active" as const }),
+        invariants: { ok: () => true },
+        transitions: (t) => ({ step: t.on({ from: ["active"], apply: ({ s }) => s }) }),
+        bogusConfig: true,
+      } as any);
+    `;
+    await assert.rejects(
+      () => verifyFlowSource(badTopKeySrc, "bad-top-key.flow.ts", { replay: false }),
+      /Unknown property "bogusConfig"/,
+    );
+
+    // 2. Counterexample arg shrinking must never revert an arg to a value excluded by --exclude t[arg=val]
+    const shrinkExclSrc = `
+      import { defineFlow } from "invar-ts";
+      export const ShrinkExcludeFlow = defineFlow({
+        name: "ShrinkExcludeFlow",
+        states: ["active"] as const,
+        initial: () => ({ status: "active" as const, leaked: false }),
+        invariants: { noLeak: ({ s }) => !s.leaked },
+        transitions: (t) => ({
+          update: t.on({
+            from: ["active"],
+            args: { role: ["admin", "editor", "viewer"] as const },
+            guard: ({ args }) => args.role !== "viewer",
+            apply: ({ s }) => ({ ...s, leaked: true }),
+          }),
+        }),
+      });
+    `;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "invar-v0516-"));
+    try {
+      const tmpFile = path.join(tmpDir, "shrink-excl.flow.ts");
+      fs.writeFileSync(tmpFile, shrinkExclSrc, "utf8");
+      const [repShrink] = await verifyFlowFiles([tmpFile], {
+        replay: true,
+        excludeTransitions: ["update[role=admin]"],
+      });
+      assert.equal(repShrink.results[0].status, "violated");
+      assert.equal(repShrink.results[0].trace?.steps[0].args?.role, "editor");
+      assert.equal(repShrink.results[0].replay?.status, "confirmed");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 3. Same-row quantified enum equality (records.addons.every(r => r.boundTo === r.dest))
+    const enumEqSrc = `
+      import { defineFlow } from "invar-ts";
+      type Dest = "vendor" | "other";
+      export const AddonRetargetFlow = defineFlow({
+        name: "AddonRetargetFlow",
+        states: ["active"] as const,
+        params: { fixEnabled: { type: "bool" } },
+        records: {
+          addons: { count: 2, initial: () => ({ dest: "vendor" as Dest, boundTo: "vendor" as Dest }) },
+        },
+        initial: () => ({ status: "active" as const, leaked: false }),
+        invariants: { noLeak: ({ s }) => !s.leaked },
+        transitions: (t) => ({
+          update: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "addons" }, newDest: ["vendor", "other"] as const, retyped: { type: "bool" } },
+            guard: ({ p, args, records }) => !p.fixEnabled || args.retyped || args.newDest === records.addons[args.id].dest,
+            apply: ({ s }) => s,
+            applyRecords: {
+              addons: {
+                at: ({ args }) => args.id,
+                update: ({ record, args }) => ({
+                  dest: args.newDest as Dest,
+                  boundTo: args.retyped ? (args.newDest as Dest) : record.boundTo,
+                }),
+              },
+            },
+          }),
+          fire: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "addons" } },
+            apply: ({ s, records, args }) => ({
+              ...s,
+              leaked: s.leaked || records.addons[args.id].dest !== records.addons[args.id].boundTo,
+            }),
+          }),
+        }),
+      });
+    `;
+    const [repEnumEq] = await verifyFlowSource(enumEqSrc, "enum-eq.flow.ts", {
+      replay: false,
+      kInduction: 1,
+      assume: { fixEnabled: true },
+    });
+    assert.equal(repEnumEq.results[0].status, "proven");
+    assert.ok(
+      repEnumEq.results[0].autoLemmas?.some((l) => l.includes("records.addons.every(") && l.includes("boundTo") && l.includes("dest")),
+      `expected quantified same-row enum-eq auto-lemma, got ${JSON.stringify(repEnumEq.results[0].autoLemmas)}`,
+    );
+
+    // 4. Quantified bool-guarded param bound (!r.live || r.role <= p.cap) & global-enum-to-record-bool (s.plan !== "free" || !r.perk)
+    const paramAndGlobalSrc = `
+      import { defineFlow } from "invar-ts";
+      type Plan = "pro" | "free";
+      export const PlanAndCapFlow = defineFlow({
+        name: "PlanAndCapFlow",
+        states: ["active"] as const,
+        params: { cap: { type: "int", min: 1, max: 3 } },
+        records: {
+          items: { count: 2, initial: () => ({ live: false, role: 1, perk: false }) },
+        },
+        initial: () => ({ status: "active" as const, plan: "pro" as Plan, badRole: false, badPerk: false }),
+        invariants: {
+          noBadRole: ({ s }) => !s.badRole,
+          noBadPerk: ({ s }) => !s.badPerk,
+        },
+        transitions: (t) => ({
+          mint: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "items" } },
+            apply: ({ s }) => s,
+            applyRecords: {
+              items: {
+                at: ({ args }) => args.id,
+                update: ({ record, p }) => ({ ...record, live: true, role: p.cap }),
+              },
+            },
+          }),
+          enablePerk: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "items" } },
+            guard: ({ s }) => s.plan === "pro",
+            apply: ({ s }) => s,
+            applyRecords: {
+              items: { at: ({ args }) => args.id, update: ({ record }) => ({ ...record, perk: true }) },
+            },
+          }),
+          downgrade: t.on({
+            from: ["active"],
+            guard: ({ s }) => s.plan === "pro",
+            apply: ({ s }) => ({ ...s, plan: "free" as Plan }),
+            applyRecords: {
+              items: { all: true, update: ({ record }) => ({ ...record, perk: false }) },
+            },
+          }),
+          use: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "items" } },
+            apply: ({ s, p, records, args }) => ({
+              ...s,
+              badRole: s.badRole || (records.items[args.id].live && records.items[args.id].role > p.cap),
+              badPerk: s.badPerk || (s.plan === "free" && records.items[args.id].perk),
+            }),
+          }),
+        }),
+      });
+    `;
+    const [repPG] = await verifyFlowSource(paramAndGlobalSrc, "param-global.flow.ts", {
+      replay: false,
+      kInduction: 1,
+    });
+    assert.equal(repPG.results[0].status, "proven");
+    assert.equal(repPG.results[1].status, "proven");
+    assert.ok(
+      repPG.results[0].autoLemmas?.some((l) => l.includes("records.items.every(") && l.includes("p.cap")),
+      `expected quantified bool-guarded param auto-lemma, got ${JSON.stringify(repPG.results[0].autoLemmas)}`,
+    );
+    assert.ok(
+      repPG.results[1].autoLemmas?.some((l) => l.includes("records.items.every(") && l.includes('s.plan !== "free"')),
+      `expected quantified global-enum-to-record-bool auto-lemma, got ${JSON.stringify(repPG.results[1].autoLemmas)}`,
+    );
+  });
 });

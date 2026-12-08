@@ -650,6 +650,23 @@ export function parseFlowsFromFile(filePath: string): ParsedFlow[] {
   return parseFlowsFromSource(fs.readFileSync(filePath, "utf8"), filePath);
 }
 
+const VALID_FLOW_KEYS = new Set([
+  "name", "states", "enums", "params", "paramConstraints",
+  "actors", "records", "initial", "derived", "invariants", "transitions",
+]);
+const VALID_TRANSITION_KEYS = new Set([
+  "from", "to", "actor", "args", "guard", "apply", "applyActor", "applyRecords",
+]);
+const VALID_RECORD_UPDATE_KEYS = new Set(["at", "where", "all", "update"]);
+
+function assertKnownKeys(props: Map<string, ts.Expression>, allowed: Set<string>, label: string): void {
+  for (const k of props.keys()) {
+    if (!allowed.has(k)) {
+      throw new Error(`Unknown property "${k}" in ${label} (allowed: ${Array.from(allowed).join(", ")}).`);
+    }
+  }
+}
+
 function parseFlowObj(
   obj: ts.ObjectLiteralExpression,
   filePath: string,
@@ -660,6 +677,7 @@ function parseFlowObj(
   exportName?: string,
 ): ParsedFlow {
   const props = objProps(obj, "defineFlow(...)");
+  assertKnownKeys(props, VALID_FLOW_KEYS, "defineFlow(...)");
   const name = props.get("name") ? String(parseLit(props.get("name")!)) : "UnnamedFlow";
   const states = asArr(props.get("states"), `[${name}].states`).elements.map((e) => String(parseLit(e)));
 
@@ -810,7 +828,8 @@ function parseFlowObj(
 
   const transitions: ParsedTransition[] = [];
   for (const [tName, tVal] of objProps(transObj)) {
-    const tp = objProps(unwrapTransitionObj(tVal));
+    const tp = objProps(unwrapTransitionObj(tVal), `transitions.${tName}`);
+    assertKnownKeys(tp, VALID_TRANSITION_KEYS, `transitions.${tName}`);
     const from = asArr(tp.get("from"), `${tName}.from`).elements.map((e) => String(parseLit(e)));
     const to = tp.has("to") ? String(parseLit(tp.get("to")!)) : undefined;
     const actorGroup = tp.has("actor") ? String(parseLit(tp.get("actor")!)) : undefined;
@@ -850,6 +869,7 @@ function parseFlowObj(
           const out: Record<string, ParsedRecordUpdate> = {};
           for (const [rName, rUpdExpr] of objProps(asObj(tp.get("applyRecords"), `${tName}.applyRecords`), `${tName}.applyRecords`)) {
             const rp = objProps(asObj(rUpdExpr, `${tName}.applyRecords.${rName}`), `${tName}.applyRecords.${rName}`);
+            assertKnownKeys(rp, VALID_RECORD_UPDATE_KEYS, `${tName}.applyRecords.${rName}`);
             const hasAt = rp.has("at");
             const hasWhere = rp.has("where");
             const hasAll = rp.has("all") && parseLit(rp.get("all")!) === true;
