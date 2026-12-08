@@ -454,7 +454,10 @@ async function main() {
   if (expectViolated && !json && !markdown) {
     const violatedCount = reports.reduce((acc, r) => acc + r.results.filter((x) => x.status === "violated").length, 0);
     if (!failed) console.log(`  ${c.g}✓ --expect-violated satisfied${c.r} ${c.d}(${violatedCount} violated invariant(s) reproduced)${c.r}\n`);
-    else console.log(`  ${c.red}✗ --expect-violated failed${c.r} ${c.d}(expected at least one violated invariant with valid replay)${c.r}\n`);
+    else {
+      const exclHint = excludeOpt && excludeOpt.length > 0 ? "; note: --exclude was active and may have masked the expected violation" : "";
+      console.log(`  ${c.red}✗ --expect-violated failed${c.r} ${c.d}(expected at least one violated invariant with valid replay${exclHint})${c.r}\n`);
+    }
   }
   await shutdownZ3();
   process.exit(failed ? 1 : 0);

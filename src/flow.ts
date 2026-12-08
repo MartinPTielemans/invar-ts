@@ -50,11 +50,15 @@ export type ResolvedArgs<M extends ArgsSchema<any> | undefined> = M extends Args
             : number;
     }
   : Record<string, never>;
-export interface ActorDef<A extends Record<string, PrimitiveValue> = Record<string, PrimitiveValue>> {
+export interface ActorDef<
+  A extends Record<string, PrimitiveValue> = Record<string, PrimitiveValue>,
+  P extends ParamsSchema = ParamsSchema,
+> {
   count: number;
-  initial: A;
+  initial: A | ((index: number, p: ResolvedParams<NoInfer<P>>) => A);
 }
-export type ActorsSchema = Record<string, ActorDef<any>>;
+export type ActorsSchema = Record<string, ActorDef<any, any>>;
+type ActorInitRow<T> = T extends (...args: any[]) => infer R ? R : T;
 
 export interface RecordDef<
   Rec extends Record<string, PrimitiveValue> = Record<string, PrimitiveValue>,
@@ -77,7 +81,7 @@ type Widen<V> = V extends number
       : V;
 type WidenRec<R> = { -readonly [K in keyof R]: Widen<R[K]> };
 
-export type ResolvedActors<A extends ActorsSchema> = { readonly [K in keyof A]: readonly WidenRec<A[K]["initial"]>[] };
+export type ResolvedActors<A extends ActorsSchema> = { readonly [K in keyof A]: readonly WidenRec<ActorInitRow<A[K]["initial"]>>[] };
 export type ResolvedRecords<R extends RecordsSchema> = { readonly [K in keyof R]: readonly WidenRec<R[K]>[] };
 export type DerivedValues = Record<string, PrimitiveValue>;
 export interface DerivedCtx<State, P extends ParamsSchema, A extends ActorsSchema, R extends RecordsSchema = Record<never, never>> {
@@ -197,7 +201,7 @@ export type FlowInstanceState<
 > = {
   s: State;
   p: ResolvedParams<P>;
-  actors: { [K in keyof A]: WidenRec<A[K]["initial"]>[] };
+  actors: { [K in keyof A]: WidenRec<ActorInitRow<A[K]["initial"]>>[] };
 } & (keyof R extends never
   ? { records?: Record<string, never> }
   : { records: { [K in keyof R]: WidenRec<R[K]>[] } });
@@ -283,7 +287,12 @@ export function defineFlow<
       ? { status: config.states[0], ...rawS }
       : rawS) as State;
     const actors = Object.fromEntries(
-      Object.entries(config.actors ?? {}).map(([k, def]) => [k, Array.from({ length: def.count }, () => ({ ...def.initial }))]),
+      Object.entries(config.actors ?? {}).map(([k, def]) => [
+        k,
+        Array.from({ length: def.count }, (_, idx) =>
+          typeof def.initial === "function" ? { ...def.initial(idx, p) } : { ...def.initial },
+        ),
+      ]),
     );
     const records = Object.fromEntries(
       Object.entries(config.records ?? {}).map(([k, def]) => [

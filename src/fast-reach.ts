@@ -35,6 +35,7 @@ const JS_BIN: Partial<Record<ts.SyntaxKind, (l: any, r: any) => any>> = {
   [ts.SyntaxKind.PlusToken]: (l, r) => Number(l) + Number(r),
   [ts.SyntaxKind.MinusToken]: (l, r) => Number(l) - Number(r),
   [ts.SyntaxKind.AsteriskToken]: (l, r) => Number(l) * Number(r),
+  [ts.SyntaxKind.SlashToken]: (l, r) => Number(l) / Number(r),
   [ts.SyntaxKind.PercentToken]: (l, r) => Number(l) % Number(r),
   [ts.SyntaxKind.LessThanToken]: (l, r) => Number(l) < Number(r),
   [ts.SyntaxKind.LessThanEqualsToken]: (l, r) => Number(l) <= Number(r),
@@ -182,8 +183,12 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
       }
       return acc;
     }
-    if (ts.isIdentifier(e.expression.expression) && e.expression.expression.text === "Math" && (m === "max" || m === "min")) {
-      return Math[m](Number(evalExpr(e.arguments[0], env)), Number(evalExpr(e.arguments[1], env)));
+    if (ts.isIdentifier(e.expression.expression) && e.expression.expression.text === "Math") {
+      if (m === "max" || m === "min") {
+        return Math[m](Number(evalExpr(e.arguments[0], env)), Number(evalExpr(e.arguments[1], env)));
+      }
+      if (m === "abs" && e.arguments.length === 1) return Math.abs(Number(evalExpr(e.arguments[0], env)));
+      if (m === "floor" && e.arguments.length === 1) return Math.floor(Number(evalExpr(e.arguments[0], env)));
     }
   }
 
@@ -324,7 +329,24 @@ export function findFastReachableTransitions(
       : f.initialLiteral!;
   }
   const initActors = Object.fromEntries(
-    flow.actors.map((g) => [g.name, Array.from({ length: g.count }, () => Object.fromEntries(g.fields.map((f) => [f.name, f.initialLiteral!])))]),
+    flow.actors.map((g) => [
+      g.name,
+      Array.from({ length: g.count }, (_, idx) => {
+        const baseEnv: EvalEnv = {
+          bindings: g.initialParamName ? { p: g.initialParamName } : {},
+          s: initS,
+          p,
+          d: {},
+          actors: {},
+          records: {},
+          consts: flow.consts,
+          helpers: flow.helpers,
+          ...(g.indexParamName ? { scalarLocals: { [g.indexParamName]: idx } } : {}),
+        };
+        const rowEnv = withLocals(g.initialLocals, baseEnv);
+        return Object.fromEntries(g.fields.map((f) => [f.name, f.initialExpr ? evalExpr(f.initialExpr, rowEnv) : f.initialLiteral!]));
+      }),
+    ]),
   );
   const initRecords = Object.fromEntries(
     flow.records.map((r) => [

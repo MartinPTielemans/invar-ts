@@ -167,35 +167,47 @@ class NativeZ3Backend implements SmtSolverBackend {
 
 class WasmZ3Backend implements SmtSolverBackend {
   readonly kind = "wasm-z3" as const;
+  private instancePromise: Promise<{ Z3: any; em: any }> | null = null;
+
+  private getInstance(): Promise<{ Z3: any; em: any }> {
+    return (this.instancePromise ??= initZ3().then(({ Context, em }) => ({
+      Z3: (Context as any)("wasm"),
+      em,
+    })));
+  }
 
   async runBatch(preamble: string[], queries: BatchQuery[]): Promise<BatchQueryResult[]> {
-    const { Context, em } = await initZ3();
-    const Z3: any = Context("wasm");
+    if (queries.length === 0) return [];
+    const { Z3 } = await this.getInstance();
     const results: BatchQueryResult[] = [];
-    try {
-      for (const q of queries) {
-        const solver = new Z3.Solver();
-        solver.fromString(["(set-logic QF_NIA)", ...preamble, ...(q.decls ?? []), ...q.assertions.map((a) => `(assert ${a})`)].join("\n"));
-        const status = (await solver.check()) as CheckStatus;
-        if (status === "sat" && q.getValues?.length) {
-          const model = solver.model();
-          const values = new Map<string, string>();
-          for (const decl of model.decls()) {
-            const v = model.get(decl);
-            if (v) values.set(decl.name().toString(), v.toString());
-          }
-          results.push({ status, values });
-        } else {
-          results.push({ status });
+    for (const q of queries) {
+      const solver = new Z3.Solver();
+      solver.fromString(["(set-logic QF_NIA)", ...preamble, ...(q.decls ?? []), ...q.assertions.map((a) => `(assert ${a})`)].join("\n"));
+      const status = (await solver.check()) as CheckStatus;
+      if (status === "sat" && q.getValues?.length) {
+        const model = solver.model();
+        const values = new Map<string, string>();
+        for (const decl of model.decls()) {
+          const v = model.get(decl);
+          if (v) values.set(decl.name().toString(), v.toString());
         }
+        results.push({ status, values });
+      } else {
+        results.push({ status });
       }
-    } finally {
-      em?.PThread?.terminateAllThreads?.();
     }
     return results;
   }
 
-  async close(): Promise<void> {}
+  async close(): Promise<void> {
+    if (!this.instancePromise) return;
+    const p = this.instancePromise;
+    this.instancePromise = null;
+    try {
+      const { em } = await p;
+      em?.PThread?.terminateAllThreads?.();
+    } catch {}
+  }
 }
 
 let activeBackend: SmtSolverBackend | null = null;

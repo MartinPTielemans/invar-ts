@@ -19,6 +19,9 @@ export interface FieldSpec {
 export interface ActorGroupSpec {
   name: string;
   count: number;
+  indexParamName?: string;
+  initialParamName?: string;
+  initialLocals: LocalBinding[];
   fields: FieldSpec[];
 }
 export interface RecordGroupSpec {
@@ -1086,21 +1089,44 @@ function parseFlowObj(
   if (props.has("actors")) {
     for (const [gName, gExpr] of objProps(asObj(props.get("actors"), "actors"))) {
       const gp = objProps(asObj(gExpr, `actors.${gName}`));
+      const initRaw = unwrap(gp.get("initial")!);
+      let indexParamName: string | undefined;
+      let initialParamName: string | undefined;
+      let initialLocals: LocalBinding[] = [];
+      let initObj: ts.ObjectLiteralExpression;
+      if (ts.isArrowFunction(initRaw)) {
+        indexParamName = initRaw.parameters[0]?.name.getText(sf);
+        initialParamName = initRaw.parameters[1]?.name.getText(sf);
+        const parsed = parseFnBody(initRaw, sf);
+        initialLocals = parsed.locals;
+        initObj = asObj(parsed.returnExpr, `actors.${gName}.initial()`);
+      } else {
+        initObj = asObj(initRaw, `actors.${gName}.initial`);
+      }
       const aFields: FieldSpec[] = [];
-      for (const [fName, fExpr] of objProps(asObj(gp.get("initial"), `actors.${gName}.initial`))) {
-        const v = parseLit(fExpr);
+      const aKindCtx: InferKindCtx = { paramName: initialParamName, params, locals: initialLocals, consts };
+      for (const [fName, fExpr] of objProps(initObj)) {
+        const lit = tryLit(fExpr);
         const explicit = extractExplicitEnumType(fExpr, enums);
-        const inferred = inferExprKind(fExpr, enums);
+        const inferred = inferExprKind(fExpr, enums, false, aKindCtx);
         const spec: FieldSpec = {
           name: fName,
           kind: inferred.kind,
           ...(inferred.enumValues ? { enumValues: inferred.enumValues } : {}),
-          initialLiteral: v,
+          initialLiteral: lit,
+          initialExpr: lit === undefined ? unwrap(fExpr) : undefined,
         };
         explicitFieldEnums.set(spec, explicit);
         aFields.push(spec);
       }
-      actors.push({ name: gName, count: Number(parseLit(gp.get("count")!)), fields: aFields });
+      actors.push({
+        name: gName,
+        count: Number(parseLit(gp.get("count")!)),
+        ...(indexParamName ? { indexParamName } : {}),
+        ...(initialParamName ? { initialParamName } : {}),
+        initialLocals,
+        fields: aFields,
+      });
     }
   }
 

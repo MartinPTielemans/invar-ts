@@ -468,9 +468,29 @@ export function createSmtEncoder(flow: ParsedFlow) {
         }
         return exprAcc;
       }
-      if (ts.isIdentifier(e.expression.expression) && e.expression.expression.text === "Math" && (m === "max" || m === "min")) {
-        const op = m === "max" ? ">=" : "<=";
-        return `(let ((__ma ${compileExpr(e.arguments[0], env)}) (__mb ${compileExpr(e.arguments[1], env)})) (ite (${op} __ma __mb) __ma __mb))`;
+      if (ts.isIdentifier(e.expression.expression) && e.expression.expression.text === "Math") {
+        if (m === "max" || m === "min") {
+          const op = m === "max" ? ">=" : "<=";
+          return `(let ((__ma ${compileExpr(e.arguments[0], env)}) (__mb ${compileExpr(e.arguments[1], env)})) (ite (${op} __ma __mb) __ma __mb))`;
+        }
+        if (m === "abs" && e.arguments.length === 1) {
+          return `(let ((__ax ${compileExpr(e.arguments[0], env)})) (ite (>= __ax 0) __ax (- 0 __ax)))`;
+        }
+        if (m === "floor" && e.arguments.length === 1) {
+          const inner = unwrap(e.arguments[0]);
+          if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.SlashToken) {
+            const numSmt = compileExpr(inner.left, env);
+            const denUnwrapped = unwrap(inner.right);
+            if (ts.isNumericLiteral(denUnwrapped) && Number(denUnwrapped.text) > 0) {
+              return `(div ${numSmt} ${smtInt(Number(denUnwrapped.text))})`;
+            }
+            const denSmt = compileExpr(inner.right, env);
+            // SMT-LIB Euclidean (div a b) equals JS Math.floor(a / b) whenever b > 0;
+            // when b < 0, (div (- 0 a) (- 0 b)) matches JS Math.floor(a / b) for all a.
+            return `(let ((__da ${numSmt}) (__db ${denSmt})) (ite (> __db 0) (div __da __db) (div (- 0 __da) (- 0 __db))))`;
+          }
+          return compileExpr(inner, env);
+        }
       }
     }
 
@@ -589,6 +609,23 @@ export function createSmtEncoder(flow: ParsedFlow) {
       : encodeValue(f.kind, f.initialLiteral!);
   }
 
+  function initialActorFieldRhs(
+    g: ParsedFlow["actors"][number],
+    f: ParsedFlow["actors"][number]["fields"][number],
+    idx: number,
+    snap: SmtSnapshotNames,
+    pNames: Record<string, string>,
+  ): string {
+    if (!f.initialExpr) return encodeValue(f.kind, f.initialLiteral!);
+    const baseRowEnv: SmtEnv = {
+      bindings: g.initialParamName ? { p: g.initialParamName } : {},
+      snap,
+      pNames,
+      ...(g.indexParamName ? { scalarLocals: { [g.indexParamName]: smtInt(idx) } } : {}),
+    };
+    return wrapLocals(g.initialLocals, baseRowEnv, (e) => compileExpr(f.initialExpr!, e));
+  }
+
   function initialRecordFieldRhs(
     r: ParsedFlow["records"][number],
     f: ParsedFlow["records"][number]["fields"][number],
@@ -610,8 +647,8 @@ export function createSmtEncoder(flow: ParsedFlow) {
     return [
       ...flow.fields.map((f) => `(= ${snap.s[f.name]} ${initialFieldRhs(f, snap, pNames)})`),
       ...flow.actors.flatMap((g) =>
-        snap.actors[g.name].flatMap((av) =>
-          g.fields.map((f) => `(= ${av[f.name]} ${encodeValue(f.kind, f.initialLiteral!)})`),
+        snap.actors[g.name].flatMap((av, idx) =>
+          g.fields.map((f) => `(= ${av[f.name]} ${initialActorFieldRhs(g, f, idx, snap, pNames)})`),
         ),
       ),
       ...flow.records.flatMap((r) =>
@@ -695,6 +732,30 @@ export function createSmtEncoder(flow: ParsedFlow) {
         }
         return acc;
       }
+      if (m === "abs" && e.arguments.length === 1) {
+        const iv = exprInterval(e.arguments[0], ctx);
+        const lo = iv[0] >= 0 ? iv[0] : iv[1] <= 0 ? -iv[1] : 0;
+        const hi = Math.max(Math.abs(iv[0]), Math.abs(iv[1]));
+        return [lo, hi];
+      }
+      if (m === "floor" && e.arguments.length === 1) {
+        const inner = unwrap(e.arguments[0]);
+        if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.SlashToken) {
+          const nIv = exprInterval(inner.left, ctx);
+          const dIv = exprInterval(inner.right, ctx);
+          if (dIv[0] >= 1) {
+            const lo = nIv[0] >= 0
+              ? (Number.isFinite(dIv[1]) ? Math.floor(nIv[0] / dIv[1]) : 0)
+              : (Number.isFinite(nIv[0]) ? Math.floor(nIv[0] / dIv[0]) : -Infinity);
+            const hi = nIv[1] >= 0
+              ? (Number.isFinite(nIv[1]) ? Math.floor(nIv[1] / dIv[0]) : Infinity)
+              : (Number.isFinite(dIv[1]) ? Math.floor(nIv[1] / dIv[1]) : 0);
+            return [lo, hi];
+          }
+          return TOP_IV;
+        }
+        return exprInterval(inner, ctx);
+      }
     }
     if (ts.isPropertyAccessExpression(e)) {
       const prop = e.name.text;
@@ -748,7 +809,20 @@ export function createSmtEncoder(flow: ParsedFlow) {
     const m = new Map<string, Interval>();
     for (const f of g.fields) {
       if (f.kind !== "int") continue;
-      m.set(f.name, typeof f.initialLiteral === "number" ? [f.initialLiteral, f.initialLiteral] : TOP_IV);
+      const initIv: Interval = typeof f.initialLiteral === "number"
+        ? [f.initialLiteral, f.initialLiteral]
+        : f.initialExpr
+          ? exprInterval(f.initialExpr, {
+              bindings: {
+                ...(g.indexParamName ? { index: g.indexParamName } : {}),
+                ...(g.initialParamName ? { p: g.initialParamName } : {}),
+              },
+              args: [],
+              locals: g.initialLocals,
+              indexRange: [0, g.count - 1],
+            })
+          : TOP_IV;
+      m.set(f.name, initIv);
     }
     actorFieldBounds.set(g.name, m);
   }
@@ -893,10 +967,10 @@ export function createSmtEncoder(flow: ParsedFlow) {
         .map((f) => `(= ${snap.s[f.name]} ${initialFieldRhs(f, snap, pNames)})`),
       ...flow.actors.flatMap((g) => {
         const w = writtenActorFields.get(g.name);
-        return snap.actors[g.name].flatMap((av) =>
+        return snap.actors[g.name].flatMap((av, idx) =>
           g.fields
             .filter((f) => !w?.has(f.name))
-            .map((f) => `(= ${av[f.name]} ${encodeValue(f.kind, f.initialLiteral!)})`),
+            .map((f) => `(= ${av[f.name]} ${initialActorFieldRhs(g, f, idx, snap, pNames)})`),
         );
       }),
       ...flow.records.flatMap((r) => {

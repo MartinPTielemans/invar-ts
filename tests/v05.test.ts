@@ -2884,4 +2884,153 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       `expected dynamic-pointer ownership auto-lemma, got ${JSON.stringify(repDyn.results[0].autoLemmas)}`,
     );
   });
+
+  test("v0.5.26: Math.floor(a/b) SMT div, actors.initial(i, p), multi-condition --exclude, & lock/conservation Houdini templates", async () => {
+    // 1. Math.floor(a / b) + Math.abs: reproduces Buy-X-Get-Y over-discount bug & proves fixed divisor
+    const floorDivSrc = `
+      import { defineFlow } from "invar-ts";
+      export const BuyXGetYFlow = defineFlow({
+        name: "BuyXGetYFlow",
+        states: ["active"] as const,
+        params: { fixEnabled: { type: "bool" }, buyQty: { type: "int", min: 1, max: 3 }, getQty: { type: "int", min: 1, max: 2 } },
+        initial: () => ({ qty: 0, freeUnits: 0 }),
+        invariants: {
+          neverAllFree: ({ s }) => s.qty === 0 || s.freeUnits < s.qty,
+        },
+        transitions: (t) => ({
+          applyCoupon: t.on({
+            from: "active",
+            args: { qty: { type: "int", min: 2, max: 6 } },
+            guard: ({ p, args }) => args.qty >= p.buyQty + p.getQty,
+            apply: ({ p, args }) => ({
+              qty: args.qty,
+              freeUnits: p.fixEnabled
+                ? Math.floor(args.qty / (p.buyQty + p.getQty)) * p.getQty
+                : Math.floor(args.qty / p.buyQty) * p.getQty,
+            }),
+          }),
+        }),
+      });
+    `;
+    const [repFloorBug] = await verifyFlowSource(floorDivSrc, "floor-div.flow.ts", { replay: false, assume: { fixEnabled: false } });
+    assert.equal(repFloorBug.results[0].status, "violated");
+    const [repFloorFix] = await verifyFlowSource(floorDivSrc, "floor-div.flow.ts", { replay: false, assume: { fixEnabled: true } });
+    assert.equal(repFloorFix.results[0].status, "proven");
+
+    // 2. actors.<group>.initial function syntax (index, p) => ({ ... }) in Z3 + JS runtime
+    const actorInitFnSrc = `
+      import { defineFlow } from "invar-ts";
+      export const ActorInitFnFlow = defineFlow({
+        name: "ActorInitFnFlow",
+        states: ["active"] as const,
+        params: { baseCap: { type: "int", min: 1, max: 3 } },
+        actors: {
+          worker: { count: 2, initial: (i, p) => ({ slot: i, cap: p.baseCap + i, used: 0 }) },
+        },
+        initial: () => ({}),
+        invariants: {
+          withinCap: ({ actors }) => actors.worker.every((a) => a.used <= a.cap),
+          slotPreserved: ({ actors }) => actors.worker.every((a, i) => a.slot === i),
+        },
+        transitions: (t) => ({
+          work: t.on({
+            from: "active",
+            actor: "worker",
+            guard: ({ actor }) => actor.used < actor.cap,
+            applyActor: ({ actor }) => ({ ...actor, used: actor.used + 1 }),
+          }),
+        }),
+      });
+    `;
+    const [repActorFn] = await verifyFlowSource(actorInitFnSrc, "actor-init-fn.flow.ts", { replay: false });
+    assert.equal(repActorFn.results[0].status, "proven");
+    assert.equal(repActorFn.results[1].status, "proven");
+    assert.equal(repActorFn.reachability.every((r) => r.reachable), true);
+
+    // 3. Multi-condition --exclude 't[s.a=x&s.b=y]' excludes ONLY the conjunction
+    const conjExclSrc = `
+      import { defineFlow } from "invar-ts";
+      export const ConjExcludeFlow = defineFlow({
+        name: "ConjExcludeFlow",
+        states: ["active"] as const,
+        initial: () => ({ a: false, b: false, badBoth: false, badOnlyA: false }),
+        invariants: {
+          noBadBoth: ({ s }) => !s.badBoth,
+          noBadOnlyA: ({ s }) => !s.badOnlyA,
+        },
+        transitions: (t) => ({
+          setA: t.on({ from: "active", apply: ({ s }) => ({ ...s, a: true }) }),
+          setB: t.on({ from: "active", apply: ({ s }) => ({ ...s, b: true }) }),
+          trigger: t.on({
+            from: "active",
+            apply: ({ s }) => ({
+              ...s,
+              badBoth: s.badBoth || (s.a && s.b),
+              badOnlyA: s.badOnlyA || (s.a && !s.b),
+            }),
+          }),
+        }),
+      });
+    `;
+    const [repConj] = await verifyFlowSource(conjExclSrc, "conj-exclude.flow.ts", {
+      replay: false,
+      excludeTransitions: ["trigger[s.a=true&s.b=true]"],
+    });
+    assert.equal(repConj.results.find((r) => r.name === "noBadBoth")?.status, "proven");
+    assert.equal(repConj.results.find((r) => r.name === "noBadOnlyA")?.status, "violated");
+
+    // 4. Non-initial actor mutex + actor-snapshot equality + per-record actor-ownership conservation Houdini synthesis
+    const refundMutexSrc = `
+      import { defineFlow } from "invar-ts";
+      export const RefundMutexFlow = defineFlow({
+        name: "RefundMutexFlow",
+        states: ["active"] as const,
+        params: { captured: { type: "int", min: 2, max: 4 } },
+        actors: {
+          refunder: {
+            count: 2,
+            initial: { stage: "idle" as "idle" | "checked" | "read", reqAmount: 0, snap: 0 },
+          },
+        },
+        initial: () => ({ payStatus: "captured" as "captured" | "partial" | "refunded", refunded: 0, locked: false }),
+        invariants: {
+          neverOverRefund: ({ s, p }) => s.refunded <= p.captured,
+          fullStatusMatches: ({ s, p }) => s.refunded < p.captured || s.payStatus === "refunded",
+        },
+        transitions: (t) => ({
+          start: t.on({
+            from: "active",
+            actor: "refunder",
+            args: { amt: { type: "int", min: 1, max: 4 } },
+            guard: ({ s, p, actor, args }) => actor.stage === "idle" && !s.locked && s.payStatus !== "refunded" && args.amt <= p.captured - s.refunded,
+            apply: ({ s }) => ({ ...s, locked: true }),
+            applyActor: ({ args }) => ({ stage: "checked" as const, reqAmount: args.amt, snap: 0 }),
+          }),
+          readSum: t.on({
+            from: "active",
+            actor: "refunder",
+            guard: ({ actor }) => actor.stage === "checked",
+            applyActor: ({ s, actor }) => ({ ...actor, stage: "read" as const, snap: s.refunded }),
+          }),
+          commit: t.on({
+            from: "active",
+            actor: "refunder",
+            guard: ({ actor }) => actor.stage === "read",
+            apply: ({ s, p, actor }) => {
+              const total = actor.snap + actor.reqAmount;
+              return { payStatus: total >= p.captured ? ("refunded" as const) : ("partial" as const), refunded: s.refunded + actor.reqAmount, locked: false };
+            },
+            applyActor: () => ({ stage: "idle" as const, reqAmount: 0, snap: 0 }),
+          }),
+        }),
+      });
+    `;
+    const [repMutex] = await verifyFlowSource(refundMutexSrc, "refund-mutex.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repMutex.results[0].status, "proven");
+    assert.equal(repMutex.results[1].status, "proven");
+    assert.ok(
+      repMutex.results.some((r) => r.autoLemmas?.some((l) => l.includes("a.snap === s.refunded"))),
+      `expected actor-snapshot auto-lemma, got ${JSON.stringify(repMutex.results.map((r) => r.autoLemmas))}`,
+    );
+  });
 });
