@@ -15,9 +15,9 @@ Tests sample a few examples. Types check static shapes. Neither catches multi-st
 `invar-ts` gives you:
 * **Single source of truth** — one runnable `defineFlow(...)` object (no separate TLA+/Alloy specs to drift out of sync).
 * **~2 ms end-to-end proofs** — direct TS-AST → SMT-LIB2 compilation over a persistent native `z3 -in` pipe (with automatic `z3-solver` WASM fallback when native Z3 isn't installed).
-* **1-induction + `k`-induction + automatic Houdini lemma synthesis** — proves invariants for *all* symbolic inputs and *unbounded* steps (automatically inferring widening non-negativity bounds and relational helper lemmas like `seenVersion <= tokenVersion`), or prints the shortest failing trace with compact changed-field diffs.
-* **First-class concurrency, string enums & indexed tables (`actors`, `enums`, `records`)** — write each transition once; Z3 interleaves N concurrent workers/sessions, reasons over typed string enums (`"session" | "scoped-token"`), indexes multi-user/multi-tenant `records` tables dynamically (`records.users[args.userId]`), and verifies `.some()`, `.every()`, `.filter().length`, and `.reduce()`.
-* **AI-coding, security auditing & PR guardrails** — automatic **anti-vacuity** (flags dead transitions), **Z3 semantic `invar diff main`** (flags weakened or deleted guarantees), **runtime trace conformance (`invar-ts/test`)**, **counterexample test export (`--emit-tests`)**, a **built-in MCP server + bundled `invar-ts` and `invar-audit` CEGAR skills with starter templates (`invar setup`)**, and a reusable **GitHub Action** with inline counterexample PR comments.
+* **1-induction + `k`-induction + Houdini + Z3 Spacer (CHC/PDR)** — proves invariants for *all* symbolic inputs and *unbounded* steps (automatically synthesizing widening bounds, relational lemmas, and arbitrary linear inductive invariants via Spacer PDR, plus catching deep violations beyond `--max-depth`), or prints the shortest failing trace with compact changed-field diffs.
+* **First-class concurrency, string enums & indexed tables (`actors`, `enums`, `records`)** — write each transition once; Z3 interleaves N concurrent workers/sessions, reasons over typed string enums (`"session" | "scoped-token"`), indexes multi-user/multi-tenant `records` tables dynamically (`records.users[args.userId]`), and verifies `.some()`, `.every()`, `.filter().length`, `.reduce()`, `Math.floor(a / b)`, and `Math.abs()`.
+* **AI-coding, security auditing & drift guardrails** — automatic **anti-vacuity** (flags dead transitions), **source-anchor drift checking** (`source: "src/file.ts#L10-L40"` + `invar check-anchors`), **model-to-code conformance bridge** (`replayAgainstImpl`, `fuzzAgainstImpl`, `createConformanceTracker`), **Z3 semantic `invar diff main`**, **counterexample test export (`--emit-tests`)**, a **built-in MCP server + bundled `invar-ts` and `invar-audit` CEGAR skills (`invar setup`)**, and a reusable **GitHub Action**.
 
 ---
 
@@ -168,7 +168,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - uses: MartinPTielemans/invar-ts@v0.3.0
+      - uses: MartinPTielemans/invar-ts@v0.6.0
 ```
 
 PR comments automatically include full collapsible Z3 counterexample traces (params, actor interleavings, replay confirmation, and regression test commands) whenever an invariant fails or weakens.
@@ -204,12 +204,24 @@ tracker.record("capturePayment", {
 tracker.expectRejected("capturePayment", { args: { amount: 900 } });
 ```
 
-And whenever Z3 finds a bug, export a runnable Vitest or `node:test` regression test for the exact failing interleaving in one command:
+And whenever Z3 finds a bug, replay the counterexample directly against your real TypeScript implementation, fuzz-test guard/state parity, or export a runnable Vitest / `node:test` regression test:
+
+```ts
+import { replayAgainstImpl, fuzzAgainstImpl } from "invar-ts/test";
+
+// Replay a Z3 violation trace against your real service adapter (checks guard parity + state drift)
+await replayAgainstImpl(MedusaPaymentLedger, trace, adapter);
+
+// Deterministic seeded model-based conformance fuzzing (default 100 steps)
+await fuzzAgainstImpl(MedusaPaymentLedger, adapter, { seed: 42, steps: 200 });
+```
+
+Attach `source:` anchors to your flow or transitions (`source: "src/billing/payment.ts#L40-L85"` or `#capturePayment@sha256:...`) and check for code drift in CI:
 
 ```bash
+npx invar-ts check-anchors
+npx invar-ts verify --check-anchors
 npx invar-ts verify examples/medusa-concurrent-capture.buggy.flow.ts --emit-tests ./tests
-# or for node:test:
-npx invar-ts verify examples/medusa-concurrent-capture.buggy.flow.ts --emit-tests ./tests --test-runner node
 ```
 
 ---
@@ -264,9 +276,15 @@ npx invar-ts watch
 # Export runnable regression tests from Z3 counterexamples
 npx invar-ts verify --emit-tests ./tests [--test-runner vitest|node]
 
-# Machine-readable JSON or Markdown output, custom k-induction depth, or SMT-LIB2 export
+# Verify with symbolic parameter assumptions, transition exclusions, and source-anchor checks
+npx invar-ts verify auth.flow.ts --assume fixEnabled=false --expect-violated
+npx invar-ts verify auth.flow.ts --assume fixEnabled=true --check-anchors
+npx invar-ts verify auth.flow.ts --exclude 'login[role=admin]'
+npx invar-ts check-anchors
+
+# Machine-readable JSON or Markdown output, custom k-induction / Spacer timeout, or SMT-LIB2 export
 npx invar-ts verify src/billing/payment.flow.ts --json
-npx invar-ts verify --k-induction 4 --markdown
+npx invar-ts verify --k-induction 4 --spacer-timeout 4000 --markdown
 npx invar-ts verify --emit-smt ./smt-proofs
 
 # Semantic invariant diff against git ref or two files
