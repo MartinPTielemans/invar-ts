@@ -412,6 +412,10 @@ interface ParsedExcludes {
   whole: Set<string>;
   argFilters: Map<string, Array<{ argName: string; rawVal: string | number | boolean; smtVal: string }>>;
   stateFilters: Map<string, Array<{ fieldName: string; rawVal: string | number | boolean; smtVal: string }>>;
+  collectionFilters: Map<
+    string,
+    Array<{ kind: "records" | "actors"; group: string; index: number; fieldName: string; rawVal: string | number | boolean; smtVal: string }>
+  >;
   labels: string[];
 }
 
@@ -423,17 +427,83 @@ function parseExcludes(
   const whole = new Set<string>();
   const argFilters = new Map<string, Array<{ argName: string; rawVal: string | number | boolean; smtVal: string }>>();
   const stateFilters = new Map<string, Array<{ fieldName: string; rawVal: string | number | boolean; smtVal: string }>>();
+  const collectionFilters = new Map<
+    string,
+    Array<{ kind: "records" | "actors"; group: string; index: number; fieldName: string; rawVal: string | number | boolean; smtVal: string }>
+  >();
   const labels: string[] = [];
   const transByName = new Map(flow.transitions.map((t) => [t.name, t]));
   const fieldByName = new Map(flow.fields.map((f) => [f.name, f]));
   const avail = flow.transitions.map((t) => t.name).join(", ");
 
+  const parseFilterVal = (
+    spec: string,
+    kind: "int" | "bool" | "enum" | "state" | "index",
+    rawVal: string,
+    allowedEnums?: string[],
+    argMeta?: ParsedFlow["transitions"][number]["args"][number],
+  ): string | number | boolean => {
+    if (kind === "bool") {
+      if (rawVal !== "true" && rawVal !== "false") {
+        throw new Error(`Invalid bool value "${rawVal}" for --exclude ${spec} (expected true or false).`);
+      }
+      return rawVal === "true";
+    }
+    if (kind === "enum" || kind === "state") {
+      const cleanVal = rawVal.replace(/^["']|["']$/g, "");
+      if (allowedEnums && !allowedEnums.includes(cleanVal)) {
+        throw new Error(`Invalid enum value "${cleanVal}" for --exclude ${spec} (allowed: ${allowedEnums.join(", ")}).`);
+      }
+      return cleanVal;
+    }
+    const n = Number(rawVal);
+    if (!Number.isInteger(n)) {
+      throw new Error(`Invalid integer value "${rawVal}" for --exclude ${spec}.`);
+    }
+    if (argMeta && argMeta.kind === "index") {
+      const rec = flow.records.find((r) => r.name === argMeta.record);
+      if (rec && (n < 0 || n >= rec.count)) {
+        throw new Error(`Out-of-range index ${n} for --exclude ${spec} (valid: 0..${rec.count - 1}).`);
+      }
+    } else if (argMeta) {
+      if (argMeta.min !== undefined && n < argMeta.min) throw new Error(`Out-of-range value ${n} for --exclude ${spec} (min is ${argMeta.min}).`);
+      if (argMeta.max !== undefined && n > argMeta.max) throw new Error(`Out-of-range value ${n} for --exclude ${spec} (max is ${argMeta.max}).`);
+    }
+    return n;
+  };
+
   for (const rawSpec of excludeTransitions ?? []) {
     const spec = rawSpec.trim();
     if (!spec) continue;
+    // Record/actor indexed condition: transition[records.T[0].field=val] or transition[actors.G[0].field=val]
+    const cm = spec.match(/^([A-Za-z_$][A-Za-z0-9_$]*)\[(records|actors)\.([A-Za-z_$][A-Za-z0-9_$]*)\[(\d+)\]\.([A-Za-z_$][A-Za-z0-9_$]*)=([^\]]+)\]$/);
+    if (cm) {
+      const [, tName, colKindRaw, grpName, idxStr, fName, rawVal] = cm;
+      const colKind = colKindRaw as "records" | "actors";
+      const t = transByName.get(tName);
+      if (!t) throw new Error(`Unknown transition "${tName}" in --exclude for "${flow.name}" (available: ${avail}).`);
+      const grp = colKind === "records" ? flow.records.find((r) => r.name === grpName) : flow.actors.find((a) => a.name === grpName);
+      if (!grp) throw new Error(`Unknown ${colKind} group "${grpName}" in --exclude ${spec}.`);
+      const idx = Number(idxStr);
+      if (idx < 0 || idx >= grp.count) {
+        throw new Error(`Out-of-range index ${idx} for ${colKind}.${grpName} in --exclude ${spec} (valid: 0..${grp.count - 1}).`);
+      }
+      const field = grp.fields.find((f) => f.name === fName);
+      if (!field) {
+        throw new Error(`Unknown field "${fName}" on ${colKind}.${grpName} in --exclude ${spec} (available: ${grp.fields.map((f) => f.name).join(", ")}).`);
+      }
+      const parsedVal = parseFilterVal(spec, field.kind, rawVal, field.enumValues);
+      const list = collectionFilters.get(tName) ?? [];
+      list.push({ kind: colKind, group: grpName, index: idx, fieldName: fName, rawVal: parsedVal, smtVal: enc.encodeValue(field.kind, parsedVal) });
+      collectionFilters.set(tName, list);
+      labels.push(spec);
+      continue;
+    }
     const m = spec.match(/^([A-Za-z_$][A-Za-z0-9_$]*)(?:\[(?:(s)\.)?([A-Za-z_$][A-Za-z0-9_$]*)=([^\]]+)\])?$/);
     if (!m) {
-      throw new Error(`Invalid --exclude "${spec}". Expected transition name, transition[arg=value], or transition[s.field=value].`);
+      throw new Error(
+        `Invalid --exclude "${spec}". Expected transition, transition[arg=value], transition[s.field=value], or transition[records.T[0].field=value].`,
+      );
     }
     const [, tName, scopePrefix, keyName, rawVal] = m;
     const t = transByName.get(tName);
@@ -462,34 +532,7 @@ function parseExcludes(
       : stateField!.kind === "state"
         ? flow.states
         : stateField!.enumValues;
-    let parsedVal: string | number | boolean;
-    if (kind === "bool") {
-      if (rawVal !== "true" && rawVal !== "false") {
-        throw new Error(`Invalid bool value "${rawVal}" for --exclude ${spec} (expected true or false).`);
-      }
-      parsedVal = rawVal === "true";
-    } else if (kind === "enum" || kind === "state") {
-      const cleanVal = rawVal.replace(/^["']|["']$/g, "");
-      if (allowedEnums && !allowedEnums.includes(cleanVal)) {
-        throw new Error(`Invalid enum value "${cleanVal}" for --exclude ${spec} (allowed: ${allowedEnums.join(", ")}).`);
-      }
-      parsedVal = cleanVal;
-    } else {
-      const n = Number(rawVal);
-      if (!Number.isInteger(n)) {
-        throw new Error(`Invalid integer value "${rawVal}" for --exclude ${spec}.`);
-      }
-      if (arg && arg.kind === "index") {
-        const rec = flow.records.find((r) => r.name === arg.record);
-        if (rec && (n < 0 || n >= rec.count)) {
-          throw new Error(`Out-of-range index ${n} for --exclude ${spec} (valid: 0..${rec.count - 1}).`);
-        }
-      } else if (arg) {
-        if (arg.min !== undefined && n < arg.min) throw new Error(`Out-of-range value ${n} for --exclude ${spec} (min is ${arg.min}).`);
-        if (arg.max !== undefined && n > arg.max) throw new Error(`Out-of-range value ${n} for --exclude ${spec} (max is ${arg.max}).`);
-      }
-      parsedVal = n;
-    }
+    const parsedVal = parseFilterVal(spec, kind, rawVal, allowedEnums, arg);
     const smtVal = enc.encodeValue(kind, parsedVal);
     if (arg) {
       const list = argFilters.get(tName) ?? [];
@@ -502,7 +545,7 @@ function parseExcludes(
     }
     labels.push(spec);
   }
-  return { whole, argFilters, stateFilters, labels };
+  return { whole, argFilters, stateFilters, collectionFilters, labels };
 }
 
 function transitionExprWithExclude(
@@ -518,11 +561,13 @@ function transitionExprWithExclude(
   const base = enc.transitionExpr(inst, pre, aN, pNames, post);
   const aFilters = excludes?.argFilters.get(inst.t.name) ?? [];
   const sFilters = excludes?.stateFilters.get(inst.t.name) ?? [];
-  if (aFilters.length === 0 && sFilters.length === 0) return base;
+  const cFilters = excludes?.collectionFilters.get(inst.t.name) ?? [];
+  if (aFilters.length === 0 && sFilters.length === 0 && cFilters.length === 0) return base;
   return smtAnd([
     base,
     ...aFilters.map((f) => `(not (= ${aN[f.argName]} ${f.smtVal}))`),
     ...sFilters.map((f) => `(not (= ${pre.s[f.fieldName]} ${f.smtVal}))`),
+    ...cFilters.map((f) => `(not (= ${pre[f.kind][f.group][f.index][f.fieldName]} ${f.smtVal}))`),
   ]);
 }
 
@@ -1156,6 +1201,43 @@ async function verifySingleFlow(
               }
             }
           }
+          // Global counter equals boolean-filtered row/actor count: s.x === records.T.filter(r => r.b).length
+          for (const b1 of qBools) {
+            if (!writtenSet.has(b1.name)) continue;
+            for (const sf of flow.fields) {
+              if (sf.kind !== "int" || !writtenState.has(sf.name) || famCount >= 146) continue;
+              const cntTPre = `(+ ${rowsPre.map((row) => `(ite ${row[b1.name]} 1 0)`).join(" ")})`;
+              const cntTPost = `(+ ${rowsPost.map((row) => `(ite ${row[b1.name]} 1 0)`).join(" ")})`;
+              pushCand({
+                label: `s.${sf.name} === ${prefix}.${name}.filter((${v}) => ${v}.${b1.name}).length`,
+                preExpr: `(= ${pre.s[sf.name]} ${cntTPre})`,
+                postExpr: `(= ${post.s[sf.name]} ${cntTPost})`,
+              });
+              const cntFPre = `(+ ${rowsPre.map((row) => `(ite ${row[b1.name]} 0 1)`).join(" ")})`;
+              const cntFPost = `(+ ${rowsPost.map((row) => `(ite ${row[b1.name]} 0 1)`).join(" ")})`;
+              pushCand({
+                label: `s.${sf.name} === ${prefix}.${name}.filter((${v}) => !${v}.${b1.name}).length`,
+                preExpr: `(= ${pre.s[sf.name]} ${cntFPre})`,
+                postExpr: `(= ${post.s[sf.name]} ${cntFPost})`,
+              });
+              famCount += 2;
+            }
+          }
+          // Global counter equals non-sentinel int-filtered row count: s.x === records.T.filter(r => r.y >= 0).length (when y init is -1)
+          for (const qx of qInts) {
+            if (!writtenSet.has(qx.name) || qx.initialLiteral !== -1) continue;
+            for (const sf of flow.fields) {
+              if (sf.kind !== "int" || !writtenState.has(sf.name) || famCount >= 150) continue;
+              const cntGePre = `(+ ${rowsPre.map((row) => `(ite (>= ${row[qx.name]} 0) 1 0)`).join(" ")})`;
+              const cntGePost = `(+ ${rowsPost.map((row) => `(ite (>= ${row[qx.name]} 0) 1 0)`).join(" ")})`;
+              pushCand({
+                label: `s.${sf.name} === ${prefix}.${name}.filter((${v}) => ${v}.${qx.name} >= 0).length`,
+                preExpr: `(= ${pre.s[sf.name]} ${cntGePre})`,
+                postExpr: `(= ${post.s[sf.name]} ${cntGePost})`,
+              });
+              famCount++;
+            }
+          }
           for (const e of qEnums) {
             if (!writtenSet.has(e.name)) continue;
             const initSym0 = typeof e.initialLiteral === "string" ? e.initialLiteral : undefined;
@@ -1441,6 +1523,20 @@ async function verifySingleFlow(
             pushCand({ label: `${a.label} <= ${b.label}`, preExpr: `(<= ${a.preVar} ${b.preVar})`, postExpr: `(<= ${a.postVar} ${b.postVar})` });
             scalarFullCount++;
           }
+          for (let ii = 0; ii < fInts.length && scalarFullCount < 390; ii++) {
+            const b = fInts[ii];
+            if (b === a || b.owner !== a.owner) continue;
+            for (let jj = ii + 1; jj < fInts.length && scalarFullCount < 390; jj++) {
+              const cc = fInts[jj];
+              if (cc === a || cc.owner !== a.owner) continue;
+              pushCand({
+                label: `${a.label} === 0 || ${b.label} === ${cc.label}`,
+                preExpr: `(=> (not (= ${a.preVar} 0)) (= ${b.preVar} ${cc.preVar}))`,
+                postExpr: `(=> (not (= ${a.postVar} 0)) (= ${b.postVar} ${cc.postVar}))`,
+              });
+              scalarFullCount++;
+            }
+          }
         }
         if (intParams.length >= 2) {
           for (const x of fInts) {
@@ -1683,6 +1779,43 @@ async function verifySingleFlow(
                 });
                 famCount++;
               }
+            }
+          }
+          // Global counter equals boolean-filtered row/actor count: s.x === records.T.filter(r => r.b).length
+          for (const b1 of qBools) {
+            if (!writtenSet.has(b1.name)) continue;
+            for (const sf of flow.fields) {
+              if (sf.kind !== "int" || !writtenState.has(sf.name) || famCount >= 146) continue;
+              const cntTPre = `(+ ${rowsPre.map((row) => `(ite ${row[b1.name]} 1 0)`).join(" ")})`;
+              const cntTPost = `(+ ${rowsPost.map((row) => `(ite ${row[b1.name]} 1 0)`).join(" ")})`;
+              pushCand({
+                label: `s.${sf.name} === ${prefix}.${name}.filter((${v}) => ${v}.${b1.name}).length`,
+                preExpr: `(= ${pre.s[sf.name]} ${cntTPre})`,
+                postExpr: `(= ${post.s[sf.name]} ${cntTPost})`,
+              });
+              const cntFPre = `(+ ${rowsPre.map((row) => `(ite ${row[b1.name]} 0 1)`).join(" ")})`;
+              const cntFPost = `(+ ${rowsPost.map((row) => `(ite ${row[b1.name]} 0 1)`).join(" ")})`;
+              pushCand({
+                label: `s.${sf.name} === ${prefix}.${name}.filter((${v}) => !${v}.${b1.name}).length`,
+                preExpr: `(= ${pre.s[sf.name]} ${cntFPre})`,
+                postExpr: `(= ${post.s[sf.name]} ${cntFPost})`,
+              });
+              famCount += 2;
+            }
+          }
+          // Global counter equals non-sentinel int-filtered row count: s.x === records.T.filter(r => r.y >= 0).length (when y init is -1)
+          for (const qx of qInts) {
+            if (!writtenSet.has(qx.name) || qx.initialLiteral !== -1) continue;
+            for (const sf of flow.fields) {
+              if (sf.kind !== "int" || !writtenState.has(sf.name) || famCount >= 150) continue;
+              const cntGePre = `(+ ${rowsPre.map((row) => `(ite (>= ${row[qx.name]} 0) 1 0)`).join(" ")})`;
+              const cntGePost = `(+ ${rowsPost.map((row) => `(ite (>= ${row[qx.name]} 0) 1 0)`).join(" ")})`;
+              pushCand({
+                label: `s.${sf.name} === ${prefix}.${name}.filter((${v}) => ${v}.${qx.name} >= 0).length`,
+                preExpr: `(= ${pre.s[sf.name]} ${cntGePre})`,
+                postExpr: `(= ${post.s[sf.name]} ${cntGePost})`,
+              });
+              famCount++;
             }
           }
           for (const e of qEnums) {
@@ -2089,6 +2222,27 @@ async function verifySingleFlow(
               if (famCount < 36) {
                 pushCand({ label: `${a.label} < ${b.label}`, preExpr: `(< ${a.preVar} ${b.preVar})`, postExpr: `(< ${a.postVar} ${b.postVar})` });
                 famCount++;
+              }
+            }
+          }
+          // Zero-guarded integer equality: a === 0 || b === c (e.g. windowSubmissions === 0 || dbWindow === currentWindow)
+          if (av !== 0) {
+            for (let ii = 0; ii < ints.length && famCount < 48; ii++) {
+              const b = ints[ii];
+              if (b === a || b.owner !== a.owner) continue;
+              const bv = parseSmtInt(b.rawVal ?? "0");
+              for (let jj = ii + 1; jj < ints.length && famCount < 48; jj++) {
+                const cc = ints[jj];
+                if (cc === a || cc.owner !== a.owner) continue;
+                const cv = parseSmtInt(cc.rawVal ?? "0");
+                if (bv !== cv) {
+                  pushCand({
+                    label: `${a.label} === 0 || ${b.label} === ${cc.label}`,
+                    preExpr: `(=> (not (= ${a.preVar} 0)) (= ${b.preVar} ${cc.preVar}))`,
+                    postExpr: `(=> (not (= ${a.postVar} 0)) (= ${b.postVar} ${cc.postVar}))`,
+                  });
+                  famCount++;
+                }
               }
             }
           }
@@ -2828,7 +2982,13 @@ async function verifySingleFlow(
   }));
   if (checkReachability && flow.transitions.length > 0) {
     const activeActionInstances = hasAnyExclude
-      ? enc.actionInstances.filter((inst) => !excludes.whole.has(inst.t.name) && !excludes.argFilters.has(inst.t.name) && !excludes.stateFilters.has(inst.t.name))
+      ? enc.actionInstances.filter(
+          (inst) =>
+            !excludes.whole.has(inst.t.name) &&
+            !excludes.argFilters.has(inst.t.name) &&
+            !excludes.stateFilters.has(inst.t.name) &&
+            !excludes.collectionFilters.has(inst.t.name),
+        )
       : enc.actionInstances;
     const fast = findFastReachableTransitions(flow, activeActionInstances, maxDepth, 128, assume);
     const unreached: number[] = [];

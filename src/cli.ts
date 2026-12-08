@@ -151,7 +151,9 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6, kIn
   const unreachDueToExcl = r.reachability.filter((x) => !x.reachable && x.unreachableDueToExclude);
   if (r.reachability.length) {
     if (dead.length === 0 && disabledByAssume.length === 0 && disabledByExclude.length === 0 && unreachDueToExcl.length === 0) {
-      console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  All ${r.reachability.length} transitions verified reachable from init`);
+      const partialExcl = (r.excludedTransitions ?? []).filter((e) => e.includes("["));
+      const partialNote = partialExcl.length > 0 ? ` ${c.d}(partial --exclude active: ${partialExcl.join(", ")})${c.r}` : "";
+      console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  All ${r.reachability.length} transitions verified reachable from init${partialNote}`);
     } else {
       const notes: string[] = [];
       if (disabledByAssume.length > 0) notes.push(`${disabledByAssume.length} disabled by --assume: ${disabledByAssume.map((d) => d.transition).join(", ")}`);

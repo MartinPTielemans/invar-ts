@@ -279,12 +279,15 @@ function parseStatementsToExpr(
     } else if (ts.isReturnStatement(stmt) && stmt.expression) {
       return unwrap(stmt.expression);
     } else if (ts.isIfStatement(stmt)) {
-      const restCont = (): ts.Expression =>
+      const restExpr =
         i + 1 < stmts.length
           ? parseStatementsToExpr(stmts, i + 1, locals, allowLocals, sf, label, continuation)
-          : continuation
-            ? continuation()
-            : (() => { throw new Error(`Missing return in proof block: ${label}`); })();
+          : undefined;
+      const restCont = (): ts.Expression => {
+        if (restExpr) return restExpr;
+        if (continuation) return continuation();
+        throw new Error(`Missing return in proof block: ${label}`);
+      };
       const thenExpr = parseBranch(stmt.thenStatement, restCont);
       const elseExpr = stmt.elseStatement
         ? parseBranch(stmt.elseStatement, restCont)
@@ -297,7 +300,9 @@ function parseStatementsToExpr(
         elseExpr,
       );
     } else {
-      throw new Error(`Unsupported statement in proof block: ${txt(stmt)}`);
+      throw new Error(
+        `Unsupported statement in proof block: ${txt(stmt)} (use const + ternary or early-return if instead of mutating let bindings).`,
+      );
     }
   }
   if (continuation) return continuation();
@@ -530,7 +535,9 @@ function unwrapTransitionObj(expr: ts.Expression): ts.ObjectLiteralExpression {
   if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && e.expression.name.text === "on" && e.arguments[0]) {
     return asObj(e.arguments[0], "t.on(...)");
   }
-  throw new Error(`Transition must be object literal or t.on({ ... }): ${expr.getText()}`);
+  throw new Error(
+    `Transition must be an object literal or t.on({ from: [...], actor?: "<group>", ... }): ${expr.getText()}`,
+  );
 }
 
 /** Collect any string literals / enum values from args, params, locals, or other fields flowing into an enum field. */
@@ -742,6 +749,11 @@ function assertKnownKeys(props: Map<string, ts.Expression>, allowed: Set<string>
   }
 }
 
+function exprSource(expr: ts.Expression, fallback: ts.Node, sf: ts.SourceFile): string {
+  const node = expr.pos >= 0 && expr.end >= 0 ? expr : fallback;
+  return node.getText(sf).replace(/\s+/g, " ");
+}
+
 function parseFlowObj(
   obj: ts.ObjectLiteralExpression,
   filePath: string,
@@ -754,6 +766,9 @@ function parseFlowObj(
   const props = objProps(obj, "defineFlow(...)");
   assertKnownKeys(props, VALID_FLOW_KEYS, "defineFlow(...)");
   const name = props.get("name") ? String(parseLit(props.get("name")!)) : "UnnamedFlow";
+  if (!props.has("states")) {
+    throw new Error(`Missing [${name}].states (add e.g. states: ["active"] and status: "active" in initial).`);
+  }
   const states = asArr(props.get("states"), `[${name}].states`).elements.map((e) => String(parseLit(e)));
 
   const enums: Record<string, string[]> = { ...typeAliases };
@@ -857,7 +872,7 @@ function parseFlowObj(
     const fn = asArrow(props.get("paramConstraints")!, `[${name}].paramConstraints`);
     const pName = fn.parameters[0]?.name.getText(sf) ?? "p";
     const fnBody = parseFnBody(fn, sf);
-    paramConstraint = { paramName: pName, fnBody, source: fnBody.returnExpr.getText(sf).replace(/\s+/g, " ") };
+    paramConstraint = { paramName: pName, fnBody, source: exprSource(fnBody.returnExpr, fn.body, sf) };
   }
   const initObj = ts.isArrowFunction(initRaw)
     ? asObj(parseFnBody(initRaw, sf).returnExpr, "initial()")
@@ -893,7 +908,7 @@ function parseFlowObj(
   for (const [iName, fnExpr] of objProps(asObj(props.get("invariants"), "invariants"))) {
     const fn = asArrow(fnExpr, `invariants.${iName}`);
     const fnBody = parseFnBody(fn, sf);
-    invariants.push({ name: iName, bindings: parseBindings(fn, sf), fnBody, source: fnBody.returnExpr.getText(sf).replace(/\s+/g, " ") });
+    invariants.push({ name: iName, bindings: parseBindings(fn, sf), fnBody, source: exprSource(fnBody.returnExpr, fn.body, sf) });
   }
 
   const transRaw = unwrap(props.get("transitions")!);

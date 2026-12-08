@@ -2039,4 +2039,119 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       `expected state-to-enum auto-lemma, got ${JSON.stringify(repSE.results[0].autoLemmas)}`,
     );
   });
+
+  test("v0.5.19: invariant early-return if, trailing const after nested if, record-field --exclude, sentinel-count & zero-guarded eq synthesis", async () => {
+    // 1. Early-return if in invariants + trailing const after nested if without else + record-field --exclude
+    const ifAndRecExclSrc = `
+      import { defineFlow } from "invar-ts";
+      export const InvIfAndRecExclFlow = defineFlow({
+        name: "InvIfAndRecExclFlow",
+        states: ["active"] as const,
+        params: { fixEnabled: { type: "bool" } },
+        records: {
+          items: { count: 2, initial: (i) => ({ locked: i === 0 }) },
+        },
+        initial: () => ({ status: "active" as const, flagA: true, flagB: false, leaked: false }),
+        invariants: {
+          noLeak: ({ s }) => {
+            if (!s.leaked) return true;
+            return false;
+          },
+        },
+        transitions: (t) => ({
+          act: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "items" } },
+            apply: ({ s, p, records, args }) => {
+              if (p.fixEnabled) {
+                if (s.flagA) {
+                  return s;
+                }
+              }
+              const hitLocked = records.items[args.id].locked;
+              return { ...s, leaked: s.leaked || hitLocked || !hitLocked };
+            },
+          }),
+          unlock0: t.on({
+            from: ["active"],
+            apply: ({ s }) => s,
+            applyRecords: { items: { at: () => 0, update: () => ({ locked: false }) } },
+          }),
+        }),
+      });
+    `;
+    const [repInvFix] = await verifyFlowSource(ifAndRecExclSrc, "inv-if.flow.ts", {
+      replay: false, assume: { fixEnabled: true },
+    });
+    assert.equal(repInvFix.results[0].status, "proven");
+
+    const [repRecExcl] = await verifyFlowSource(ifAndRecExclSrc, "inv-if.flow.ts", {
+      replay: false,
+      assume: { fixEnabled: false },
+      excludeTransitions: ["act[records.items[0].locked=true]"],
+    });
+    assert.equal(repRecExcl.results[0].status, "violated");
+    // Must unlock0 first because act is excluded while records.items[0].locked === true
+    assert.equal(repRecExcl.results[0].trace?.steps[0].action, "unlock0");
+    assert.equal(repRecExcl.results[0].trace?.steps[1].action, "act");
+
+    // 2. Sentinel-int count conservation: s.registered === records.slots.filter(r => r.owner >= 0).length
+    const sentinelCountSrc = `
+      import { defineFlow } from "invar-ts";
+      export const SentinelCountFlow = defineFlow({
+        name: "SentinelCountFlow",
+        states: ["active"] as const,
+        records: { slots: { count: 2, initial: () => ({ owner: -1 }) } },
+        initial: () => ({ status: "active" as const, registered: 0 }),
+        invariants: { bounded: ({ s }) => s.registered <= 2 && s.registered >= 0 },
+        transitions: (t) => ({
+          claim: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "slots" }, ws: { type: "int", min: 0, max: 1 } },
+            guard: ({ records, args }) => records.slots[args.id].owner === -1,
+            apply: ({ s }) => ({ ...s, registered: s.registered + 1 }),
+            applyRecords: { slots: { at: ({ args }) => args.id, update: ({ args }) => ({ owner: args.ws }) } },
+          }),
+        }),
+      });
+    `;
+    const [repSC] = await verifyFlowSource(sentinelCountSrc, "sentinel-count.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repSC.results[0].status, "proven");
+    assert.ok(
+      repSC.results[0].autoLemmas?.some((l) => l.includes("s.registered === records.slots.filter(")),
+      `expected sentinel-count auto-lemma, got ${JSON.stringify(repSC.results[0].autoLemmas)}`,
+    );
+
+    // 3. Zero-guarded int equality: s.submits === 0 || s.dbWin === s.curWin
+    const zeroEqSrc = `
+      import { defineFlow } from "invar-ts";
+      export const ZeroGuardedEqFlow = defineFlow({
+        name: "ZeroGuardedEqFlow",
+        states: ["active"] as const,
+        params: { cap: { type: "int", min: 1, max: 3 } },
+        initial: () => ({ status: "active" as const, curWin: 1, dbWin: 0, dbCount: 0, submits: 0 }),
+        invariants: { withinCap: ({ s, p }) => s.submits <= p.cap },
+        transitions: (t) => ({
+          advance: t.on({
+            from: ["active"],
+            apply: ({ s }) => ({ ...s, curWin: s.curWin + 1, submits: 0 }),
+          }),
+          submit: t.on({
+            from: ["active"],
+            guard: ({ s, p }) => s.dbWin < s.curWin || s.dbCount < p.cap,
+            apply: ({ s }) =>
+              s.dbWin < s.curWin
+                ? { ...s, dbWin: s.curWin, dbCount: 1, submits: s.submits + 1 }
+                : { ...s, dbCount: s.dbCount + 1, submits: s.submits + 1 },
+          }),
+        }),
+      });
+    `;
+    const [repZE] = await verifyFlowSource(zeroEqSrc, "zero-eq.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repZE.results[0].status, "proven");
+    assert.ok(
+      repZE.results[0].autoLemmas?.some((l) => l.includes("s.submits === 0") && l.includes("s.curWin") && l.includes("s.dbWin")),
+      `expected zero-guarded eq auto-lemma, got ${JSON.stringify(repZE.results[0].autoLemmas)}`,
+    );
+  });
 });
