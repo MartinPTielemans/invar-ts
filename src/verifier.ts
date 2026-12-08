@@ -487,12 +487,20 @@ async function verifySingleFlow(
       return null;
     };
 
-    const provenInvs = flow.invariants.filter((_, idx) => candSet.has(idx));
+    const knownProvenInvs: ParsedInvariant[] = flow.invariants.filter((_, idx) => candSet.has(idx));
+    const synthPreExprs: string[] = [];
+    const synthPreSet = new Set<string>();
+    const synthLabelMap = new Map<string, string>();
+
+    const allKnownPreExprs = () => [
+      ...knownProvenInvs.map((pi) => enc.invariantExpr(pi, pre, pNames)),
+      ...synthPreExprs,
+    ];
 
     const tryKInduction = async (inv: ParsedInvariant): Promise<number | null> => {
       const limit = Math.min(kInduction, maxDepth);
       if (limit < 2) return null;
-      const assumed = [...provenInvs, inv];
+      const assumed = [...knownProvenInvs, inv];
       for (let k = 2; k <= limit; k++) {
         const u = buildUnrolledSystem(enc, k, `k${k}`, false, false, assume);
         const hyp = Array.from({ length: k }, (_, step) =>
@@ -510,14 +518,20 @@ async function verifySingleFlow(
     const tryHoudiniSynthesis = async (
       inv: ParsedInvariant,
       beforeVals?: Map<string, string>,
-    ): Promise<{ proven: boolean; lemmas: string[]; suggestions: string[] }> => {
-      if (!beforeVals) return { proven: false, lemmas: [], suggestions: [] };
+    ): Promise<{ proven: boolean; lemmas: string[]; activePreExprs: Array<{ label: string; preExpr: string }>; suggestions: string[] }> => {
+      if (!beforeVals) return { proven: false, lemmas: [], activePreExprs: [], suggestions: [] };
 
       type ScalarEntry = { label: string; kind: "int" | "bool" | "enum"; preVar: string; postVar: string; rawVal: string | undefined };
       const scalars: ScalarEntry[] = [];
       for (const f of flow.fields) {
-        if (f.kind === "int" || f.kind === "bool" || f.kind === "enum") {
-          scalars.push({ label: `s.${f.name}`, kind: f.kind, preVar: pre.s[f.name], postVar: post.s[f.name], rawVal: beforeVals.get(pre.s[f.name]) });
+        if (f.kind === "int" || f.kind === "bool" || f.kind === "enum" || f.kind === "state") {
+          scalars.push({
+            label: `s.${f.name}`,
+            kind: f.kind === "state" ? "enum" : f.kind,
+            preVar: pre.s[f.name],
+            postVar: post.s[f.name],
+            rawVal: beforeVals.get(pre.s[f.name]),
+          });
         }
       }
       for (const g of flow.actors) {
@@ -555,69 +569,181 @@ async function verifySingleFlow(
 
       type CandLemma = { label: string; preExpr: string; postExpr: string };
       const cands: CandLemma[] = [];
+      const seenCand = new Set<string>();
+      const pushCand = (c: CandLemma) => {
+        if (seenCand.has(c.preExpr)) return;
+        seenCand.add(c.preExpr);
+        cands.push(c);
+      };
       const ints = scalars.filter((x) => x.kind === "int").slice(0, 14);
       const bools = scalars.filter((x) => x.kind === "bool").slice(0, 12);
       const enums = scalars.filter((x) => x.kind === "enum").slice(0, 10);
+      const intParams = flow.params.filter((p) => p.kind === "int");
 
+      // Family 1: Non-negativity / positivity bounds
+      let famCount = 0;
       for (const a of ints) {
         const av = parseSmtInt(a.rawVal ?? "0");
-        if (av < 0 && cands.length < 32) {
-          cands.push({ label: `${a.label} >= 0`, preExpr: `(>= ${a.preVar} 0)`, postExpr: `(>= ${a.postVar} 0)` });
+        if (av < 0 && famCount < 16) {
+          pushCand({ label: `${a.label} >= 0`, preExpr: `(>= ${a.preVar} 0)`, postExpr: `(>= ${a.postVar} 0)` });
+          famCount++;
         }
-        if (av < 1 && cands.length < 32) {
-          cands.push({ label: `${a.label} >= 1`, preExpr: `(>= ${a.preVar} 1)`, postExpr: `(>= ${a.postVar} 1)` });
+        if (av < 1 && famCount < 16) {
+          pushCand({ label: `${a.label} >= 1`, preExpr: `(>= ${a.preVar} 1)`, postExpr: `(>= ${a.postVar} 1)` });
+          famCount++;
         }
+      }
+
+      // Family 2: Pairwise integer comparisons (a <= b, a < b)
+      famCount = 0;
+      for (const a of ints) {
+        const av = parseSmtInt(a.rawVal ?? "0");
         for (const b of ints) {
-          if (a === b) continue;
+          if (a === b || famCount >= 36) continue;
           const bv = parseSmtInt(b.rawVal ?? "0");
-          if (av >= bv && cands.length < 44) {
-            cands.push({ label: `${a.label} <= ${b.label}`, preExpr: `(<= ${a.preVar} ${b.preVar})`, postExpr: `(<= ${a.postVar} ${b.postVar})` });
+          if (av >= bv) {
+            pushCand({ label: `${a.label} <= ${b.label}`, preExpr: `(<= ${a.preVar} ${b.preVar})`, postExpr: `(<= ${a.postVar} ${b.postVar})` });
+            famCount++;
+            if (famCount < 36) {
+              pushCand({ label: `${a.label} < ${b.label}`, preExpr: `(< ${a.preVar} ${b.preVar})`, postExpr: `(< ${a.postVar} ${b.postVar})` });
+              famCount++;
+            }
           }
-          if (av >= bv && cands.length < 52) {
-            cands.push({ label: `${a.label} < ${b.label}`, preExpr: `(< ${a.preVar} ${b.preVar})`, postExpr: `(< ${a.postVar} ${b.postVar})` });
+        }
+      }
+
+      // Family 3: Param comparisons (a <= p.k, a < p.k)
+      famCount = 0;
+      for (const a of ints) {
+        const av = parseSmtInt(a.rawVal ?? "0");
+        for (const p of intParams) {
+          if (famCount >= 24) break;
+          const pv = parseSmtInt(beforeVals.get(pNames[p.name]) ?? "0");
+          if (av >= pv) {
+            pushCand({ label: `${a.label} <= p.${p.name}`, preExpr: `(<= ${a.preVar} ${pNames[p.name]})`, postExpr: `(<= ${a.postVar} ${pNames[p.name]})` });
+            famCount++;
+            pushCand({ label: `${a.label} < p.${p.name}`, preExpr: `(< ${a.preVar} ${pNames[p.name]})`, postExpr: `(< ${a.postVar} ${pNames[p.name]})` });
+            famCount++;
           }
-          // Guarded relational lemmas: !flag || a < b, !flag || a <= b (essential for revocation/version proofs)
-          for (const fl of bools) {
-            if (cands.length >= 88) break;
+        }
+      }
+
+      // Family 4: Pairwise sum bounds (a + b <= p.k, a + b <= c)
+      famCount = 0;
+      const sumInts = ints.slice(0, 8);
+      for (let ii = 0; ii < sumInts.length && famCount < 24; ii++) {
+        const a = sumInts[ii];
+        const av = parseSmtInt(a.rawVal ?? "0");
+        for (let jj = ii + 1; jj < sumInts.length && famCount < 24; jj++) {
+          const b = sumInts[jj];
+          const bv = parseSmtInt(b.rawVal ?? "0");
+          for (const p of intParams) {
+            if (famCount >= 24) break;
+            const pv = parseSmtInt(beforeVals.get(pNames[p.name]) ?? "0");
+            if (av + bv > pv) {
+              pushCand({
+                label: `${a.label} + ${b.label} <= p.${p.name}`,
+                preExpr: `(<= (+ ${a.preVar} ${b.preVar}) ${pNames[p.name]})`,
+                postExpr: `(<= (+ ${a.postVar} ${b.postVar}) ${pNames[p.name]})`,
+              });
+              famCount++;
+            }
+          }
+          for (const cc of sumInts) {
+            if (cc === a || cc === b || famCount >= 24) continue;
+            const cv = parseSmtInt(cc.rawVal ?? "0");
+            if (av + bv > cv) {
+              pushCand({
+                label: `${a.label} + ${b.label} <= ${cc.label}`,
+                preExpr: `(<= (+ ${a.preVar} ${b.preVar}) ${cc.preVar})`,
+                postExpr: `(<= (+ ${a.postVar} ${b.postVar}) ${cc.postVar})`,
+              });
+              famCount++;
+            }
+          }
+        }
+      }
+
+      // Family 5: Boolean implications (!b1 || b2)
+      famCount = 0;
+      for (const a of bools) {
+        if (a.rawVal !== "true") continue;
+        for (const b of bools) {
+          if (a === b || b.rawVal !== "false" || famCount >= 20) continue;
+          pushCand({ label: `!${a.label} || ${b.label}`, preExpr: `(=> ${a.preVar} ${b.preVar})`, postExpr: `(=> ${a.postVar} ${b.postVar})` });
+          famCount++;
+        }
+      }
+
+      // Family 6: Bool-guarded integer comparisons (!fl || a < b, !fl || a <= b, fl || a < b)
+      famCount = 0;
+      for (const fl of bools) {
+        for (const a of ints) {
+          const av = parseSmtInt(a.rawVal ?? "0");
+          for (const b of ints) {
+            if (a === b || famCount >= 32) continue;
+            const bv = parseSmtInt(b.rawVal ?? "0");
             if (fl.rawVal === "true") {
               if (av >= bv) {
-                cands.push({ label: `!${fl.label} || ${a.label} < ${b.label}`, preExpr: `(=> ${fl.preVar} (< ${a.preVar} ${b.preVar}))`, postExpr: `(=> ${fl.postVar} (< ${a.postVar} ${b.postVar}))` });
+                pushCand({ label: `!${fl.label} || ${a.label} < ${b.label}`, preExpr: `(=> ${fl.preVar} (< ${a.preVar} ${b.preVar}))`, postExpr: `(=> ${fl.postVar} (< ${a.postVar} ${b.postVar}))` });
+                famCount++;
               }
-              if (av > bv) {
-                cands.push({ label: `!${fl.label} || ${a.label} <= ${b.label}`, preExpr: `(=> ${fl.preVar} (<= ${a.preVar} ${b.preVar}))`, postExpr: `(=> ${fl.postVar} (<= ${a.postVar} ${b.postVar}))` });
+              if (av > bv && famCount < 32) {
+                pushCand({ label: `!${fl.label} || ${a.label} <= ${b.label}`, preExpr: `(=> ${fl.preVar} (<= ${a.preVar} ${b.preVar}))`, postExpr: `(=> ${fl.postVar} (<= ${a.postVar} ${b.postVar}))` });
+                famCount++;
               }
-            } else if (fl.rawVal === "false") {
-              if (av >= bv) {
-                cands.push({ label: `${fl.label} || ${a.label} < ${b.label}`, preExpr: `(=> (not ${fl.preVar}) (< ${a.preVar} ${b.preVar}))`, postExpr: `(=> (not ${fl.postVar}) (< ${a.postVar} ${b.postVar}))` });
+            } else if (fl.rawVal === "false" && av >= bv) {
+              pushCand({ label: `${fl.label} || ${a.label} < ${b.label}`, preExpr: `(=> (not ${fl.preVar}) (< ${a.preVar} ${b.preVar}))`, postExpr: `(=> (not ${fl.postVar}) (< ${a.postVar} ${b.postVar}))` });
+              famCount++;
+            }
+          }
+        }
+      }
+
+      // Family 7: Enum & state-guarded templates (e !== val, !b || e !== val, e !== val || a < b, e !== val || b)
+      famCount = 0;
+      for (const e of enums) {
+        const idx = parseSmtInt(e.rawVal ?? "0");
+        const sym = enc.symbolTable[idx];
+        if (sym === undefined) continue;
+        const eqPre = `(= ${e.preVar} ${smtInt(idx)})`;
+        const eqPost = `(= ${e.postVar} ${smtInt(idx)})`;
+        pushCand({ label: `${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(not ${eqPre})`, postExpr: `(not ${eqPost})` });
+        for (const fl of bools) {
+          if (famCount >= 36) break;
+          if (fl.rawVal === "true") {
+            pushCand({ label: `!${fl.label} || ${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(=> ${fl.preVar} (not ${eqPre}))`, postExpr: `(=> ${fl.postVar} (not ${eqPost}))` });
+            famCount++;
+          } else if (fl.rawVal === "false") {
+            pushCand({ label: `${e.label} !== ${JSON.stringify(sym)} || ${fl.label}`, preExpr: `(=> ${eqPre} ${fl.preVar})`, postExpr: `(=> ${eqPost} ${fl.postVar})` });
+            famCount++;
+          }
+        }
+        for (const a of ints) {
+          const av = parseSmtInt(a.rawVal ?? "0");
+          for (const b of ints) {
+            if (a === b || famCount >= 48) continue;
+            const bv = parseSmtInt(b.rawVal ?? "0");
+            if (av >= bv) {
+              pushCand({
+                label: `${e.label} !== ${JSON.stringify(sym)} || ${a.label} < ${b.label}`,
+                preExpr: `(=> ${eqPre} (< ${a.preVar} ${b.preVar}))`,
+                postExpr: `(=> ${eqPost} (< ${a.postVar} ${b.postVar}))`,
+              });
+              famCount++;
+              if (av > bv && famCount < 48) {
+                pushCand({
+                  label: `${e.label} !== ${JSON.stringify(sym)} || ${a.label} <= ${b.label}`,
+                  preExpr: `(=> ${eqPre} (<= ${a.preVar} ${b.preVar}))`,
+                  postExpr: `(=> ${eqPost} (<= ${a.postVar} ${b.postVar}))`,
+                });
+                famCount++;
               }
             }
           }
         }
-        for (const p of flow.params) {
-          if (p.kind !== "int") continue;
-          const pv = parseSmtInt(beforeVals.get(pNames[p.name]) ?? "0");
-          if (av > pv && cands.length < 96) {
-            cands.push({ label: `${a.label} <= p.${p.name}`, preExpr: `(<= ${a.preVar} ${pNames[p.name]})`, postExpr: `(<= ${a.postVar} ${pNames[p.name]})` });
-          }
-        }
       }
-      for (const a of bools) {
-        if (a.rawVal !== "true") continue;
-        for (const b of bools) {
-          if (a === b || b.rawVal !== "false") continue;
-          if (cands.length < 112) {
-            cands.push({ label: `!${a.label} || ${b.label}`, preExpr: `(=> ${a.preVar} ${b.preVar})`, postExpr: `(=> ${a.postVar} ${b.postVar})` });
-          }
-        }
-      }
-      for (const e of enums) {
-        const idx = parseSmtInt(e.rawVal ?? "0");
-        const sym = enc.symbolTable[idx];
-        if (sym !== undefined && cands.length < 120) {
-          cands.push({ label: `${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(not (= ${e.preVar} ${smtInt(idx)}))`, postExpr: `(not (= ${e.postVar} ${smtInt(idx)}))` });
-        }
-      }
-      if (cands.length === 0) return { proven: false, lemmas: [], suggestions: [] };
+      if (cands.length === 0) return { proven: false, lemmas: [], activePreExprs: [], suggestions: [] };
 
       // Step 1: filter to candidates that hold at init
       const baseChecks = await backend.runBatch(
@@ -625,11 +751,10 @@ async function verifySingleFlow(
         cands.map((c) => ({ assertions: [...initAsserts, `(not ${c.preExpr})`] })),
       );
       let active = cands.filter((_, idx) => baseChecks[idx].status === "unsat");
-      const basePassingLabels = active.slice(0, 3).map((c) => c.label);
-      if (active.length === 0) return { proven: false, lemmas: [], suggestions: [] };
+      if (active.length === 0) return { proven: false, lemmas: [], activePreExprs: [], suggestions: [] };
 
-      // Step 2: Houdini fixed-point 1-induction over (provenInvs ∪ active)
-      const provenPreExprs = provenInvs.map((pi) => enc.invariantExpr(pi, pre, pNames));
+      // Step 2: Houdini fixed-point 1-induction over (knownProven ∪ active)
+      const provenPreExprs = allKnownPreExprs();
       let houdiniConverged = false;
       const maxRounds = Math.min(active.length + 1, 20);
       for (let round = 0; round < maxRounds && active.length > 0; round++) {
@@ -650,10 +775,11 @@ async function verifySingleFlow(
       }
 
       if (!houdiniConverged || active.length === 0) {
-        return { proven: false, lemmas: [], suggestions: basePassingLabels };
+        // Soundness: never suggest unverified base-only candidates that might be false in reachable states.
+        return { proven: false, lemmas: [], activePreExprs: [], suggestions: [] };
       }
 
-      // Step 3: check if (provenInvs ∪ active ∪ inv) now proves inv inductively!
+      // Step 3: check if (knownProven ∪ active ∪ inv) now proves inv inductively!
       const invPre = enc.invariantExpr(inv, pre, pNames);
       const invPost = enc.invariantExpr(inv, post, pNames);
       const [checkTarget] = await backend.runBatch(sharedPreamble, [{
@@ -671,76 +797,166 @@ async function verifySingleFlow(
           }]);
           if (r.status === "unsat") minimal.splice(k, 1);
         }
-        return { proven: true, lemmas: minimal.map((c) => c.label), suggestions: [] };
+        return {
+          proven: true,
+          lemmas: minimal.map((c) => c.label),
+          activePreExprs: active.map((c) => ({ label: c.label, preExpr: c.preExpr })),
+          suggestions: [],
+        };
       }
 
-      return { proven: false, lemmas: [], suggestions: active.slice(0, 3).map((c) => c.label) };
+      const existingSources = new Set(knownProvenInvs.map((pi) => pi.source.replace(/\s+/g, "")));
+      const novelSuggestions = active
+        .filter((c) => !existingSources.has(c.label.replace(/\s+/g, "")))
+        .slice(0, 3)
+        .map((c) => c.label);
+      return {
+        proven: false,
+        lemmas: [],
+        activePreExprs: active.map((c) => ({ label: c.label, preExpr: c.preExpr })),
+        suggestions: novelSuggestions,
+      };
     };
 
-    results = [];
+    const resultByIdx = new Map<number, InvariantResult>();
+    const unresolved: number[] = [];
+
     for (let i = 0; i < flow.invariants.length; i++) {
       const inv = flow.invariants[i];
       const t0 = performance.now();
       if (baseFail.has(i)) {
         const vals = baseFail.get(i)!;
         const trace = { params: enc.decodeValuesToParams(vals, pNames), initial: enc.decodeValuesToSnapshot(vals, pre), steps: [] };
-        results.push({
+        resultByIdx.set(i, {
           name: inv.name, source: inv.source, status: "violated", durationMs: Math.round(performance.now() - t0),
           trace, replay: await maybeReplay(inv.name, trace),
           repairHint: `Initial state violates "${inv.name}" (${inv.source}). Fix initial() or param bounds.`,
         });
       } else if (candSet.has(i)) {
-        results.push({ name: inv.name, source: inv.source, status: "proven", proofMethod: "1-induction", durationMs: Math.max(1, Math.round(batchMs / Math.max(1, flow.invariants.length))) });
+        resultByIdx.set(i, { name: inv.name, source: inv.source, status: "proven", proofMethod: "1-induction", durationMs: Math.max(1, Math.round(batchMs / Math.max(1, flow.invariants.length))) });
       } else {
         const trace = await findCounterexample(inv);
         if (trace) {
           const last = trace.steps[trace.steps.length - 1];
-          results.push({
+          resultByIdx.set(i, {
             name: inv.name, source: inv.source, status: "violated", durationMs: Math.round(performance.now() - t0),
             trace, replay: await maybeReplay(inv.name, trace),
             repairHint: `Violated in ${trace.steps.length} step(s); final action "${last.action}"${last.actorLabel ? ` (${last.actorLabel})` : ""} breaks "${inv.name}". Tighten guard or fix apply().`,
           });
         } else {
-          const provedAtK = await tryKInduction(inv);
-          if (provedAtK !== null) {
-            results.push({
-              name: inv.name, source: inv.source, status: "proven", proofMethod: "k-induction",
-              kInductionDepth: provedAtK, durationMs: Math.round(performance.now() - t0),
-            });
-          } else {
-            const f = indFail.get(i);
-            const synth = await tryHoudiniSynthesis(inv, f?.vals);
-            if (synth.proven) {
-              results.push({
-                name: inv.name, source: inv.source, status: "proven", proofMethod: "houdini-synthesis",
-                autoLemmas: synth.lemmas, durationMs: Math.round(performance.now() - t0),
-              });
-            } else {
-              const inst = f ? enc.actionInstances[f.aIdx] : undefined;
-              const sugTxt = synth.suggestions.length > 0 ? ` Candidate helper(s): ${synth.suggestions.join(", ")}.` : "";
-              results.push({
-                name: inv.name, source: inv.source, status: "not_inductive", durationMs: Math.round(performance.now() - t0),
-                ...(synth.suggestions.length > 0 ? { suggestedLemmas: synth.suggestions } : {}),
-                ...(f && inst
-                  ? {
-                      inductiveWitness: {
-                        action: inst.t.name, actorLabel: inst.label || undefined,
-                        args: enc.decodeValuesToArgs(f.vals, inst.t, actionArgNames[f.aIdx]),
-                        params: enc.decodeValuesToParams(f.vals, pNames),
-                        before: enc.decodeValuesToSnapshot(f.vals, pre),
-                        after: enc.decodeValuesToSnapshot(f.vals, post),
-                      },
-                    }
-                  : {}),
-                repairHint: inst
-                  ? `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close. Add a helper invariant ruling out the spurious before-state of "${inst.t.name}" or raise --k-induction.${sugTxt}`
-                  : `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close.${sugTxt}`,
-              });
-            }
-          }
+          unresolved.push(i);
         }
       }
     }
+
+    // Outer fixpoint over unresolved invariants: newly proven k-induction / Houdini invariants
+    // and converged auto-lemmas are shared with sibling invariants regardless of declaration order.
+    const latestSug = new Map<number, string[]>();
+    let pending = [...unresolved];
+    for (let outer = 0; outer < Math.max(1, unresolved.length) && pending.length > 0; outer++) {
+      let madeProgress = false;
+      const nextPending: number[] = [];
+      for (const i of pending) {
+        const inv = flow.invariants[i];
+        const t0 = performance.now();
+
+        // Fast check: did newly proven siblings / auto-lemmas make inv 1-inductive already?
+        if (knownProvenInvs.length > candSet.size || synthPreExprs.length > 0) {
+          const invPre = enc.invariantExpr(inv, pre, pNames);
+          const invPost = enc.invariantExpr(inv, post, pNames);
+          const knownExprs = allKnownPreExprs();
+          const [recheck] = await backend.runBatch(sharedPreamble, [{
+            decls: allArgDecls,
+            assertions: [smtAnd([...knownExprs, invPre]), smtOr(actionTransExprs), `(not ${invPost})`],
+          }]);
+          if (recheck.status === "unsat") {
+            knownProvenInvs.push(inv);
+            const usedLabels = synthPreExprs.map((e) => synthLabelMap.get(e)).filter((x): x is string => Boolean(x));
+            resultByIdx.set(i, {
+              name: inv.name, source: inv.source, status: "proven",
+              proofMethod: usedLabels.length > 0 ? "houdini-synthesis" : "1-induction",
+              ...(usedLabels.length > 0 ? { autoLemmas: usedLabels.slice(0, 3) } : {}),
+              durationMs: Math.round(performance.now() - t0),
+            });
+            madeProgress = true;
+            continue;
+          }
+          // Refresh spurious witness under expanded hypotheses so Houdini targets the remaining gap
+          const freshQueries = enc.actionInstances.map((inst, aIdx) => ({
+            decls: enc.argDecls(inst.t, actionArgNames[aIdx]),
+            assertions: [smtAnd([...knownExprs, invPre]), actionTransExprs[aIdx], `(not ${invPost})`],
+            getValues: [...allValVars, ...Object.values(actionArgNames[aIdx])],
+          }));
+          const freshRes = await backend.runBatch(sharedPreamble, freshQueries);
+          const hitIdx = freshRes.findIndex((r) => r.status === "sat" && r.values);
+          if (hitIdx >= 0) {
+            indFail.set(i, { aIdx: hitIdx, vals: freshRes[hitIdx].values! });
+          }
+        }
+
+        const provedAtK = await tryKInduction(inv);
+        if (provedAtK !== null) {
+          knownProvenInvs.push(inv);
+          resultByIdx.set(i, {
+            name: inv.name, source: inv.source, status: "proven", proofMethod: "k-induction",
+            kInductionDepth: provedAtK, durationMs: Math.round(performance.now() - t0),
+          });
+          madeProgress = true;
+          continue;
+        }
+
+        const f = indFail.get(i);
+        const synth = await tryHoudiniSynthesis(inv, f?.vals);
+        for (const item of synth.activePreExprs) {
+          if (!synthPreSet.has(item.preExpr)) {
+            synthPreSet.add(item.preExpr);
+            synthPreExprs.push(item.preExpr);
+            synthLabelMap.set(item.preExpr, item.label);
+          }
+        }
+        if (synth.proven) {
+          knownProvenInvs.push(inv);
+          resultByIdx.set(i, {
+            name: inv.name, source: inv.source, status: "proven", proofMethod: "houdini-synthesis",
+            autoLemmas: synth.lemmas, durationMs: Math.round(performance.now() - t0),
+          });
+          madeProgress = true;
+        } else {
+          if (synth.suggestions.length > 0) latestSug.set(i, synth.suggestions);
+          nextPending.push(i);
+        }
+      }
+      pending = nextPending;
+      if (!madeProgress) break;
+    }
+
+    for (const i of pending) {
+      const inv = flow.invariants[i];
+      const f = indFail.get(i);
+      const inst = f ? enc.actionInstances[f.aIdx] : undefined;
+      const suggestions = latestSug.get(i) ?? [];
+      const sugTxt = suggestions.length > 0 ? ` Candidate helper(s): ${suggestions.join(", ")}.` : "";
+      resultByIdx.set(i, {
+        name: inv.name, source: inv.source, status: "not_inductive", durationMs: 0,
+        ...(suggestions.length > 0 ? { suggestedLemmas: suggestions } : {}),
+        ...(f && inst
+          ? {
+              inductiveWitness: {
+                action: inst.t.name, actorLabel: inst.label || undefined,
+                args: enc.decodeValuesToArgs(f.vals, inst.t, actionArgNames[f.aIdx]),
+                params: enc.decodeValuesToParams(f.vals, pNames),
+                before: enc.decodeValuesToSnapshot(f.vals, pre),
+                after: enc.decodeValuesToSnapshot(f.vals, post),
+              },
+            }
+          : {}),
+        repairHint: inst
+          ? `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close. Add a helper invariant ruling out the spurious before-state of "${inst.t.name}" or raise --k-induction.${sugTxt}`
+          : `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close.${sugTxt}`,
+      });
+    }
+
+    results = flow.invariants.map((_, i) => resultByIdx.get(i)!);
   }
 
   // Two-tier anti-vacuity reachability: ~0.08ms BFS first, Z3 stutter fallback only for unreached

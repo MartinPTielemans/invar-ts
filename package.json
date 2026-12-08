@@ -1,6 +1,6 @@
 {
   "name": "invar-ts",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Compile-time formal invariants, multi-actor flow proofs, runtime trace conformance, MCP server, and semantic PR guardrails for TypeScript.",
   "license": "MIT",
   "repository": {

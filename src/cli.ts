@@ -93,7 +93,8 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
       console.log(`  ${c.y}! NOT INDUCTIVE${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${res.durationMs}ms)${c.r}`);
       if (res.inductiveWitness) {
         const w = res.inductiveWitness;
-        console.log(`    ${c.d}spurious step: ${fmtCall(w.action, w.actorLabel, w.args)} from ${fmtSnap(w.before)}${c.r}`);
+        const pTxt = Object.keys(w.params).length ? ` with params ${fmtObj(w.params)}` : "";
+        console.log(`    ${c.d}spurious step${pTxt}: ${fmtCall(w.action, w.actorLabel, w.args)} from ${fmtSnap(w.before)}${c.r}`);
       }
       if (res.suggestedLemmas?.length) {
         console.log(`    ${c.cy}suggested helper(s):${c.r} ${res.suggestedLemmas.join(", ")}`);
@@ -243,7 +244,7 @@ async function runWatch(files: string[], opts: { maxDepth: number; kInduction: n
 async function main() {
   const raw = process.argv.slice(2);
   if (!raw.length || raw.includes("--help") || raw.includes("-h")) {
-    console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--assume k=v] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
+    console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
     process.exit(0);
   }
 

@@ -469,7 +469,7 @@ export function createSmtEncoder(flow: ParsedFlow) {
   ): string {
     if (!f.initialExpr) return encodeValue(f.kind, f.initialLiteral!);
     const baseRowEnv: SmtEnv = {
-      bindings: {},
+      bindings: r.initialParamName ? { p: r.initialParamName } : {},
       snap,
       pNames,
       ...(r.indexParamName ? { scalarLocals: { [r.indexParamName]: smtInt(idx) } } : {}),
@@ -631,7 +631,10 @@ export function createSmtEncoder(flow: ParsedFlow) {
         ? [f.initialLiteral, f.initialLiteral]
         : f.initialExpr
           ? exprInterval(f.initialExpr, {
-              bindings: r.indexParamName ? { index: r.indexParamName } : {},
+              bindings: {
+                ...(r.indexParamName ? { index: r.indexParamName } : {}),
+                ...(r.initialParamName ? { p: r.initialParamName } : {}),
+              },
               args: [],
               locals: r.initialLocals,
               indexRange: [0, r.count - 1],

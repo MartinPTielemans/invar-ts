@@ -25,6 +25,7 @@ export interface RecordGroupSpec {
   name: string;
   count: number;
   indexParamName?: string;
+  initialParamName?: string;
   initialLocals: LocalBinding[];
   fields: FieldSpec[];
 }
@@ -673,10 +674,12 @@ function parseFlowObj(
       const rp = objProps(asObj(rExpr, `records.${rName}`));
       const initRaw = unwrap(rp.get("initial")!);
       let indexParamName: string | undefined;
+      let initialParamName: string | undefined;
       let initialLocals: LocalBinding[] = [];
       let initObj: ts.ObjectLiteralExpression;
       if (ts.isArrowFunction(initRaw)) {
         indexParamName = initRaw.parameters[0]?.name.getText(sf);
+        initialParamName = initRaw.parameters[1]?.name.getText(sf);
         const parsed = parseFnBody(initRaw, sf);
         initialLocals = parsed.locals;
         initObj = asObj(parsed.returnExpr, `records.${rName}.initial()`);
@@ -687,7 +690,15 @@ function parseFlowObj(
       for (const [fName, fExpr] of objProps(initObj)) {
         const lit = tryLit(fExpr);
         const explicit = extractExplicitEnumType(fExpr, enums);
-        const inferred = inferExprKind(fExpr, enums);
+        let inferred = inferExprKind(fExpr, enums);
+        if (lit === undefined && inferred.kind === "int" && initialParamName) {
+          const u = unwrap(fExpr);
+          if (ts.isPropertyAccessExpression(u) && ts.isIdentifier(unwrap(u.expression)) && (unwrap(u.expression) as ts.Identifier).text === initialParamName) {
+            const pDef = params.find((p) => p.name === u.name.text);
+            if (pDef?.kind === "enum") inferred = { kind: "enum", enumValues: pDef.enumValues };
+            else if (pDef?.kind === "bool") inferred = { kind: "bool" };
+          }
+        }
         const spec: FieldSpec = {
           name: fName,
           kind: inferred.kind,
@@ -702,6 +713,7 @@ function parseFlowObj(
         name: rName,
         count: Number(parseLit(rp.get("count")!)),
         ...(indexParamName ? { indexParamName } : {}),
+        ...(initialParamName ? { initialParamName } : {}),
         initialLocals,
         fields: rFields,
       });

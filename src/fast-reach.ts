@@ -255,7 +255,7 @@ export function findFastReachableTransitions(
       r.name,
       Array.from({ length: r.count }, (_, idx) => {
         const baseEnv: EvalEnv = {
-          bindings: {},
+          bindings: r.initialParamName ? { p: r.initialParamName } : {},
           s: initS,
           p,
           d: {},

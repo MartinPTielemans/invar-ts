@@ -56,12 +56,15 @@ export interface ActorDef<A extends Record<string, PrimitiveValue> = Record<stri
 }
 export type ActorsSchema = Record<string, ActorDef<any>>;
 
-export interface RecordDef<Rec extends Record<string, PrimitiveValue> = Record<string, PrimitiveValue>> {
+export interface RecordDef<
+  Rec extends Record<string, PrimitiveValue> = Record<string, PrimitiveValue>,
+  P extends ParamsSchema = ParamsSchema,
+> {
   count: number;
-  initial: Rec | ((index: number) => Rec);
+  initial: Rec | ((index: number, p: ResolvedParams<NoInfer<P>>) => Rec);
 }
 export type RecordsSchema = Record<string, Record<string, PrimitiveValue>>;
-export type RecordDefs<R extends RecordsSchema> = { [K in keyof R]: RecordDef<R[K]> };
+export type RecordDefs<R extends RecordsSchema, P extends ParamsSchema = ParamsSchema> = { [K in keyof R]: RecordDef<R[K], P> };
 
 type Widen<V> = V extends number
   ? number
@@ -179,7 +182,7 @@ export interface FlowConfig<
   enums?: Record<string, readonly string[]>;
   params?: P;
   actors?: A;
-  records?: RecordDefs<R>;
+  records?: RecordDefs<R, P>;
   initial: State | ((p: ResolvedParams<P>) => State);
   derived?: DerivedSchema<State, P, A, R, D>;
   invariants: Record<InvKey, (ctx: InvariantCtx<State, P, A, R, D>) => boolean>;
@@ -279,7 +282,7 @@ export function defineFlow<
       Object.entries(config.records ?? {}).map(([k, def]) => [
         k,
         Array.from({ length: def.count }, (_, idx) =>
-          typeof def.initial === "function" ? { ...def.initial(idx) } : { ...def.initial },
+          typeof def.initial === "function" ? { ...def.initial(idx, p) } : { ...def.initial },
         ),
       ]),
     );

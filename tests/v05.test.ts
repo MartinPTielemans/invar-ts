@@ -231,4 +231,162 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("v0.5.1: state-guarded (status !== x || a < b) and sum (a + b <= p.limit) Houdini synthesis", async () => {
+    const trashSrc = `
+      import { defineFlow } from "invar-ts";
+      export const TrashCountFlow = defineFlow({
+        name: "TrashCountFlow",
+        states: ["active", "trashed"] as const,
+        initial: () => ({ status: "active" as "active" | "trashed", trashes: 0, restores: 0 }),
+        invariants: {
+          restoresWithinTrashes: ({ s }) => s.restores <= s.trashes,
+        },
+        transitions: (t) => ({
+          trash: t.on({
+            from: ["active"],
+            apply: ({ s }) => ({ ...s, status: "trashed" as const, trashes: s.trashes + 1 }),
+          }),
+          restore: t.on({
+            from: ["trashed"],
+            apply: ({ s }) => ({ ...s, status: "active" as const, restores: s.restores + 1 }),
+          }),
+        }),
+      });
+    `;
+    const [trashRep] = await verifyFlowSource(trashSrc, "trash-count.flow.ts", {
+      replay: false,
+      kInduction: 1,
+    });
+    assert.equal(trashRep.results[0].status, "proven");
+    assert.equal(trashRep.results[0].proofMethod, "houdini-synthesis");
+
+    const quotaSrc = `
+      import { defineFlow } from "invar-ts";
+      export const QuotaSumFlow = defineFlow({
+        name: "QuotaSumFlow",
+        states: ["active"] as const,
+        params: { limit: { min: 1 } },
+        initial: () => ({ status: "active" as const, used: 0, reserved: 0 }),
+        invariants: {
+          usedWithinLimit: ({ s, p }) => s.used <= p.limit,
+        },
+        transitions: (t) => ({
+          reserve: t.on({
+            from: ["active"],
+            guard: ({ s, p }) => s.used + s.reserved < p.limit,
+            apply: ({ s }) => ({ ...s, reserved: s.reserved + 1 }),
+          }),
+          commit: t.on({
+            from: ["active"],
+            guard: ({ s }) => s.reserved > 0,
+            apply: ({ s }) => ({ ...s, reserved: s.reserved - 1, used: s.used + 1 }),
+          }),
+        }),
+      });
+    `;
+    const [quotaRep] = await verifyFlowSource(quotaSrc, "quota-sum.flow.ts", {
+      replay: false,
+      kInduction: 1,
+    });
+    assert.equal(quotaRep.results[0].status, "proven");
+    assert.equal(quotaRep.results[0].proofMethod, "houdini-synthesis");
+    assert.ok(quotaRep.results[0].autoLemmas?.some((l) => l.includes("+") && l.includes("p.limit")));
+  });
+
+  test("v0.5.1: Houdini auto-lemmas & newly proven invariants propagate across sibling invariants regardless of order", async () => {
+    const src = `
+      import { defineFlow } from "invar-ts";
+      export const SiblingPropagationFlow = defineFlow({
+        name: "SiblingPropagationFlow",
+        states: ["active"] as const,
+        initial: () => ({
+          status: "active" as const,
+          tokenRev: 1,
+          stolenRev: 0,
+          resetDone: false,
+          postResetCalls: 0,
+          intruderEvicted: true,
+        }),
+        invariants: {
+          // Declared FIRST, depends on the lemma synthesized for the second invariant!
+          noPostResetCalls: ({ s }) => s.postResetCalls === 0,
+          resetEvictsIntruder: ({ s }) => !s.resetDone || s.intruderEvicted,
+        },
+        transitions: (t) => ({
+          steal: t.on({
+            from: ["active"],
+            guard: ({ s }) => !s.resetDone,
+            apply: ({ s }) => ({ ...s, stolenRev: s.tokenRev }),
+          }),
+          resetPassword: t.on({
+            from: ["active"],
+            guard: ({ s }) => !s.resetDone,
+            apply: ({ s }) => ({ ...s, resetDone: true, tokenRev: s.tokenRev + 1, intruderEvicted: true }),
+          }),
+          callWithStolen: t.on({
+            from: ["active"],
+            guard: ({ s }) => s.stolenRev > 0 && s.stolenRev >= s.tokenRev,
+            apply: ({ s }) => ({
+              ...s,
+              postResetCalls: s.resetDone ? s.postResetCalls + 1 : s.postResetCalls,
+              intruderEvicted: s.resetDone ? false : s.intruderEvicted,
+            }),
+          }),
+        }),
+      });
+    `;
+    const [rep] = await verifyFlowSource(src, "sibling-prop.flow.ts", {
+      replay: false,
+      kInduction: 1,
+    });
+    assert.equal(rep.results[0].status, "proven");
+    assert.equal(rep.results[1].status, "proven");
+  });
+
+  test("v0.5.1: records.initial(index, p) supports symbolic params in Z3 and JS runtime", async () => {
+    const src = `
+      import { defineFlow } from "invar-ts";
+      export const ParamRecordInitFlow = defineFlow({
+        name: "ParamRecordInitFlow",
+        states: ["active"] as const,
+        params: {
+          initRole: { enum: ["admin", "member"] as const },
+          quota: { min: 1, max: 5 },
+        },
+        records: {
+          users: {
+            count: 2,
+            initial: (i, p) => ({
+              role: (i === 0 ? p.initRole : "member") as "admin" | "member",
+              credits: p.quota,
+            }),
+          },
+        },
+        initial: () => ({ status: "active" as const, spent: 0 }),
+        invariants: {
+          neverOverspend: ({ records }) => records.users.every((u) => u.credits >= 0),
+          user1NeverAdmin: ({ records }) => records.users[1].role === "member",
+        },
+        transitions: (t) => ({
+          spend: t.on({
+            from: ["active"],
+            args: { uid: { type: "index", record: "users" } },
+            guard: ({ records, args }) => records.users[args.uid].credits > 0,
+            apply: ({ s }) => ({ ...s, spent: s.spent + 1 }),
+            applyRecords: {
+              users: {
+                at: ({ args }) => args.uid,
+                update: ({ record }) => ({ ...record, credits: record.credits - 1 }),
+              },
+            },
+          }),
+        }),
+      });
+    `;
+    const [rep] = await verifyFlowSource(src, "param-record-init.flow.ts", { replay: false });
+    assert.equal(rep.results[0].status, "proven");
+    assert.equal(rep.results[1].status, "proven");
+    assert.ok(rep.reachability.every((r) => r.reachable));
+  });
 });
