@@ -72,6 +72,14 @@ export interface ReachabilityResult {
   disabledByExclude?: boolean;
   unreachableDueToExclude?: boolean;
 }
+export interface BoolParamSplitSummary {
+  param: string;
+  violatedValue: boolean;
+  oppositeValue: boolean;
+  oppositeProven: number;
+  oppositeTotal: number;
+  oppositeAllProven: boolean;
+}
 export interface FlowVerificationReport {
   flowName: string;
   exportName?: string;
@@ -88,6 +96,7 @@ export interface FlowVerificationReport {
   excludedTransitions?: string[];
   results: InvariantResult[];
   reachability: ReachabilityResult[];
+  boolParamSplits?: BoolParamSplitSummary[];
   smtFiles?: string[];
   totalDurationMs: number;
 }
@@ -715,9 +724,10 @@ async function verifySingleFlow(
     excludeTransitions?: string[];
     spacer: boolean;
     spacerTimeoutMs: number;
+    skipBoolSplit?: boolean;
   },
 ): Promise<FlowVerificationReport> {
-  const { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir, assume, excludeTransitions, spacer, spacerTimeoutMs } = opts;
+  const { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir, assume, excludeTransitions, spacer, spacerTimeoutMs, skipBoolSplit } = opts;
   const flowStart = performance.now();
   const enc = createSmtEncoder(flow);
   const excludes = parseExcludes(flow, enc, excludeTransitions);
@@ -3502,6 +3512,45 @@ async function verifySingleFlow(
     }
   }
 
+  let boolParamSplits: BoolParamSplitSummary[] | undefined;
+  const hasAssumed = Boolean(assume && Object.keys(assume).length > 0);
+  const violatedResults = results.filter((r) => r.status === "violated");
+  if (!skipBoolSplit && !hasAssumed && violatedResults.length > 0) {
+    const freeBools = flow.params.filter((p) => p.kind === "bool");
+    if (freeBools.length === 1) {
+      const bp = freeBools[0];
+      const traceVals = violatedResults
+        .map((r) => r.trace?.params[bp.name])
+        .filter((v): v is boolean => typeof v === "boolean");
+      if (traceVals.length > 0 && traceVals.every((v) => v === traceVals[0])) {
+        const violatedValue = traceVals[0];
+        const oppositeValue = !violatedValue;
+        const oppReport = await verifySingleFlow(backend, flow, {
+          maxDepth,
+          kInduction,
+          checkReachability: false,
+          shouldReplay: false,
+          assume: { [bp.name]: oppositeValue },
+          excludeTransitions,
+          spacer,
+          spacerTimeoutMs,
+          skipBoolSplit: true,
+        });
+        const oppositeProven = oppReport.results.filter((r) => r.status === "proven").length;
+        boolParamSplits = [
+          {
+            param: bp.name,
+            violatedValue,
+            oppositeValue,
+            oppositeProven,
+            oppositeTotal: oppReport.results.length,
+            oppositeAllProven: oppositeProven === oppReport.results.length,
+          },
+        ];
+      }
+    }
+  }
+
   return {
     flowName: flow.name, ...(flow.exportName ? { exportName: flow.exportName } : {}), filePath: flow.filePath, solver: backend.kind, maxDepth,
     stateCount: flow.states.length, paramCount: flow.params.length, derivedCount: flow.derived.length,
@@ -3510,7 +3559,9 @@ async function verifySingleFlow(
     transitionCount: flow.transitions.length,
     ...(assume && Object.keys(assume).length > 0 ? { assumedParams: assume } : {}),
     ...(hasAnyExclude ? { excludedTransitions: excludes.labels } : {}),
-    results, reachability, ...(emitSmtDir ? { smtFiles } : {}),
+    results, reachability,
+    ...(boolParamSplits ? { boolParamSplits } : {}),
+    ...(emitSmtDir ? { smtFiles } : {}),
     totalDurationMs: Math.round(performance.now() - flowStart),
   };
 }

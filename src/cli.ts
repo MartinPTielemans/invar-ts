@@ -127,7 +127,16 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepthOpt?: num
       if (res.trace) {
         const pTxt = Object.keys(res.trace.params).length ? ` with params ${fmtObj(res.trace.params)}` : "";
         const initNote = res.trace.steps.length === 0 ? " (violated in initial state)" : "";
-        console.log(`    ${c.red}Counterexample found by Z3${pTxt}${initNote}:${c.r}\n      0. init → ${fmtSnap(res.trace.initial, undefined, true)}`);
+        const hiddenInitRows =
+          quiet && res.trace.steps.length > 0
+            ? Object.values(res.trace.initial.actors ?? {}).reduce((a, l) => a + l.length, 0) +
+              Object.values(res.trace.initial.records ?? {}).reduce((a, l) => a + l.length, 0)
+            : 0;
+        const initDisplay =
+          hiddenInitRows > 0
+            ? `${fmtObj(res.trace.initial.s)} ${c.d}(${hiddenInitRows} actor/record rows omitted in --quiet)${c.r}`
+            : fmtSnap(res.trace.initial, undefined, true);
+        console.log(`    ${c.red}Counterexample found by Z3${pTxt}${initNote}:${c.r}\n      0. init → ${initDisplay}`);
         res.trace.steps.forEach((st, i) => {
           const prevSnap = i === 0 ? res.trace!.initial : res.trace!.steps[i - 1].snapshot;
           const mark = i === res.trace!.steps.length - 1 ? ` ${c.red}← BREAKS ${res.name}${c.r}` : "";
@@ -187,6 +196,14 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepthOpt?: num
   const ok = proven === r.results.length && dead.length === 0;
   const vacNote = vacuous > 0 ? ` (${vacuous} vacuous under --assume)` : "";
   console.log(`  ${ok ? c.g : c.red}${proven}/${r.results.length} invariants proven${vacNote}${dead.length ? `, ${dead.length} dead transition(s)` : ""}${c.r} ${c.d}(${r.totalDurationMs}ms)${c.r}`);
+  if (r.boolParamSplits?.length) {
+    for (const sp of r.boolParamSplits) {
+      const oppTxt = sp.oppositeAllProven
+        ? `${c.g}${sp.oppositeValue} → ${sp.oppositeProven}/${sp.oppositeTotal} proven${c.r}`
+        : `${c.y}${sp.oppositeValue} → ${sp.oppositeProven}/${sp.oppositeTotal} proven${c.r}`;
+      console.log(`  ${c.cy}↳ param ${sp.param}:${c.r} ${c.red}${sp.violatedValue} → violated${c.r} · ${oppTxt} ${c.d}(use --assume ${sp.param}=${sp.oppositeValue})${c.r}`);
+    }
+  }
 }
 
 function fmtSnapPlain(snap: DecodedSnapshot): string {
@@ -326,9 +343,9 @@ async function main() {
   const pkgPath = path.resolve(import.meta.dirname, "../package.json");
   const pkgVersion = (() => {
     try {
-      return (JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string }).version ?? "0.7.1";
+      return (JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string }).version ?? "0.7.2";
     } catch {
-      return "0.7.1";
+      return "0.7.2";
     }
   })();
 

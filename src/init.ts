@@ -475,6 +475,260 @@ export const InviteFlow = defineFlow({
 });
 `,
   },
+  {
+    id: "stale-cache-escrow",
+    fileName: "stale-cache-escrow.flow.ts",
+    title: "Atomic Escrow Balance Reservation",
+    summary: "Proves concurrent requests reserve balance atomically without overdrafting or serving suspended wallets.",
+    source: `import { defineFlow } from "invar-ts";
+
+const MAX_REQ_COST = 5;
+
+export const StaleCacheEscrowFlow = defineFlow({
+  name: "Atomic Escrow Balance Reservation",
+  states: ["active", "suspended"] as const,
+  params: {
+    initialBalance: { min: 1 },
+  },
+  actors: {
+    req: {
+      count: 2,
+      initial: {
+        stage: "idle" as "idle" | "reserved",
+        reservedCost: 0,
+      },
+    },
+  },
+  initial: (p) => ({
+    status: "active" as "active" | "suspended",
+    balance: p.initialBalance,
+    inFlightReserved: 0,
+    spent: 0,
+    servedWhileSuspended: false,
+  }),
+  invariants: {
+    noOverdraft: ({ s, p }) => s.spent + s.inFlightReserved <= p.initialBalance && s.balance >= 0,
+    reservedMatchesActors: ({ s, actors }) =>
+      s.inFlightReserved === actors.req.reduce((acc, r) => acc + r.reservedCost, 0),
+    suspendedNeverServed: ({ s }) => !s.servedWhileSuspended,
+  },
+  transitions: (t) => ({
+    reserveAndStart: t.on({
+      from: "active",
+      actor: "req",
+      args: { cost: { type: "int", min: 1, max: MAX_REQ_COST } },
+      guard: ({ s, actor, args }) =>
+        actor.stage === "idle" && s.balance >= args.cost,
+      apply: ({ s, args }) => ({
+        ...s,
+        balance: s.balance - args.cost,
+        inFlightReserved: s.inFlightReserved + args.cost,
+      }),
+      applyActor: ({ args }) => ({
+        stage: "reserved",
+        reservedCost: args.cost,
+      }),
+    }),
+    settle: t.on({
+      from: ["active", "suspended"],
+      actor: "req",
+      guard: ({ actor }) => actor.stage === "reserved",
+      apply: ({ s, actor }) => ({
+        ...s,
+        inFlightReserved: s.inFlightReserved - actor.reservedCost,
+        spent: s.spent + actor.reservedCost,
+      }),
+      applyActor: () => ({
+        stage: "idle",
+        reservedCost: 0,
+      }),
+    }),
+    suspendWallet: t.on({
+      from: "active",
+      to: "suspended",
+      apply: ({ s }) => ({ ...s }),
+    }),
+  }),
+});
+`,
+  },
+  {
+    id: "dual-write-path",
+    fileName: "dual-write-path.flow.ts",
+    title: "Dual Write-Path Authorization Guard",
+    summary: "Proves both a dedicated admin route and a generic mutation path enforce owner-only access on protected config.",
+    source: `import { defineFlow } from "invar-ts";
+
+export const DualWritePathFlow = defineFlow({
+  name: "Dual Write-Path Authorization Guard",
+  states: ["active"] as const,
+  enums: {
+    Role: ["owner", "editor"] as const,
+  },
+  initial: () => ({
+    status: "active" as const,
+    configVersion: 0,
+    lastWriterRole: "owner" as "owner" | "editor",
+  }),
+  invariants: {
+    onlyOwnersMutateProtectedConfig: ({ s }) => s.lastWriterRole === "owner",
+    nonNegativeVersion: ({ s }) => s.configVersion >= 0,
+  },
+  transitions: (t) => ({
+    dedicatedAdminRoute: t.on({
+      from: "active",
+      args: { role: ["owner", "editor"] as const },
+      guard: ({ args }) => args.role === "owner",
+      apply: ({ s, args }) => ({
+        ...s,
+        configVersion: s.configVersion + 1,
+        lastWriterRole: args.role,
+      }),
+    }),
+    genericMutationPath: t.on({
+      from: "active",
+      args: { role: ["owner", "editor"] as const, touchesProtected: "bool" },
+      guard: ({ args }) => !args.touchesProtected || args.role === "owner",
+      apply: ({ s, args }) => ({
+        ...s,
+        configVersion: args.touchesProtected ? s.configVersion + 1 : s.configVersion,
+        lastWriterRole: args.touchesProtected ? args.role : s.lastWriterRole,
+      }),
+    }),
+  }),
+});
+`,
+  },
+  {
+    id: "mutable-target-token",
+    fileName: "mutable-target-token.flow.ts",
+    title: "Resource-Bound Credential Retargeting",
+    summary: "Proves deleting and recreating a resource under the same ID never replays a stored token against a different target host.",
+    source: `import { defineFlow } from "invar-ts";
+
+export const MutableTargetTokenFlow = defineFlow({
+  name: "Resource-Bound Credential Retargeting",
+  states: ["active"] as const,
+  enums: {
+    Target: ["trusted", "untrusted"] as const,
+  },
+  initial: () => ({
+    status: "active" as const,
+    resourceExists: true,
+    resourceTarget: "trusted" as "trusted" | "untrusted",
+    tokenStored: false,
+    tokenTarget: "trusted" as "trusted" | "untrusted",
+    leakedToWrongTarget: false,
+  }),
+  invariants: {
+    tokenOnlySentToConsentedTarget: ({ s }) => !s.leakedToWrongTarget,
+    storedTokenMatchesLiveTarget: ({ s }) =>
+      !s.tokenStored || (s.resourceExists && s.tokenTarget === s.resourceTarget),
+  },
+  transitions: (t) => ({
+    consentToken: t.on({
+      from: "active",
+      guard: ({ s }) => s.resourceExists && s.resourceTarget === "trusted",
+      apply: ({ s }) => ({
+        ...s,
+        tokenStored: true,
+        tokenTarget: s.resourceTarget,
+      }),
+    }),
+    deleteResource: t.on({
+      from: "active",
+      guard: ({ s }) => s.resourceExists,
+      apply: ({ s }) => ({
+        ...s,
+        resourceExists: false,
+        tokenStored: false,
+      }),
+    }),
+    recreateSameId: t.on({
+      from: "active",
+      args: { target: ["trusted", "untrusted"] as const },
+      guard: ({ s }) => !s.resourceExists,
+      apply: ({ s, args }) => ({
+        ...s,
+        resourceExists: true,
+        resourceTarget: args.target,
+        tokenStored: false,
+      }),
+    }),
+    invokeWithToken: t.on({
+      from: "active",
+      guard: ({ s }) => s.resourceExists && s.tokenStored,
+      apply: ({ s }) => ({
+        ...s,
+        leakedToWrongTarget: s.leakedToWrongTarget || s.resourceTarget !== s.tokenTarget,
+      }),
+    }),
+  }),
+});
+`,
+  },
+  {
+    id: "derived-grant-revocation",
+    fileName: "derived-grant-revocation.flow.ts",
+    title: "Derived Grant Materialization & Revocation",
+    summary: "Proves secondary grants derived from a primary role are always revoked when primary access is removed.",
+    source: `import { defineFlow } from "invar-ts";
+
+export const DerivedGrantRevocationFlow = defineFlow({
+  name: "Derived Grant Materialization & Revocation",
+  states: ["active"] as const,
+  initial: () => ({
+    status: "active" as const,
+    hasPrimaryRole: true,
+    secondaryRowPersisted: false,
+    secondaryRowExplicit: false,
+    usedAfterRevocation: false,
+  }),
+  invariants: {
+    noUseAfterPrimaryRevocation: ({ s }) => !s.usedAfterRevocation,
+    derivedGrantTracksPrimaryRole: ({ s }) =>
+      !s.secondaryRowPersisted || s.secondaryRowExplicit || s.hasPrimaryRole,
+  },
+  transitions: (t) => ({
+    grantExplicitSecondary: t.on({
+      from: "active",
+      guard: ({ s }) => s.hasPrimaryRole && !s.secondaryRowExplicit,
+      apply: ({ s }) => ({
+        ...s,
+        secondaryRowPersisted: true,
+        secondaryRowExplicit: true,
+      }),
+    }),
+    materializeDerivedGrant: t.on({
+      from: "active",
+      guard: ({ s }) => s.hasPrimaryRole && !s.secondaryRowPersisted,
+      apply: ({ s }) => ({
+        ...s,
+        secondaryRowPersisted: true,
+      }),
+    }),
+    revokePrimaryRole: t.on({
+      from: "active",
+      guard: ({ s }) => s.hasPrimaryRole,
+      apply: ({ s }) => ({
+        ...s,
+        hasPrimaryRole: false,
+        secondaryRowPersisted: s.secondaryRowExplicit ? s.secondaryRowPersisted : false,
+      }),
+    }),
+    callSecondaryApi: t.on({
+      from: "active",
+      guard: ({ s }) => s.hasPrimaryRole || s.secondaryRowPersisted,
+      apply: ({ s }) => ({
+        ...s,
+        usedAfterRevocation:
+          s.usedAfterRevocation || (!s.hasPrimaryRole && !s.secondaryRowExplicit),
+      }),
+    }),
+  }),
+});
+`,
+  },
 ];
 
 export const GITHUB_WORKFLOW_TEMPLATE = `name: Formal Invariants
@@ -495,7 +749,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - uses: MartinPTielemans/invar-ts@v0.7.1
+      - uses: MartinPTielemans/invar-ts@v0.7.2
         with:
           check-anchors: "true"
 `;

@@ -45,7 +45,7 @@ function formatTraceSummary(trace) {
 }
 export function formatVerifySarif(reports, anchorReport, options) {
     const cwd = options?.cwd ? path.resolve(options.cwd) : process.cwd();
-    const version = options?.version ?? "0.7.1";
+    const version = options?.version ?? "0.7.2";
     const results = [];
     for (const r of reports) {
         const uri = toSarifUri(r.filePath, cwd);

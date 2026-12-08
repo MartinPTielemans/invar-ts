@@ -14,7 +14,7 @@ import {
   stampSourceAnchors,
   STARTER_TEMPLATES,
 } from "../dist/index.js";
-import { shutdownZ3, verifyFlowFiles } from "../dist/verifier.js";
+import { shutdownZ3, verifyFlowFiles, verifyFlowSource } from "../dist/verifier.js";
 
 const cliPath = path.resolve(import.meta.dirname, "../dist/cli.js");
 
@@ -204,7 +204,7 @@ export const BillingFlow = defineFlow({
     }
   });
 
-  test("invar init scaffolds all 7 starter templates and every template passes Z3 verification with zero dead transitions", async () => {
+  test("invar init scaffolds all 11 starter templates and every template passes Z3 verification with zero dead transitions", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "invar-v07-init-"));
     try {
       const createdFlows: string[] = [];
@@ -214,7 +214,7 @@ export const BillingFlow = defineFlow({
         assert.equal(res.files[0]?.status, "written");
         createdFlows.push(res.files[0].path);
       }
-      assert.equal(createdFlows.length, 7);
+      assert.equal(createdFlows.length, 11);
       assert.ok(fs.existsSync(path.join(tmpDir, ".github/workflows/invar.yml")));
 
       // Re-running without --force safely skips existing files
@@ -223,7 +223,7 @@ export const BillingFlow = defineFlow({
 
       // Every single starter template must be 100% Z3-proven with zero dead transitions!
       const reports = await verifyFlowFiles(createdFlows, { kInduction: 3 });
-      assert.equal(reports.length, 7);
+      assert.equal(reports.length, 11);
       for (const r of reports) {
         for (const inv of r.results) {
           assert.equal(inv.status, "proven", `${r.flowName}.${inv.name} should be proven (got ${inv.status})`);
@@ -236,7 +236,7 @@ export const BillingFlow = defineFlow({
       // CLI invar init --list works
       const listOut = execFileSync(process.execPath, [cliPath, "init", "--list", "--json"], { encoding: "utf8" });
       const listed = JSON.parse(listOut);
-      assert.equal(listed.length, 7);
+      assert.equal(listed.length, 11);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -294,6 +294,99 @@ export const BuggyWallet = defineFlow({
       const written = JSON.parse(fs.readFileSync(sarifOutPath, "utf8"));
       assert.equal(written.version, "2.1.0");
       assert.ok(written.runs[0].results.length >= 2);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("v0.7.2: const bounds, optional guard, file:line parser/SMT errors, bool-param split, and quieter --quiet output", async () => {
+    // 1. Top-level const in args/params min/max & record count + optional guard
+    const constBoundsSource = `
+      import { defineFlow } from "invar-ts";
+      const MIN_STEP = 1;
+      const MAX_STEP = 4;
+      const NUM_ROWS = 2;
+      export const ConstBoundsFlow = defineFlow({
+        name: "ConstBounds",
+        states: ["active"] as const,
+        params: { cap: { min: MIN_STEP, max: MAX_STEP } },
+        records: { rows: { count: NUM_ROWS, initial: { v: 0 } } },
+        initial: () => ({ status: "active" as const, total: 0 }),
+        invariants: { nonNeg: ({ s }) => s.total >= 0 },
+        transitions: (t) => ({
+          bump: t.on({
+            from: "active",
+            args: { delta: { type: "int", min: MIN_STEP, max: MAX_STEP } },
+            apply: ({ s, args }) => ({ ...s, total: s.total + args.delta }),
+          }),
+        }),
+      });
+    `;
+    const [constRep] = await verifyFlowSource(constBoundsSource, "const-bounds.flow.ts");
+    assert.equal(constRep.results[0]?.status, "proven");
+    assert.equal(constRep.reachability[0]?.reachable, true);
+
+    // 2. Parser errors include file:line:col; Unknown identifier "state" hints s.status
+    await assert.rejects(
+      () =>
+        verifyFlowSource(
+          `import { defineFlow } from "invar-ts";\nexport const Bad = defineFlow({\n  name: "Bad",\n  states: ["active"] as const,\n  bogusKey: 1,\n  initial: () => ({ status: "active" as const }),\n  invariants: { ok: () => true },\n  transitions: () => ({}),\n});`,
+          "bad-key.flow.ts",
+        ),
+      /bad-key\.flow\.ts:5:\d+: Unknown property "bogusKey"/,
+    );
+    await assert.rejects(
+      () =>
+        verifyFlowSource(
+          `import { defineFlow } from "invar-ts";\nexport const StateHint = defineFlow({\n  name: "StateHint",\n  states: ["active"] as const,\n  initial: () => ({ status: "active" as const }),\n  invariants: { ok: () => state === "active" },\n  transitions: () => ({}),\n});`,
+          "state-hint.flow.ts",
+        ),
+      /state-hint\.flow\.ts:6:\d+: Unknown identifier: "state" \(did you mean "s\.status"\?\)/,
+    );
+
+    // 3. Bool-param split summary + quieter --quiet output on record-heavy counterexample
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "invar-v072-"));
+    try {
+      const splitFile = path.join(tmpDir, "split.flow.ts");
+      fs.writeFileSync(
+        splitFile,
+        `import { defineFlow } from "invar-ts";
+export const SplitFlow = defineFlow({
+  name: "SplitFlow",
+  states: ["active"] as const,
+  params: { fixEnabled: { type: "bool" } },
+  records: { users: { count: 2, initial: (i) => ({ admin: i === 0 }) } },
+  initial: () => ({ status: "active" as const, leaked: false }),
+  invariants: { safe: ({ s }) => !s.leaked },
+  transitions: (t) => ({
+    act: t.on({
+      from: "active",
+      args: { uid: { type: "index", record: "users" } },
+      guard: ({ p, records, args }) => !p.fixEnabled || records.users[args.uid].admin,
+      apply: ({ s, records, args }) => ({ ...s, leaked: s.leaked || !records.users[args.uid].admin }),
+    }),
+  }),
+});
+`,
+        "utf8",
+      );
+      const [splitRep] = await verifyFlowFiles([splitFile], { replay: false });
+      assert.equal(splitRep.results[0]?.status, "violated");
+      assert.equal(splitRep.boolParamSplits?.length, 1);
+      assert.deepEqual(splitRep.boolParamSplits?.[0], {
+        param: "fixEnabled",
+        violatedValue: false,
+        oppositeValue: true,
+        oppositeProven: 1,
+        oppositeTotal: 1,
+        oppositeAllProven: true,
+      });
+
+      const quietOut = execFileSync(process.execPath, [cliPath, "verify", splitFile, "--quiet", "--expect-violated", "--no-replay"], {
+        encoding: "utf8",
+      });
+      assert.match(quietOut, /actor\/record rows omitted in --quiet/);
+      assert.match(quietOut, /param fixEnabled: false → violated · true → 1\/1 proven/);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

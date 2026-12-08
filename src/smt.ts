@@ -1,5 +1,6 @@
 import * as ts from "typescript";
 import {
+  formatNodeLoc,
   nodeText,
   parseFnBlockBody,
   unwrap,
@@ -536,10 +537,12 @@ export function createSmtEncoder(flow: ParsedFlow) {
         if (typeof cv === "string") return smtInt(internSymbol(cv));
         return smtInt(cv);
       }
+      const loc = formatNodeLoc(e, flow.sourceFile, flow.filePath);
+      const stateHint = e.text === "state" ? ' (did you mean "s.status"?)' : "";
       throw new Error(
         env.helperName
-          ? `Unknown identifier: "${e.text}" in helper "${env.helperName}"`
-          : `Unknown identifier: "${e.text}"`,
+          ? `${loc}Unknown identifier: "${e.text}" in helper "${env.helperName}"${stateHint}`
+          : `${loc}Unknown identifier: "${e.text}"${stateHint}`,
       );
     }
 

@@ -412,24 +412,45 @@ export function parseFnBlockBody(body, sf, label) {
 function parseFnBody(fn, sf) {
     return parseFnBlockBody(fn.body, sf, fn.getText(sf));
 }
-function parseLit(expr) {
+export function formatNodeLoc(node, sf, filePath) {
+    if (!filePath && !sf)
+        return "";
+    const fp = filePath ?? sf?.fileName ?? "";
+    if (node && sf && node.pos >= 0 && node.end >= 0) {
+        try {
+            const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+            return `${fp}:${pos.line + 1}:${pos.character + 1}: `;
+        }
+        catch {
+            // Synthetic node without valid span in sf
+        }
+    }
+    return fp ? `${fp}: ` : "";
+}
+function parseLit(expr, consts, sf, filePath) {
     const e = unwrap(expr);
     if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e))
         return e.text;
     if (ts.isNumericLiteral(e))
         return Number(e.text);
-    if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(e.operand)) {
-        return -Number(e.operand.text);
+    if (ts.isIdentifier(e) && consts && e.text in consts)
+        return consts[e.text];
+    if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.MinusToken) {
+        const op = unwrap(e.operand);
+        if (ts.isNumericLiteral(op))
+            return -Number(op.text);
+        if (ts.isIdentifier(op) && consts && typeof consts[op.text] === "number")
+            return -consts[op.text];
     }
     if (e.kind === ts.SyntaxKind.TrueKeyword)
         return true;
     if (e.kind === ts.SyntaxKind.FalseKeyword)
         return false;
-    throw new Error(`Expected literal, got: ${e.getText()}`);
+    throw new Error(`${formatNodeLoc(e, sf, filePath)}Expected literal (or top-level const), got: ${nodeText(e, sf)}`);
 }
-function tryLit(expr) {
+function tryLit(expr, consts) {
     try {
-        return parseLit(expr);
+        return parseLit(expr, consts);
     }
     catch {
         return undefined;
@@ -574,52 +595,52 @@ function inferExprKind(expr, namedEnums, isStatus = false, ctx) {
         return { kind: "bool" };
     return { kind: "int" };
 }
-function parseStringEnumList(arr, label) {
+function parseStringEnumList(arr, label, consts, sf, filePath) {
     const vals = [];
     for (const el of arr.elements) {
-        const lit = parseLit(el);
+        const lit = parseLit(el, consts, sf, filePath);
         if (typeof lit !== "string") {
-            throw new Error(`Enum values in ${label} must be string literals, got ${typeof lit} (${JSON.stringify(lit)}). For integer values, use { type: "int", min, max } (or string labels).`);
+            throw new Error(`${formatNodeLoc(el, sf, filePath)}Enum values in ${label} must be string literals, got ${typeof lit} (${JSON.stringify(lit)}). For integer values, use { type: "int", min, max } (or string labels).`);
         }
         vals.push(lit);
     }
     const uniq = Array.from(new Set(vals));
     if (uniq.length === 0)
-        throw new Error(`Enum ${label} must have at least one value`);
+        throw new Error(`${formatNodeLoc(arr, sf, filePath)}Enum ${label} must have at least one value`);
     return uniq;
 }
-function parseArgSpec(aName, expr) {
+function parseArgSpec(aName, expr, consts, sf, filePath) {
     const u = unwrap(expr);
     if (ts.isArrayLiteralExpression(u)) {
-        const vals = parseStringEnumList(u, `args.${aName}`);
+        const vals = parseStringEnumList(u, `args.${aName}`, consts, sf, filePath);
         return { name: aName, kind: "enum", enumValues: vals };
     }
     if (ts.isObjectLiteralExpression(u)) {
         const sp = objProps(u, `args.${aName}`);
-        const kind = sp.has("type") ? String(parseLit(sp.get("type"))) : sp.has("enum") ? "enum" : "int";
+        const kind = sp.has("type") ? String(parseLit(sp.get("type"), consts, sf, filePath)) : sp.has("enum") ? "enum" : "int";
         if (kind === "bool")
             return { name: aName, kind: "bool" };
         if (kind === "enum") {
-            const vals = parseStringEnumList(asArr(sp.get("enum"), `args.${aName}.enum`), `args.${aName}.enum`);
+            const vals = parseStringEnumList(asArr(sp.get("enum"), `args.${aName}.enum`), `args.${aName}.enum`, consts, sf, filePath);
             return { name: aName, kind: "enum", enumValues: vals };
         }
         if (kind === "index") {
-            const record = String(parseLit(sp.get("record")));
+            const record = String(parseLit(sp.get("record"), consts, sf, filePath));
             return { name: aName, kind: "index", record };
         }
         if (kind === "int") {
             return {
                 name: aName,
                 kind: "int",
-                min: sp.has("min") ? Number(parseLit(sp.get("min"))) : undefined,
-                max: sp.has("max") ? Number(parseLit(sp.get("max"))) : undefined,
+                min: sp.has("min") ? Number(parseLit(sp.get("min"), consts, sf, filePath)) : undefined,
+                max: sp.has("max") ? Number(parseLit(sp.get("max"), consts, sf, filePath)) : undefined,
             };
         }
-        throw new Error(`Unsupported arg spec type "${kind}" for "${aName}"`);
+        throw new Error(`${formatNodeLoc(u, sf, filePath)}Unsupported arg spec type "${kind}" for "${aName}"`);
     }
-    const kind = String(parseLit(u));
+    const kind = String(parseLit(u, consts, sf, filePath));
     if (kind !== "int" && kind !== "bool")
-        throw new Error(`Unsupported arg type "${kind}" for "${aName}"`);
+        throw new Error(`${formatNodeLoc(u, sf, filePath)}Unsupported arg type "${kind}" for "${aName}"`);
     return { name: aName, kind };
 }
 function unwrapTransitionObj(expr) {
@@ -737,7 +758,7 @@ export function parseFlowsFromSource(sourceText, filePath) {
         else if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
             for (const decl of stmt.declarationList.declarations) {
                 if (ts.isIdentifier(decl.name) && decl.initializer) {
-                    const lit = tryLit(decl.initializer);
+                    const lit = tryLit(decl.initializer, consts);
                     if (lit !== undefined) {
                         consts[decl.name.text] = lit;
                     }
@@ -785,7 +806,15 @@ export function parseFlowsFromSource(sourceText, filePath) {
                 const exportName = ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)
                     ? node.parent.name.text
                     : undefined;
-                flows.push(parseFlowObj(arg, filePath, sf, consts, helpers, typeAliases, exportName));
+                try {
+                    flows.push(parseFlowObj(arg, filePath, sf, consts, helpers, typeAliases, exportName));
+                }
+                catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    if (msg.startsWith(`${filePath}:`))
+                        throw err;
+                    throw new Error(`${formatNodeLoc(arg, sf, filePath)}${msg}`);
+                }
             }
         }
         ts.forEachChild(node, visit);
@@ -804,10 +833,10 @@ const VALID_TRANSITION_KEYS = new Set([
     "from", "to", "source", "actor", "args", "guard", "apply", "applyActor", "applyRecords",
 ]);
 const VALID_RECORD_UPDATE_KEYS = new Set(["at", "where", "all", "update"]);
-function assertKnownKeys(props, allowed, label) {
-    for (const k of props.keys()) {
+function assertKnownKeys(props, allowed, label, sf, filePath) {
+    for (const [k, expr] of props.entries()) {
         if (!allowed.has(k)) {
-            throw new Error(`Unknown property "${k}" in ${label} (allowed: ${Array.from(allowed).join(", ")}).`);
+            throw new Error(`${formatNodeLoc(expr, sf, filePath)}Unknown property "${k}" in ${label} (allowed: ${Array.from(allowed).join(", ")}).`);
         }
     }
 }
@@ -817,20 +846,20 @@ function exprSource(expr, fallback, sf) {
 }
 function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportName) {
     const props = objProps(obj, "defineFlow(...)");
-    assertKnownKeys(props, VALID_FLOW_KEYS, "defineFlow(...)");
-    const name = props.get("name") ? String(parseLit(props.get("name"))) : "UnnamedFlow";
+    assertKnownKeys(props, VALID_FLOW_KEYS, "defineFlow(...)", sf, filePath);
+    const name = props.get("name") ? String(parseLit(props.get("name"), consts, sf, filePath)) : "UnnamedFlow";
     if (!props.has("states")) {
-        throw new Error(`Missing [${name}].states (add e.g. states: ["active"] and status: "active" in initial).`);
+        throw new Error(`${formatNodeLoc(obj, sf, filePath)}Missing [${name}].states (add e.g. states: ["active"] and status: "active" in initial).`);
     }
-    const states = asArr(props.get("states"), `[${name}].states`).elements.map((e) => String(parseLit(e)));
+    const states = asArr(props.get("states"), `[${name}].states`).elements.map((e) => String(parseLit(e, consts, sf, filePath)));
     if (states.length === 0) {
-        throw new Error(`[${name}].states must contain at least one state.`);
+        throw new Error(`${formatNodeLoc(props.get("states"), sf, filePath)}[${name}].states must contain at least one state.`);
     }
     const stateSet = new Set(states);
     const enums = { ...typeAliases };
     if (props.has("enums")) {
         for (const [eName, eExpr] of objProps(asObj(props.get("enums"), "enums"), "enums")) {
-            enums[eName] = parseStringEnumList(asArr(eExpr, `enums.${eName}`), `enums.${eName}`);
+            enums[eName] = parseStringEnumList(asArr(eExpr, `enums.${eName}`), `enums.${eName}`, consts, sf, filePath);
         }
     }
     const params = [];
@@ -838,15 +867,15 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
         for (const [pName, specExpr] of objProps(asObj(props.get("params"), "params"))) {
             const sp = objProps(asObj(specExpr, `params.${pName}`));
             if (sp.has("enum")) {
-                const vals = parseStringEnumList(asArr(sp.get("enum"), `params.${pName}.enum`), `params.${pName}.enum`);
+                const vals = parseStringEnumList(asArr(sp.get("enum"), `params.${pName}.enum`), `params.${pName}.enum`, consts, sf, filePath);
                 params.push({ name: pName, kind: "enum", enumValues: vals });
             }
             else {
                 params.push({
                     name: pName,
-                    kind: sp.has("type") ? String(parseLit(sp.get("type"))) : "int",
-                    min: sp.has("min") ? Number(parseLit(sp.get("min"))) : undefined,
-                    max: sp.has("max") ? Number(parseLit(sp.get("max"))) : undefined,
+                    kind: sp.has("type") ? String(parseLit(sp.get("type"), consts, sf, filePath)) : "int",
+                    min: sp.has("min") ? Number(parseLit(sp.get("min"), consts, sf, filePath)) : undefined,
+                    max: sp.has("max") ? Number(parseLit(sp.get("max"), consts, sf, filePath)) : undefined,
                 });
             }
         }
@@ -889,7 +918,7 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
             }
             actors.push({
                 name: gName,
-                count: Number(parseLit(gp.get("count"))),
+                count: Number(parseLit(gp.get("count"), consts, sf, filePath)),
                 ...(indexParamName ? { indexParamName } : {}),
                 ...(initialParamName ? { initialParamName } : {}),
                 initialLocals,
@@ -934,7 +963,7 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
             }
             records.push({
                 name: rName,
-                count: Number(parseLit(rp.get("count"))),
+                count: Number(parseLit(rp.get("count"), consts, sf, filePath)),
                 ...(indexParamName ? { indexParamName } : {}),
                 ...(initialParamName ? { initialParamName } : {}),
                 initialLocals,
@@ -1003,31 +1032,31 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
     const transitions = [];
     for (const [tName, tVal] of objProps(transObj)) {
         const tp = objProps(unwrapTransitionObj(tVal), `transitions.${tName}`);
-        assertKnownKeys(tp, VALID_TRANSITION_KEYS, `transitions.${tName}`);
+        assertKnownKeys(tp, VALID_TRANSITION_KEYS, `transitions.${tName}`, sf, filePath);
         const fromRaw = tp.get("from");
         if (!fromRaw) {
-            throw new Error(`Missing ${tName}.from (expected a state name or array of state names).`);
+            throw new Error(`${formatNodeLoc(tVal, sf, filePath)}Missing ${tName}.from (expected a state name or array of state names).`);
         }
         const fromUnwrapped = unwrap(fromRaw);
         const from = ts.isArrayLiteralExpression(fromUnwrapped)
-            ? fromUnwrapped.elements.map((e) => String(parseLit(e)))
-            : [String(parseLit(fromUnwrapped))];
+            ? fromUnwrapped.elements.map((e) => String(parseLit(e, consts, sf, filePath)))
+            : [String(parseLit(fromUnwrapped, consts, sf, filePath))];
         if (from.length === 0) {
-            throw new Error(`${tName}.from must contain at least one state.`);
+            throw new Error(`${formatNodeLoc(fromRaw, sf, filePath)}${tName}.from must contain at least one state.`);
         }
         for (const st of from) {
             if (!stateSet.has(st)) {
-                throw new Error(`Unknown state ${JSON.stringify(st)} in ${tName}.from (valid states: ${states.map((x) => JSON.stringify(x)).join(", ")}).`);
+                throw new Error(`${formatNodeLoc(fromRaw, sf, filePath)}Unknown state ${JSON.stringify(st)} in ${tName}.from (valid states: ${states.map((x) => JSON.stringify(x)).join(", ")}).`);
             }
         }
-        const to = tp.has("to") ? String(parseLit(tp.get("to"))) : undefined;
-        const tSourceAnchor = tp.has("source") ? String(parseLit(tp.get("source"))) : undefined;
+        const to = tp.has("to") ? String(parseLit(tp.get("to"), consts, sf, filePath)) : undefined;
+        const tSourceAnchor = tp.has("source") ? String(parseLit(tp.get("source"), consts, sf, filePath)) : undefined;
         if (to !== undefined && !stateSet.has(to)) {
-            throw new Error(`Unknown state ${JSON.stringify(to)} in ${tName}.to (valid states: ${states.map((x) => JSON.stringify(x)).join(", ")}).`);
+            throw new Error(`${formatNodeLoc(tp.get("to"), sf, filePath)}Unknown state ${JSON.stringify(to)} in ${tName}.to (valid states: ${states.map((x) => JSON.stringify(x)).join(", ")}).`);
         }
-        const actorGroup = tp.has("actor") ? String(parseLit(tp.get("actor"))) : undefined;
+        const actorGroup = tp.has("actor") ? String(parseLit(tp.get("actor"), consts, sf, filePath)) : undefined;
         const args = tp.has("args")
-            ? [...objProps(asObj(tp.get("args"), `${tName}.args`)).entries()].map(([aName, e]) => parseArgSpec(aName, e))
+            ? [...objProps(asObj(tp.get("args"), `${tName}.args`)).entries()].map(([aName, e]) => parseArgSpec(aName, e, consts, sf, filePath))
             : [];
         const guard = tp.has("guard")
             ? (() => {
@@ -1058,10 +1087,10 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
                 const out = {};
                 for (const [rName, rUpdExpr] of objProps(asObj(tp.get("applyRecords"), `${tName}.applyRecords`), `${tName}.applyRecords`)) {
                     const rp = objProps(asObj(rUpdExpr, `${tName}.applyRecords.${rName}`), `${tName}.applyRecords.${rName}`);
-                    assertKnownKeys(rp, VALID_RECORD_UPDATE_KEYS, `${tName}.applyRecords.${rName}`);
+                    assertKnownKeys(rp, VALID_RECORD_UPDATE_KEYS, `${tName}.applyRecords.${rName}`, sf, filePath);
                     const hasAt = rp.has("at");
                     const hasWhere = rp.has("where");
-                    const hasAll = rp.has("all") && parseLit(rp.get("all")) === true;
+                    const hasAll = rp.has("all") && parseLit(rp.get("all"), consts, sf, filePath) === true;
                     const modeCount = Number(hasAt) + Number(hasWhere) + Number(hasAll);
                     if (modeCount !== 1) {
                         throw new Error(`${tName}.applyRecords.${rName} must specify exactly one of "at", "where", or "all: true".`);
@@ -1144,12 +1173,13 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
         if (!changed)
             break;
     }
-    const flowSourceAnchor = props.has("source") ? String(parseLit(props.get("source"))) : undefined;
+    const flowSourceAnchor = props.has("source") ? String(parseLit(props.get("source"), consts, sf, filePath)) : undefined;
     return {
         name,
         ...(flowSourceAnchor ? { sourceAnchor: flowSourceAnchor } : {}),
         ...(exportName ? { exportName } : {}),
         filePath,
+        sourceFile: sf,
         states,
         enums,
         consts,

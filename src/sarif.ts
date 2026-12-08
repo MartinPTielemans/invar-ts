@@ -79,7 +79,7 @@ export function formatVerifySarif(
   options?: SarifOptions,
 ): Record<string, unknown> {
   const cwd = options?.cwd ? path.resolve(options.cwd) : process.cwd();
-  const version = options?.version ?? "0.7.1";
+  const version = options?.version ?? "0.7.2";
   const results: SarifResult[] = [];
 
   for (const r of reports) {

@@ -67,6 +67,14 @@ export interface ReachabilityResult {
     disabledByExclude?: boolean;
     unreachableDueToExclude?: boolean;
 }
+export interface BoolParamSplitSummary {
+    param: string;
+    violatedValue: boolean;
+    oppositeValue: boolean;
+    oppositeProven: number;
+    oppositeTotal: number;
+    oppositeAllProven: boolean;
+}
 export interface FlowVerificationReport {
     flowName: string;
     exportName?: string;
@@ -83,6 +91,7 @@ export interface FlowVerificationReport {
     excludedTransitions?: string[];
     results: InvariantResult[];
     reachability: ReachabilityResult[];
+    boolParamSplits?: BoolParamSplitSummary[];
     smtFiles?: string[];
     totalDurationMs: number;
 }

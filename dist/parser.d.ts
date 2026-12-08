@@ -125,6 +125,7 @@ export interface ParsedFlow {
     sourceAnchor?: string;
     exportName?: string;
     filePath: string;
+    sourceFile?: ts.SourceFile;
     states: string[];
     enums: Record<string, string[]>;
     consts: Record<string, string | number | boolean>;
@@ -146,6 +147,7 @@ export interface ParsedFlow {
 export declare function unwrap(expr: ts.Expression): ts.Expression;
 export declare function nodeText(n: ts.Node, sf?: ts.SourceFile): string;
 export declare function parseFnBlockBody(body: ts.ConciseBody, sf: ts.SourceFile | undefined, label: string): ParsedFnBody;
+export declare function formatNodeLoc(node: ts.Node | undefined, sf?: ts.SourceFile, filePath?: string): string;
 export declare function parseFlowsFromSource(sourceText: string, filePath: string): ParsedFlow[];
 export declare function parseFlowsFromFile(filePath: string): ParsedFlow[];
 //# sourceMappingURL=parser.d.ts.map

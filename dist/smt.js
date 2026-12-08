@@ -1,5 +1,5 @@
 import * as ts from "typescript";
-import { nodeText, parseFnBlockBody, unwrap, } from "./parser.js";
+import { formatNodeLoc, nodeText, parseFnBlockBody, unwrap, } from "./parser.js";
 const BIN_OPS = {
     [ts.SyntaxKind.PlusToken]: (l, r) => `(+ ${l} ${r})`,
     [ts.SyntaxKind.MinusToken]: (l, r) => `(- ${l} ${r})`,
@@ -488,9 +488,11 @@ export function createSmtEncoder(flow) {
                     return smtInt(internSymbol(cv));
                 return smtInt(cv);
             }
+            const loc = formatNodeLoc(e, flow.sourceFile, flow.filePath);
+            const stateHint = e.text === "state" ? ' (did you mean "s.status"?)' : "";
             throw new Error(env.helperName
-                ? `Unknown identifier: "${e.text}" in helper "${env.helperName}"`
-                : `Unknown identifier: "${e.text}"`);
+                ? `${loc}Unknown identifier: "${e.text}" in helper "${env.helperName}"${stateHint}`
+                : `${loc}Unknown identifier: "${e.text}"${stateHint}`);
         }
         if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(unwrap(e.expression))) {
             const name = unwrap(e.expression).text;
