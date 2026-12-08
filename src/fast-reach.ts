@@ -184,8 +184,22 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
 function withLocals(locals: LocalBinding[], env: EvalEnv): EvalEnv {
   if (locals.length === 0) return env;
   const scalarLocals = { ...env.scalarLocals };
-  let cur = { ...env, scalarLocals };
+  const actorLocals = { ...env.actorLocals };
+  let cur: EvalEnv = { ...env, scalarLocals, actorLocals };
   for (const l of locals) {
+    const init = unwrap(l.init);
+    if (ts.isElementAccessExpression(init)) {
+      let list: Record<string, Val>[] | undefined;
+      try { list = resolveCollection(init.expression, cur); } catch { list = undefined; }
+      if (list) {
+        const idx = Number(evalExpr(init.argumentExpression, cur));
+        if (list[idx]) {
+          actorLocals[l.name] = list[idx];
+          cur = { ...cur, actorLocals };
+          continue;
+        }
+      }
+    }
     scalarLocals[l.name] = evalExpr(l.init, cur);
     cur = { ...cur, scalarLocals };
   }

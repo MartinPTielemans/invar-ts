@@ -544,6 +544,13 @@ function finalizeEnumFieldValues(
 
 export function parseFlowsFromSource(sourceText: string, filePath: string): ParsedFlow[] {
   const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
+  const parseDiags = (sf as unknown as { parseDiagnostics?: ts.Diagnostic[] }).parseDiagnostics;
+  if (parseDiags && parseDiags.length > 0) {
+    const d = parseDiags[0];
+    const pos = d.start !== undefined ? sf.getLineAndCharacterOfPosition(d.start) : undefined;
+    const loc = pos ? `${filePath}:${pos.line + 1}:${pos.character + 1}` : filePath;
+    throw new SyntaxError(`${loc}: ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`);
+  }
   const consts: Record<string, string | number | boolean> = {};
   const helpers: Record<string, ParsedHelper> = {};
   const typeAliases: Record<string, string[]> = {};

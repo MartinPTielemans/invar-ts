@@ -57,7 +57,8 @@ const fmtCall = (action: string, actor?: string, args?: Record<string, string | 
   `${actor ? `[${actor}] ` : ""}${action}(${args ? Object.entries(args).map(([k, v]) => `${k}=${typeof v === "string" ? JSON.stringify(v) : v}`).join(",") : ""})`;
 
 function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
-  const rel = path.relative(process.cwd(), r.filePath);
+  const relRaw = path.relative(process.cwd(), r.filePath);
+  const rel = relRaw.startsWith("..") ? path.basename(r.filePath) : relRaw;
   const meta = [
     `${r.stateCount} states`, `${r.transitionCount} transitions`,
     ...(r.paramCount ? [`${r.paramCount} symbolic params`] : []),
@@ -80,7 +81,8 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
       console.log(`  ${c.red}✗ VIOLATED${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
       if (res.trace) {
         const pTxt = Object.keys(res.trace.params).length ? ` with params ${fmtObj(res.trace.params)}` : "";
-        console.log(`    ${c.red}Counterexample found by Z3${pTxt}:${c.r}\n      0. init → ${fmtSnap(res.trace.initial)}`);
+        const initNote = res.trace.steps.length === 0 ? " (violated in initial state)" : "";
+        console.log(`    ${c.red}Counterexample found by Z3${pTxt}${initNote}:${c.r}\n      0. init → ${fmtSnap(res.trace.initial)}`);
         res.trace.steps.forEach((st, i) => {
           const prevSnap = i === 0 ? res.trace!.initial : res.trace!.steps[i - 1].snapshot;
           const mark = i === res.trace!.steps.length - 1 ? ` ${c.red}← BREAKS ${res.name}${c.r}` : "";
@@ -94,7 +96,7 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
       if (res.inductiveWitness) {
         const w = res.inductiveWitness;
         const pTxt = Object.keys(w.params).length ? ` with params ${fmtObj(w.params)}` : "";
-        const beforeStr = fmtSnap(w.before);
+        const beforeStr = fmtSnapPlain(w.before);
         if (beforeStr.length > 100) {
           console.log(`    ${c.d}spurious step${pTxt}: ${fmtCall(w.action, w.actorLabel, w.args)}\n      from ${beforeStr}${c.r}`);
         } else {
@@ -140,7 +142,8 @@ function fmtSnapPlain(snap: DecodedSnapshot): string {
 function formatVerifyMarkdown(reports: FlowVerificationReport[]): string {
   const lines = ["### `invar-ts` Formal Verification Report", ""];
   for (const r of reports) {
-    const rel = path.relative(process.cwd(), r.filePath);
+    const relRaw = path.relative(process.cwd(), r.filePath);
+  const rel = relRaw.startsWith("..") ? path.basename(r.filePath) : relRaw;
     const dead = r.reachability.filter((x) => !x.reachable);
     const proven = r.results.filter((x) => x.status === "proven").length;
     const icon = proven === r.results.length && dead.length === 0 ? "✅" : "❌";

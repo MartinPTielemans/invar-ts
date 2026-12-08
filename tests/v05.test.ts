@@ -457,4 +457,70 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
     assert.equal(sumRep.results[0].status, "proven");
     assert.equal(sumRep.results[0].proofMethod, "houdini-synthesis");
   });
+
+  test("v0.5.3: record row local aliases (const u = records.users[args.uid]), syntax diagnostics, and bool-implies-zero synthesis", async () => {
+    const aliasSrc = `
+      import { defineFlow } from "invar-ts";
+      export const RowAliasFlow = defineFlow({
+        name: "RowAliasFlow",
+        states: ["active"] as const,
+        records: {
+          users: {
+            count: 2,
+            initial: (i) => ({ role: (i === 0 ? "admin" : "member") as "admin" | "member", active: true }),
+          },
+        },
+        initial: () => ({ status: "active" as const, adminOps: 0 }),
+        invariants: {
+          memberNeverAdmin: ({ records }) => {
+            const m = records.users[1];
+            return m.role === "member";
+          },
+        },
+        transitions: (t) => ({
+          runAdminOp: t.on({
+            from: ["active"],
+            args: { uid: { type: "index", record: "users" } },
+            guard: ({ records, args }) => {
+              const u = records.users[args.uid];
+              return u.active && u.role === "admin";
+            },
+            apply: ({ s }) => ({ ...s, adminOps: s.adminOps + 1 }),
+          }),
+        }),
+      });
+    `;
+    const [aliasRep] = await verifyFlowSource(aliasSrc, "row-alias.flow.ts", { replay: false });
+    assert.equal(aliasRep.results[0].status, "proven");
+    assert.ok(aliasRep.reachability.every((r) => r.reachable));
+
+    // Malformed TS should throw SyntaxError with file:line:col instead of internal crash
+    await assert.rejects(
+      () => verifyFlowSource("export const Bad = defineFlow({ name: 'Bad', states: ['a', ", "broken.flow.ts", { replay: false }),
+      (err: any) => err instanceof SyntaxError && err.message.includes("broken.flow.ts:"),
+    );
+
+    // Bool-implies-zero Houdini synthesis: used || issued === 0
+    const codeSrc = `
+      import { defineFlow } from "invar-ts";
+      export const SingleUseCodeFlow = defineFlow({
+        name: "SingleUseCodeFlow",
+        states: ["active"] as const,
+        initial: () => ({ status: "active" as const, used: false, issued: 0 }),
+        invariants: {
+          atMostOneToken: ({ s }) => s.issued <= 1,
+        },
+        transitions: (t) => ({
+          redeem: t.on({
+            from: ["active"],
+            guard: ({ s }) => !s.used,
+            apply: ({ s }) => ({ ...s, used: true, issued: s.issued + 1 }),
+          }),
+        }),
+      });
+    `;
+    const [codeRep] = await verifyFlowSource(codeSrc, "single-use.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(codeRep.results[0].status, "proven");
+    assert.equal(codeRep.results[0].proofMethod, "houdini-synthesis");
+  });
 });

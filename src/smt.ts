@@ -27,6 +27,7 @@ interface SmtEnv {
   currentRecord?: Record<string, string>;
   currentRecordIndex?: number;
   actorLocals?: Record<string, Record<string, string>>;
+  rowLocals?: Record<string, { list: Record<string, string>[]; idxSmt: string | number }>;
   scalarLocals?: Record<string, string>;
   helperDepth?: number;
 }
@@ -262,6 +263,22 @@ export function createSmtEncoder(flow: ParsedFlow) {
     let cur = env;
     const pairs: Array<[string, string]> = [];
     for (let i = 0; i < locals.length; i++) {
+      const init = unwrap(locals[i].init);
+      if (ts.isElementAccessExpression(init)) {
+        let list: Record<string, string>[] | undefined;
+        try { list = resolveCollection(init.expression, cur); } catch { list = undefined; }
+        if (list) {
+          const idxExpr = unwrap(init.argumentExpression);
+          if (ts.isNumericLiteral(idxExpr)) {
+            cur = { ...cur, rowLocals: { ...(cur.rowLocals ?? {}), [locals[i].name]: { list, idxSmt: Number(idxExpr.text) } } };
+          } else {
+            const sym = `__loc_idx_${locals[i].name}_${i}`;
+            pairs.push([sym, compileExpr(idxExpr, cur)]);
+            cur = { ...cur, rowLocals: { ...(cur.rowLocals ?? {}), [locals[i].name]: { list, idxSmt: sym } } };
+          }
+          continue;
+        }
+      }
       const sym = `__loc_${locals[i].name}_${i}`;
       pairs.push([sym, compileExpr(locals[i].init, cur)]);
       cur = { ...cur, scalarLocals: { ...(cur.scalarLocals ?? {}), [locals[i].name]: sym } };
@@ -408,6 +425,22 @@ export function createSmtEncoder(flow: ParsedFlow) {
     if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(unwrap(e.expression))) {
       const name = (unwrap(e.expression) as ts.Identifier).text;
       const prop = e.name.text;
+      const rowAlias = env.rowLocals?.[name];
+      if (rowAlias) {
+        const { list, idxSmt } = rowAlias;
+        if (typeof idxSmt === "number") {
+          const item = list[idxSmt];
+          if (item?.[prop]) return item[prop];
+          throw new Error(`Out-of-bounds or missing field: ${e.getText()}`);
+        }
+        if (list.length === 0 || !list[0][prop]) throw new Error(`Missing field "${prop}" in ${e.getText()}`);
+        if (list.length === 1) return list[0][prop];
+        let acc = list[list.length - 1][prop];
+        for (let i = list.length - 2; i >= 0; i--) {
+          acc = `(ite (= ${idxSmt} ${smtInt(i)}) ${list[i][prop]} ${acc})`;
+        }
+        return acc;
+      }
       const map =
         env.actorLocals?.[name] ??
         (name === env.bindings.record ? env.currentRecord : undefined) ??

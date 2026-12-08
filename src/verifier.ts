@@ -683,14 +683,34 @@ async function verifySingleFlow(
         }
       }
 
-      // Family 5: Boolean implications (!b1 || b2)
+      // Family 5: Unary booleans (!b, b), boolean implications (!b1 || b2), and bool-implies-zero (b || x === 0, !b || x === 0)
       famCount = 0;
       for (const a of bools) {
+        if (a.rawVal === "true") {
+          pushCand({ label: `!${a.label}`, preExpr: `(not ${a.preVar})`, postExpr: `(not ${a.postVar})` });
+        } else if (a.rawVal === "false") {
+          pushCand({ label: a.label, preExpr: a.preVar, postExpr: a.postVar });
+        }
         if (a.rawVal !== "true") continue;
         for (const b of bools) {
           if (a === b || b.rawVal !== "false" || famCount >= 20) continue;
           pushCand({ label: `!${a.label} || ${b.label}`, preExpr: `(=> ${a.preVar} ${b.preVar})`, postExpr: `(=> ${a.postVar} ${b.postVar})` });
           famCount++;
+        }
+      }
+      famCount = 0;
+      for (const fl of bools) {
+        for (const x of ints) {
+          if (famCount >= 16) break;
+          const xv = parseSmtInt(x.rawVal ?? "0");
+          if (xv === 0) continue;
+          if (fl.rawVal === "false") {
+            pushCand({ label: `${fl.label} || ${x.label} === 0`, preExpr: `(=> (not ${fl.preVar}) (= ${x.preVar} 0))`, postExpr: `(=> (not ${fl.postVar}) (= ${x.postVar} 0))` });
+            famCount++;
+          } else if (fl.rawVal === "true") {
+            pushCand({ label: `!${fl.label} || ${x.label} === 0`, preExpr: `(=> ${fl.preVar} (= ${x.preVar} 0))`, postExpr: `(=> ${fl.postVar} (= ${x.postVar} 0))` });
+            famCount++;
+          }
         }
       }
 
@@ -775,9 +795,24 @@ async function verifySingleFlow(
             }
           }
         }
+        for (const e2 of enums) {
+          if (e2 === e || famCount >= 56) continue;
+          const idx2 = parseSmtInt(e2.rawVal ?? "0");
+          if (idx === idx2) continue;
+          for (const fl of bools) {
+            if (fl.rawVal !== "true" || famCount >= 56) continue;
+            pushCand({
+              label: `!${fl.label} || ${e.label} === ${e2.label}`,
+              preExpr: `(=> ${fl.preVar} (= ${e.preVar} ${e2.preVar}))`,
+              postExpr: `(=> ${fl.postVar} (= ${e.postVar} ${e2.postVar}))`,
+            });
+            famCount++;
+          }
+        }
       }
       if (cands.length === 0) return { proven: false, lemmas: [], activePreExprs: [], suggestions: [] };
 
+      const synthStart = performance.now();
       // Step 1: filter to candidates that hold at init
       const baseChecks = await backend.runBatch(
         sharedPreamble,
@@ -786,11 +821,12 @@ async function verifySingleFlow(
       let active = cands.filter((_, idx) => baseChecks[idx].status === "unsat");
       if (active.length === 0) return { proven: false, lemmas: [], activePreExprs: [], suggestions: [] };
 
-      // Step 2: Houdini fixed-point 1-induction over (knownProven ∪ active)
+      // Step 2: Houdini fixed-point 1-induction over (knownProven ∪ active), time-bounded to avoid perf cliffs
       const provenPreExprs = allKnownPreExprs();
       let houdiniConverged = false;
-      const maxRounds = Math.min(active.length + 1, 20);
+      const maxRounds = Math.min(active.length + 1, 8);
       for (let round = 0; round < maxRounds && active.length > 0; round++) {
+        if (performance.now() - synthStart > 2500) break;
         const hypPre = smtAnd([...provenPreExprs, ...active.map((c) => c.preExpr)]);
         const stepChecks = await backend.runBatch(
           sharedPreamble,
@@ -898,17 +934,35 @@ async function verifySingleFlow(
         if (knownProvenInvs.length > candSet.size || synthPreExprs.length > 0) {
           const invPre = enc.invariantExpr(inv, pre, pNames);
           const invPost = enc.invariantExpr(inv, post, pNames);
+          const siblingExprs = knownProvenInvs.map((pi) => enc.invariantExpr(pi, pre, pNames));
           const knownExprs = allKnownPreExprs();
-          const [recheck] = await backend.runBatch(sharedPreamble, [{
-            decls: allArgDecls,
-            assertions: [smtAnd([...knownExprs, invPre]), smtOr(actionTransExprs), `(not ${invPost})`],
-          }]);
-          if (recheck.status === "unsat") {
+          const recheckQueries: BatchQuery[] = [
+            ...(knownProvenInvs.length > candSet.size
+              ? [{ decls: allArgDecls, assertions: [smtAnd([...siblingExprs, invPre]), smtOr(actionTransExprs), `(not ${invPost})`] }]
+              : []),
+            ...(synthPreExprs.length > 0
+              ? [{ decls: allArgDecls, assertions: [smtAnd([...knownExprs, invPre]), smtOr(actionTransExprs), `(not ${invPost})`] }]
+              : []),
+          ];
+          const recheckResults = await backend.runBatch(sharedPreamble, recheckQueries);
+          const siblingsAloneClosed = knownProvenInvs.length > candSet.size && recheckResults[0]?.status === "unsat";
+          const withSynthClosed = synthPreExprs.length > 0 && recheckResults[recheckResults.length - 1]?.status === "unsat";
+          if (siblingsAloneClosed) {
+            knownProvenInvs.push(inv);
+            resultByIdx.set(i, {
+              name: inv.name, source: inv.source, status: "proven",
+              proofMethod: "1-induction",
+              durationMs: Math.round(performance.now() - t0),
+            });
+            madeProgress = true;
+            continue;
+          }
+          if (withSynthClosed) {
             knownProvenInvs.push(inv);
             const usedLabels = synthPreExprs.map((e) => synthLabelMap.get(e)).filter((x): x is string => Boolean(x));
             resultByIdx.set(i, {
               name: inv.name, source: inv.source, status: "proven",
-              proofMethod: usedLabels.length > 0 ? "houdini-synthesis" : "1-induction",
+              proofMethod: "houdini-synthesis",
               ...(usedLabels.length > 0 ? { autoLemmas: usedLabels.slice(0, 3) } : {}),
               durationMs: Math.round(performance.now() - t0),
             });
