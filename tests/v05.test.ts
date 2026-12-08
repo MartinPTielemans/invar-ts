@@ -170,6 +170,7 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       replay: false,
       maxDepth: 2,
       kInduction: 1,
+      spacer: false,
     });
     assert.equal(shallow.results[0].status, "not_inductive");
 

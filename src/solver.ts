@@ -7,6 +7,7 @@ export interface BatchQueryResult { status: CheckStatus; values?: Map<string, st
 export interface SmtSolverBackend {
   readonly kind: "native-z3" | "wasm-z3";
   runBatch(preamble: string[], queries: BatchQuery[]): Promise<BatchQueryResult[]>;
+  runHornQuery?(script: string, timeoutMs?: number): Promise<CheckStatus>;
   close(): Promise<void>;
 }
 
@@ -156,6 +157,26 @@ class NativeZ3Backend implements SmtSolverBackend {
     return results;
   }
 
+  async runHornQuery(script: string, timeoutMs = 4000): Promise<CheckStatus> {
+    const lines = [
+      "(reset)",
+      `(set-option :timeout ${Math.max(250, Math.round(timeoutMs))})`,
+      "(set-logic HORN)",
+      script,
+      "(check-sat)",
+    ];
+    try {
+      const raw = await this.send(lines.join("\n"));
+      const statuses = raw
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l === "sat" || l === "unsat" || l === "unknown") as CheckStatus[];
+      return statuses[statuses.length - 1] ?? "unknown";
+    } catch {
+      return "unknown";
+    }
+  }
+
   async close(): Promise<void> {
     if (this.proc && !this.proc.killed) {
       try { this.proc.stdin.end("(exit)\n"); } catch {}
@@ -197,6 +218,10 @@ class WasmZ3Backend implements SmtSolverBackend {
       }
     }
     return results;
+  }
+
+  async runHornQuery(_script: string, _timeoutMs = 4000): Promise<CheckStatus> {
+    return "unknown";
   }
 
   async close(): Promise<void> {

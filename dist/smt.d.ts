@@ -19,15 +19,18 @@ export declare function createSmtEncoder(flow: ParsedFlow): {
         [k: string]: string;
     };
     paramDecls: (pNames: Record<string, string>) => string[];
+    paramTypedDecls: (pNames: Record<string, string>) => Array<[string, "Bool" | "Int"]>;
     paramAssertions: (pNames: Record<string, string>) => string[];
     paramAssumeAssertions: (pNames: Record<string, string>, assume?: Record<string, string | number | boolean>) => string[];
     snapshotNames: (prefix: string) => SmtSnapshotNames;
     snapshotDecls: (snap: SmtSnapshotNames) => string[];
+    snapshotTypedDecls: (snap: SmtSnapshotNames) => Array<[string, "Bool" | "Int"]>;
     domainAssertions: (snap: SmtSnapshotNames) => string[];
     argNames: (t: ParsedTransition, prefix: string) => {
         [k: string]: string;
     };
     argDecls: (t: ParsedTransition, aNames: Record<string, string>) => string[];
+    argTypedDecls: (t: ParsedTransition, aNames: Record<string, string>) => Array<[string, "Bool" | "Int"]>;
     argAssertions: (t: ParsedTransition, aNames: Record<string, string>) => string[];
     initialAssertions: (snap: SmtSnapshotNames, pNames: Record<string, string>) => string[];
     immutableAssertions: (snap: SmtSnapshotNames, pNames: Record<string, string>) => string[];

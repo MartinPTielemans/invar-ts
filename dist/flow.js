@@ -32,11 +32,20 @@ export function defineFlow(config) {
                 throw new Error(`[${config.name}] Invalid param "${k}"=${val}`);
             }
         }
-        const s = typeof config.initial === "function" ? { ...config.initial(p) } : { ...config.initial };
-        const actors = Object.fromEntries(Object.entries(config.actors ?? {}).map(([k, def]) => [k, Array.from({ length: def.count }, () => ({ ...def.initial }))]));
+        if (config.paramConstraints && !config.paramConstraints(p)) {
+            throw new Error(`[${config.name}] Params violate paramConstraints`);
+        }
+        const rawS = typeof config.initial === "function" ? { ...config.initial(p) } : { ...config.initial };
+        const s = (rawS.status === undefined && config.states.length === 1
+            ? { status: config.states[0], ...rawS }
+            : rawS);
+        const actors = Object.fromEntries(Object.entries(config.actors ?? {}).map(([k, def]) => [
+            k,
+            Array.from({ length: def.count }, (_, idx) => typeof def.initial === "function" ? { ...def.initial(idx, p) } : { ...def.initial }),
+        ]));
         const records = Object.fromEntries(Object.entries(config.records ?? {}).map(([k, def]) => [
             k,
-            Array.from({ length: def.count }, (_, idx) => typeof def.initial === "function" ? { ...def.initial(idx) } : { ...def.initial }),
+            Array.from({ length: def.count }, (_, idx) => typeof def.initial === "function" ? { ...def.initial(idx, p) } : { ...def.initial }),
         ]));
         return { s, p, actors, records };
     }
@@ -133,9 +142,15 @@ export function defineFlow(config) {
         }
         return out;
     }
+    const fromMatches = (from, status) => {
+        const resolved = status ?? (config.states.length === 1 ? config.states[0] : undefined);
+        if (resolved === undefined)
+            return false;
+        return typeof from === "string" ? from === resolved : from.includes(resolved);
+    };
     function applyRaw(inst, action, opts) {
         const t = transitions[action];
-        if (!t || !t.from.includes(inst.s.status))
+        if (!t || !fromMatches(t.from, inst.s.status))
             throw new Error(`[${config.name}] Transition "${String(action)}" not allowed from "${inst.s.status}"`);
         const argErr = validateArgs(inst, t, opts?.args);
         if (argErr)
@@ -175,7 +190,11 @@ export function defineFlow(config) {
     }
     return {
         name: config.name,
+        ...(config.source ? { source: config.source } : {}),
         states: config.states,
+        ...(config.params ? { params: config.params } : {}),
+        ...(config.actors ? { actors: config.actors } : {}),
+        ...(config.records ? { records: config.records } : {}),
         transitions,
         initUnchecked: (...a) => createInitial((a[0] ?? {})),
         init(...a) {
@@ -188,7 +207,7 @@ export function defineFlow(config) {
         derive,
         can(inst, action, ...opts) {
             const t = transitions[action];
-            if (!t || !t.from.includes(inst.s.status))
+            if (!t || !fromMatches(t.from, inst.s.status))
                 return false;
             if (validateArgs(inst, t, opts[0]?.args))
                 return false;

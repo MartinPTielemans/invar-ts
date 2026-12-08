@@ -31,8 +31,8 @@ describe("invar-ts v0.2: k-induction, bounded collections, and MCP server", () =
       });
     `;
 
-    // Without k-induction (k=1), it cannot close without a helper invariant
-    const [r1] = await verifyFlowSource(src, "two-phase.flow.ts", { kInduction: 1 });
+    // Without k-induction (k=1) or Spacer, it cannot close without a helper invariant
+    const [r1] = await verifyFlowSource(src, "two-phase.flow.ts", { kInduction: 1, spacer: false });
     assert.equal(r1.results[0].status, "not_inductive");
     assert.ok(r1.results[0].repairHint?.includes("k-induction"));
 

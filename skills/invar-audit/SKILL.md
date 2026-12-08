@@ -64,8 +64,9 @@ Copy and adapt the closest bundled skeleton from `./templates/` (all use `enums`
 ### Step 3 — Run Z3 (`invar_verify`)
 Call the `invar_verify` MCP tool (or `npx invar-ts verify <file.flow.ts> --max-depth 10`; pass `--quiet` for compact output with many lemmas):
 - Check **anti-vacuity** first: if any transition is `⚠ DEAD TRANSITION`, your model's guards are inconsistent — fix the model before interpreting results.
-- Note that `invar-ts >= 0.5.0` combines **widening interval inference** (auto-proving non-negativity on monotonic counters, clocks, and copied snapshots), **Houdini fixed-point 1-induction**, **`k`-induction**, and **automatic Houdini relational lemma synthesis** (automatically discovering `a <= b`, `a >= 0`, `!b1 || b2`, and `e !== val` helpers when 1-induction and `k`-induction don't close).
+- Note that `invar-ts >= 0.6.0` combines **widening interval inference**, **Houdini fixed-point 1-induction**, **`k`-induction**, **Houdini relational/lock/conservation lemma synthesis**, and an automatic **Z3 Spacer (CHC/PDR) fallback** (`proofMethod: "spacer-pdr"`, disable with `--no-spacer`, tune via `--spacer-timeout <ms>`) that synthesizes arbitrary linear inductive invariants and discovers deep bugs beyond `--max-depth`.
 - If a **fixed** model still reports `! NOT INDUCTIVE`, inspect the `spurious step` and any `suggested helper(s)` printed by `invar verify`; adding a true conservation/monotonicity helper invariant strengthens the proof (never weaken your target invariant).
+- **Prevent model-to-code drift (`v0.6.0+`):** Attach `source: "src/file.ts#L10-L40"` (or `#symbolName` / `@sha256:<hex>`) on `defineFlow(...)` or individual transitions and check with `invar check-anchors` / `invar verify --check-anchors`. To execute Z3 counterexamples or model-based fuzz traces directly against real TypeScript code, use `replayAgainstImpl(...)` and `fuzzAgainstImpl(...)` from `invar-ts/test`.
 
 ### Step 4 — Validate or Refine Every Counterexample
 For every `✗ VIOLATED` invariant, walk Z3's shortest trace step-by-step against the real codebase:

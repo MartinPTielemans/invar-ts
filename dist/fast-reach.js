@@ -1,9 +1,10 @@
 import * as ts from "typescript";
-import { unwrap, } from "./parser.js";
+import { nodeText, parseFnBlockBody, unwrap, } from "./parser.js";
 const JS_BIN = {
     [ts.SyntaxKind.PlusToken]: (l, r) => Number(l) + Number(r),
     [ts.SyntaxKind.MinusToken]: (l, r) => Number(l) - Number(r),
     [ts.SyntaxKind.AsteriskToken]: (l, r) => Number(l) * Number(r),
+    [ts.SyntaxKind.SlashToken]: (l, r) => Number(l) / Number(r),
     [ts.SyntaxKind.PercentToken]: (l, r) => Number(l) % Number(r),
     [ts.SyntaxKind.LessThanToken]: (l, r) => Number(l) < Number(r),
     [ts.SyntaxKind.LessThanEqualsToken]: (l, r) => Number(l) <= Number(r),
@@ -14,13 +15,17 @@ const JS_BIN = {
     [ts.SyntaxKind.ExclamationEqualsEqualsToken]: (l, r) => l !== r,
     [ts.SyntaxKind.ExclamationEqualsToken]: (l, r) => l !== r,
 };
-function arrowBody(cb) {
-    return ts.isBlock(cb.body) ? unwrap(cb.body.statements.find(ts.isReturnStatement).expression) : unwrap(cb.body);
+function parseCallbackBody(cb) {
+    return parseFnBlockBody(cb.body, undefined, nodeText(cb));
 }
 function resolveCollection(target, env) {
     const t = unwrap(target);
-    if (ts.isIdentifier(t) && env.bindings.others === t.text)
-        return env.actors[env.actorGroup].filter((_, i) => i !== env.actorIndex);
+    if (ts.isIdentifier(t)) {
+        if (env.collectionLocals?.[t.text])
+            return env.collectionLocals[t.text];
+        if (env.bindings.others === t.text)
+            return env.actors[env.actorGroup].filter((_, i) => i !== env.actorIndex);
+    }
     if (ts.isPropertyAccessExpression(t) && ts.isIdentifier(unwrap(t.expression))) {
         const root = unwrap(t.expression).text;
         if (root === env.bindings.actors)
@@ -28,7 +33,7 @@ function resolveCollection(target, env) {
         if (root === env.bindings.records)
             return env.records[t.name.text];
     }
-    throw new Error(`Unsupported collection: ${target.getText()}`);
+    throw new Error(`Unsupported collection: ${nodeText(target)}`);
 }
 function evalExpr(expr, env) {
     const e = unwrap(expr);
@@ -36,14 +41,17 @@ function evalExpr(expr, env) {
         const inner = unwrap(e.expression);
         if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression) && inner.expression.name.text === "filter") {
             const cb = unwrap(inner.arguments[0]);
-            const v = cb.parameters[0].name.getText();
-            const idxName = cb.parameters[1]?.name.getText();
-            const pred = arrowBody(cb);
-            return resolveCollection(inner.expression.expression, env).filter((item, i) => Boolean(evalExpr(pred, {
-                ...env,
-                actorLocals: { ...env.actorLocals, [v]: item },
-                ...(idxName ? { scalarLocals: { ...env.scalarLocals, [idxName]: i } } : {}),
-            }))).length;
+            const v = nodeText(cb.parameters[0].name);
+            const idxName = cb.parameters[1] ? nodeText(cb.parameters[1].name) : undefined;
+            const cbBody = parseCallbackBody(cb);
+            return resolveCollection(inner.expression.expression, env).filter((item, i) => {
+                const itemEnv = withLocals(cbBody.locals, {
+                    ...env,
+                    actorLocals: { ...env.actorLocals, [v]: item },
+                    ...(idxName ? { scalarLocals: { ...env.scalarLocals, [idxName]: i } } : {}),
+                });
+                return Boolean(evalExpr(cbBody.returnExpr, itemEnv));
+            }).length;
         }
         return resolveCollection(inner, env).length;
     }
@@ -51,12 +59,82 @@ function evalExpr(expr, env) {
         const fnName = unwrap(e.expression).text;
         const helper = env.helpers?.[fnName];
         if (helper) {
+            const callBindings = {};
             const callScalars = {};
+            const callActorLocals = {};
+            const callCollections = {};
             for (let i = 0; i < helper.params.length; i++) {
-                callScalars[helper.params[i]] = evalExpr(e.arguments[i], env);
+                const pName = helper.params[i];
+                const argExpr = unwrap(e.arguments[i]);
+                let coll;
+                try {
+                    coll = resolveCollection(argExpr, env);
+                }
+                catch {
+                    coll = undefined;
+                }
+                if (coll) {
+                    callCollections[pName] = coll;
+                    continue;
+                }
+                if (ts.isElementAccessExpression(argExpr)) {
+                    let list;
+                    try {
+                        list = resolveCollection(argExpr.expression, env);
+                    }
+                    catch {
+                        list = undefined;
+                    }
+                    if (list) {
+                        const idx = Number(evalExpr(argExpr.argumentExpression, env));
+                        if (list[idx]) {
+                            callActorLocals[pName] = list[idx];
+                            continue;
+                        }
+                    }
+                }
+                if (ts.isIdentifier(argExpr)) {
+                    if (argExpr.text === env.bindings.records) {
+                        callBindings.records = pName;
+                        continue;
+                    }
+                    if (argExpr.text === env.bindings.actors) {
+                        callBindings.actors = pName;
+                        continue;
+                    }
+                    if (argExpr.text === env.bindings.s) {
+                        callActorLocals[pName] = env.s;
+                        continue;
+                    }
+                    if (argExpr.text === env.bindings.p) {
+                        callActorLocals[pName] = env.p;
+                        continue;
+                    }
+                    if (argExpr.text === env.bindings.d) {
+                        callActorLocals[pName] = env.d;
+                        continue;
+                    }
+                    if (argExpr.text === env.bindings.args && env.args) {
+                        callActorLocals[pName] = env.args;
+                        continue;
+                    }
+                    if (argExpr.text === env.bindings.record && env.currentRecord) {
+                        callActorLocals[pName] = env.currentRecord;
+                        continue;
+                    }
+                    if (argExpr.text === env.bindings.actor && env.actorGroup !== undefined && env.actorIndex !== undefined) {
+                        callActorLocals[pName] = env.actors[env.actorGroup][env.actorIndex];
+                        continue;
+                    }
+                    if (env.actorLocals?.[argExpr.text]) {
+                        callActorLocals[pName] = env.actorLocals[argExpr.text];
+                        continue;
+                    }
+                }
+                callScalars[pName] = evalExpr(argExpr, env);
             }
             const hEnv = withLocals(helper.fnBody.locals, {
-                bindings: {},
+                bindings: callBindings,
                 s: env.s,
                 p: env.p,
                 d: env.d,
@@ -64,6 +142,8 @@ function evalExpr(expr, env) {
                 records: env.records,
                 consts: env.consts,
                 helpers: env.helpers,
+                actorLocals: callActorLocals,
+                collectionLocals: callCollections,
                 scalarLocals: callScalars,
             });
             return evalExpr(helper.fnBody.returnExpr, hEnv);
@@ -73,35 +153,45 @@ function evalExpr(expr, env) {
         const m = e.expression.name.text;
         if (m === "some" || m === "every") {
             const cb = unwrap(e.arguments[0]);
-            const v = cb.parameters[0].name.getText();
-            const idxName = cb.parameters[1]?.name.getText();
-            const pred = arrowBody(cb);
+            const v = nodeText(cb.parameters[0].name);
+            const idxName = cb.parameters[1] ? nodeText(cb.parameters[1].name) : undefined;
+            const cbBody = parseCallbackBody(cb);
             const list = resolveCollection(e.expression.expression, env);
-            const check = (item, i) => Boolean(evalExpr(pred, {
-                ...env,
-                actorLocals: { ...env.actorLocals, [v]: item },
-                ...(idxName ? { scalarLocals: { ...env.scalarLocals, [idxName]: i } } : {}),
-            }));
+            const check = (item, i) => {
+                const itemEnv = withLocals(cbBody.locals, {
+                    ...env,
+                    actorLocals: { ...env.actorLocals, [v]: item },
+                    ...(idxName ? { scalarLocals: { ...env.scalarLocals, [idxName]: i } } : {}),
+                });
+                return Boolean(evalExpr(cbBody.returnExpr, itemEnv));
+            };
             return m === "some" ? list.some(check) : list.every(check);
         }
         if (m === "reduce") {
             const cb = unwrap(e.arguments[0]);
-            const accName = cb.parameters[0].name.getText();
-            const itemName = cb.parameters[1].name.getText();
-            const body = arrowBody(cb);
+            const accName = nodeText(cb.parameters[0].name);
+            const itemName = nodeText(cb.parameters[1].name);
+            const cbBody = parseCallbackBody(cb);
             const items = resolveCollection(e.expression.expression, env);
             let acc = e.arguments[1] ? evalExpr(e.arguments[1], env) : 0;
             for (const item of items) {
-                acc = evalExpr(body, {
+                const itemEnv = withLocals(cbBody.locals, {
                     ...env,
                     scalarLocals: { ...env.scalarLocals, [accName]: acc },
                     actorLocals: { ...env.actorLocals, [itemName]: item },
                 });
+                acc = evalExpr(cbBody.returnExpr, itemEnv);
             }
             return acc;
         }
-        if (ts.isIdentifier(e.expression.expression) && e.expression.expression.text === "Math" && (m === "max" || m === "min")) {
-            return Math[m](Number(evalExpr(e.arguments[0], env)), Number(evalExpr(e.arguments[1], env)));
+        if (ts.isIdentifier(e.expression.expression) && e.expression.expression.text === "Math") {
+            if (m === "max" || m === "min") {
+                return Math[m](Number(evalExpr(e.arguments[0], env)), Number(evalExpr(e.arguments[1], env)));
+            }
+            if (m === "abs" && e.arguments.length === 1)
+                return Math.abs(Number(evalExpr(e.arguments[0], env)));
+            if (m === "floor" && e.arguments.length === 1)
+                return Math.floor(Number(evalExpr(e.arguments[0], env)));
         }
     }
     if (ts.isPropertyAccessExpression(e) && ts.isElementAccessExpression(unwrap(e.expression))) {
@@ -161,8 +251,27 @@ function withLocals(locals, env) {
     if (locals.length === 0)
         return env;
     const scalarLocals = { ...env.scalarLocals };
-    let cur = { ...env, scalarLocals };
+    const actorLocals = { ...env.actorLocals };
+    let cur = { ...env, scalarLocals, actorLocals };
     for (const l of locals) {
+        const init = unwrap(l.init);
+        if (ts.isElementAccessExpression(init)) {
+            let list;
+            try {
+                list = resolveCollection(init.expression, cur);
+            }
+            catch {
+                list = undefined;
+            }
+            if (list) {
+                const idx = Number(evalExpr(init.argumentExpression, cur));
+                if (list[idx]) {
+                    actorLocals[l.name] = list[idx];
+                    cur = { ...cur, actorLocals };
+                    continue;
+                }
+            }
+        }
         scalarLocals[l.name] = evalExpr(l.init, cur);
         cur = { ...cur, scalarLocals };
     }
@@ -213,18 +322,49 @@ export function findFastReachableTransitions(flow, actionInstances, maxDepth, ma
         const hi = param.max ?? lo + 100;
         return [param.name, Math.min(hi, Math.max(lo, lo > 0 ? Math.min(hi, lo + 9) : 10))];
     }));
+    if (flow.paramConstraint) {
+        const ok = evalExpr(flow.paramConstraint.fnBody.returnExpr, withLocals(flow.paramConstraint.fnBody.locals, {
+            bindings: { p: flow.paramConstraint.paramName },
+            s: {},
+            p,
+            d: {},
+            actors: {},
+            records: {},
+            consts: flow.consts,
+            helpers: flow.helpers,
+        }));
+        if (!ok)
+            return reached;
+    }
     const initS = {};
     for (const f of flow.fields) {
         initS[f.name] = f.initialExpr
             ? evalExpr(f.initialExpr, { bindings: { p: flow.initialParamName ?? "p" }, s: initS, p, d: {}, actors: {}, records: {}, consts: flow.consts, helpers: flow.helpers })
             : f.initialLiteral;
     }
-    const initActors = Object.fromEntries(flow.actors.map((g) => [g.name, Array.from({ length: g.count }, () => Object.fromEntries(g.fields.map((f) => [f.name, f.initialLiteral])))]));
+    const initActors = Object.fromEntries(flow.actors.map((g) => [
+        g.name,
+        Array.from({ length: g.count }, (_, idx) => {
+            const baseEnv = {
+                bindings: g.initialParamName ? { p: g.initialParamName } : {},
+                s: initS,
+                p,
+                d: {},
+                actors: {},
+                records: {},
+                consts: flow.consts,
+                helpers: flow.helpers,
+                ...(g.indexParamName ? { scalarLocals: { [g.indexParamName]: idx } } : {}),
+            };
+            const rowEnv = withLocals(g.initialLocals, baseEnv);
+            return Object.fromEntries(g.fields.map((f) => [f.name, f.initialExpr ? evalExpr(f.initialExpr, rowEnv) : f.initialLiteral]));
+        }),
+    ]));
     const initRecords = Object.fromEntries(flow.records.map((r) => [
         r.name,
         Array.from({ length: r.count }, (_, idx) => {
             const baseEnv = {
-                bindings: {},
+                bindings: r.initialParamName ? { p: r.initialParamName } : {},
                 s: initS,
                 p,
                 d: {},

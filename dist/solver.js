@@ -148,6 +148,26 @@ class NativeZ3Backend {
         }
         return results;
     }
+    async runHornQuery(script, timeoutMs = 4000) {
+        const lines = [
+            "(reset)",
+            `(set-option :timeout ${Math.max(250, Math.round(timeoutMs))})`,
+            "(set-logic HORN)",
+            script,
+            "(check-sat)",
+        ];
+        try {
+            const raw = await this.send(lines.join("\n"));
+            const statuses = raw
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter((l) => l === "sat" || l === "unsat" || l === "unknown");
+            return statuses[statuses.length - 1] ?? "unknown";
+        }
+        catch {
+            return "unknown";
+        }
+    }
     async close() {
         if (this.proc && !this.proc.killed) {
             try {
@@ -161,36 +181,52 @@ class NativeZ3Backend {
 }
 class WasmZ3Backend {
     kind = "wasm-z3";
+    instancePromise = null;
+    getInstance() {
+        return (this.instancePromise ??= initZ3().then(({ Context, em }) => ({
+            Z3: Context("wasm"),
+            em,
+        })));
+    }
     async runBatch(preamble, queries) {
-        const { Context, em } = await initZ3();
-        const Z3 = Context("wasm");
+        if (queries.length === 0)
+            return [];
+        const { Z3 } = await this.getInstance();
         const results = [];
-        try {
-            for (const q of queries) {
-                const solver = new Z3.Solver();
-                solver.fromString(["(set-logic QF_NIA)", ...preamble, ...(q.decls ?? []), ...q.assertions.map((a) => `(assert ${a})`)].join("\n"));
-                const status = (await solver.check());
-                if (status === "sat" && q.getValues?.length) {
-                    const model = solver.model();
-                    const values = new Map();
-                    for (const decl of model.decls()) {
-                        const v = model.get(decl);
-                        if (v)
-                            values.set(decl.name().toString(), v.toString());
-                    }
-                    results.push({ status, values });
+        for (const q of queries) {
+            const solver = new Z3.Solver();
+            solver.fromString(["(set-logic QF_NIA)", ...preamble, ...(q.decls ?? []), ...q.assertions.map((a) => `(assert ${a})`)].join("\n"));
+            const status = (await solver.check());
+            if (status === "sat" && q.getValues?.length) {
+                const model = solver.model();
+                const values = new Map();
+                for (const decl of model.decls()) {
+                    const v = model.get(decl);
+                    if (v)
+                        values.set(decl.name().toString(), v.toString());
                 }
-                else {
-                    results.push({ status });
-                }
+                results.push({ status, values });
             }
-        }
-        finally {
-            em?.PThread?.terminateAllThreads?.();
+            else {
+                results.push({ status });
+            }
         }
         return results;
     }
-    async close() { }
+    async runHornQuery(_script, _timeoutMs = 4000) {
+        return "unknown";
+    }
+    async close() {
+        if (!this.instancePromise)
+            return;
+        const p = this.instancePromise;
+        this.instancePromise = null;
+        try {
+            const { em } = await p;
+            em?.PThread?.terminateAllThreads?.();
+        }
+        catch { }
+    }
 }
 let activeBackend = null;
 export function getSolverBackend() {

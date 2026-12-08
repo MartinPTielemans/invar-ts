@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { checkSourceAnchors, type AnchorCheckReport } from "./anchors.js";
 import { writeCounterexampleTests, type TestRunner } from "./codegen.js";
 import { discoverFlowFiles, runMcpServer } from "./mcp.js";
 import { formatSetupSummary, readBundledSkill, runSetup, type SetupTarget } from "./setup.js";
@@ -109,6 +110,7 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepthOpt?: num
       } else {
         const kParts: string[] = [];
         if (res.proofMethod === "k-induction") kParts.push(`${res.kInductionDepth}-induction`);
+        if (res.proofMethod === "spacer-pdr") kParts.push("spacer-pdr");
         if (res.proofMethod === "houdini-synthesis" && res.autoLemmas?.length) {
           kParts.push(`auto-lemma: ${res.autoLemmas.join(", ")}`);
         }
@@ -315,12 +317,14 @@ async function main() {
     process.exit(0);
   }
   if (!raw.length || raw.includes("--help") || raw.includes("-h")) {
-    console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--expect-violated] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
+    console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--no-spacer] [--spacer-timeout MS] [--check-anchors] [--cwd <dir>] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--expect-violated] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar check-anchors [files...] [--cwd <dir>] [--json]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
     process.exit(0);
   }
 
-  let json = false, markdown = false, quiet = false, checkReachability = true, replay = true, writeSetup = false, printSkill = false, expectViolated = false, kInduction = 3;
+  let json = false, markdown = false, quiet = false, checkReachability = true, replay = true, spacer = true, checkAnchorsFlag = false, writeSetup = false, printSkill = false, expectViolated = false, kInduction = 3;
   let maxDepth: number | undefined;
+  let spacerTimeoutMs: number | undefined;
+  let anchorCwd: string | undefined;
   let emitSmtDir: string | undefined;
   let emitTestsDir: string | undefined;
   let testRunner: TestRunner = "vitest";
@@ -349,6 +353,10 @@ async function main() {
     else if (a === "--quiet" || a === "-q") quiet = true;
     else if (a === "--no-reachability") checkReachability = false;
     else if (a === "--no-replay") replay = false;
+    else if (a === "--no-spacer") spacer = false;
+    else if (a === "--spacer-timeout") spacerTimeoutMs = Number(raw[++i]);
+    else if (a === "--check-anchors") checkAnchorsFlag = true;
+    else if (a === "--cwd") anchorCwd = path.resolve(process.cwd(), raw[++i]);
     else if (a === "--expect-violated") expectViolated = true;
     else if (a === "--write") writeSetup = true;
     else if (a === "--skill") printSkill = true;
@@ -425,6 +433,30 @@ async function main() {
     process.exit(unsafe ? 1 : 0);
   }
 
+  const printAnchorReport = (ar: AnchorCheckReport) => {
+    if (ar.checked === 0) {
+      console.log(`  ${c.d}No source anchors declared in inspected flow file(s).${c.r}`);
+      return;
+    }
+    if (ar.ok) {
+      console.log(`  ${c.g}✓ ANCHORS${c.r}  All ${ar.checked} source anchor(s) verified clean`);
+    } else {
+      console.log(`  ${c.red}✗ ANCHORS${c.r}  ${ar.failed}/${ar.checked} source anchor(s) drifted:`);
+      for (const item of ar.items.filter((x) => x.status !== "ok")) {
+        console.log(`    ${c.red}•${c.r} ${item.flowName} (${item.owner}): ${item.message}`);
+      }
+    }
+  };
+
+  if (cmd === "check-anchors") {
+    const files = rest.length ? rest.map((p) => path.resolve(p)) : discoverFlowFiles(process.cwd());
+    if (!files.length) { console.error("No *.flow.ts files found."); process.exit(1); }
+    const ar = checkSourceAnchors(files, { cwd: anchorCwd ?? process.cwd() });
+    if (json) console.log(JSON.stringify(ar, null, 2));
+    else { console.log(""); printAnchorReport(ar); console.log(""); }
+    process.exit(ar.ok ? 0 : 1);
+  }
+
   const fileArgs = cmd === "verify" || cmd === "check" || cmd === "watch" ? rest : pos;
   const files = fileArgs.length ? fileArgs.map((p) => path.resolve(p)) : discoverFlowFiles(process.cwd());
   if (!files.length) { console.error("No *.flow.ts files found."); process.exit(1); }
@@ -434,12 +466,14 @@ async function main() {
     return;
   }
 
-  const reports = await verifyFlowFiles(files, { maxDepth, kInduction, checkReachability, replay, emitSmtDir, assume: assumeOpt, excludeTransitions: excludeOpt });
+  const reports = await verifyFlowFiles(files, { maxDepth, kInduction, checkReachability, replay, emitSmtDir, assume: assumeOpt, excludeTransitions: excludeOpt, spacer, spacerTimeoutMs });
+  const anchorReport = checkAnchorsFlag ? checkSourceAnchors(files, { cwd: anchorCwd ?? process.cwd() }) : undefined;
   const emittedTests = emitTestsDir ? writeCounterexampleTests(reports, emitTestsDir, { runner: testRunner }) : [];
-  if (json) console.log(JSON.stringify(emitTestsDir ? { reports, emittedTests } : reports, null, 2));
+  if (json) console.log(JSON.stringify(emitTestsDir || anchorReport ? { reports, ...(emittedTests.length ? { emittedTests } : {}), ...(anchorReport ? { anchors: anchorReport } : {}) } : reports, null, 2));
   else if (markdown) console.log(formatVerifyMarkdown(reports));
   else {
     reports.forEach((r) => printReport(r, quiet, maxDepth, kInduction));
+    if (anchorReport) { console.log(""); printAnchorReport(anchorReport); }
     if (emittedTests.length > 0) {
       console.log(`\n  ${c.cy}⎙ TESTS${c.r}  Generated ${emittedTests.length} counterexample test file(s):`);
       emittedTests.forEach((f) => console.log(`    ${c.d}${path.relative(process.cwd(), f)}${c.r}`));
@@ -447,10 +481,11 @@ async function main() {
     console.log("");
   }
 
-  const failed = expectViolated
+  const anchorFailed = anchorReport ? !anchorReport.ok : false;
+  const failed = anchorFailed || (expectViolated
     ? !reports.some((r) => r.results.some((x) => x.status === "violated")) ||
       reports.some((r) => r.results.some((x) => x.replay?.status === "mismatch"))
-    : reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable && !x.disabledByAssume && !x.disabledByExclude && !x.unreachableDueToExclude));
+    : reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable && !x.disabledByAssume && !x.disabledByExclude && !x.unreachableDueToExclude)));
   if (expectViolated && !json && !markdown) {
     const violatedCount = reports.reduce((acc, r) => acc + r.results.filter((x) => x.status === "violated").length, 0);
     if (!failed) console.log(`  ${c.g}✓ --expect-violated satisfied${c.r} ${c.d}(${violatedCount} violated invariant(s) reproduced)${c.r}\n`);

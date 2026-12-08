@@ -86,6 +86,7 @@ export interface ParsedRecordUpdate {
 }
 export interface ParsedTransition {
   name: string;
+  sourceAnchor?: string;
   from: string[];
   to?: string;
   actorGroup?: string;
@@ -102,6 +103,7 @@ export interface ActionInstance {
 }
 export interface ParsedFlow {
   name: string;
+  sourceAnchor?: string;
   exportName?: string;
   filePath: string;
   states: string[];
@@ -1016,11 +1018,11 @@ export function parseFlowsFromFile(filePath: string): ParsedFlow[] {
 }
 
 const VALID_FLOW_KEYS = new Set([
-  "name", "states", "enums", "params", "paramConstraints",
+  "name", "source", "states", "enums", "params", "paramConstraints",
   "actors", "records", "initial", "derived", "invariants", "transitions",
 ]);
 const VALID_TRANSITION_KEYS = new Set([
-  "from", "to", "actor", "args", "guard", "apply", "applyActor", "applyRecords",
+  "from", "to", "source", "actor", "args", "guard", "apply", "applyActor", "applyRecords",
 ]);
 const VALID_RECORD_UPDATE_KEYS = new Set(["at", "where", "all", "update"]);
 
@@ -1263,6 +1265,7 @@ function parseFlowObj(
       }
     }
     const to = tp.has("to") ? String(parseLit(tp.get("to")!)) : undefined;
+    const tSourceAnchor = tp.has("source") ? String(parseLit(tp.get("source")!)) : undefined;
     if (to !== undefined && !stateSet.has(to)) {
       throw new Error(
         `Unknown state ${JSON.stringify(to)} in ${tName}.to (valid states: ${states.map((x) => JSON.stringify(x)).join(", ")}).`,
@@ -1342,7 +1345,7 @@ function parseFlowObj(
         })()
       : undefined;
 
-    transitions.push({ name: tName, from, to, actorGroup, args, guard, apply, applyActor, ...(applyRecords ? { applyRecords } : {}) });
+    transitions.push({ name: tName, ...(tSourceAnchor ? { sourceAnchor: tSourceAnchor } : {}), from, to, actorGroup, args, guard, apply, applyActor, ...(applyRecords ? { applyRecords } : {}) });
   }
 
   // Finalize enumValues for state, actor, and record fields via a fixed-point pass so cross-field
@@ -1388,8 +1391,10 @@ function parseFlowObj(
     if (!changed) break;
   }
 
+  const flowSourceAnchor = props.has("source") ? String(parseLit(props.get("source")!)) : undefined;
   return {
     name,
+    ...(flowSourceAnchor ? { sourceAnchor: flowSourceAnchor } : {}),
     ...(exportName ? { exportName } : {}),
     filePath,
     states,

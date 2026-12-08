@@ -20,8 +20,17 @@ export interface InvariantResult {
     name: string;
     source: string;
     status: "proven" | "violated" | "not_inductive";
-    proofMethod?: "1-induction" | "k-induction";
+    proofMethod?: "1-induction" | "k-induction" | "houdini-synthesis" | "spacer-pdr";
     kInductionDepth?: number;
+    autoLemmas?: string[];
+    provedJointlyWith?: string[];
+    suggestedLemmas?: string[];
+    vacuousByAssume?: boolean;
+    houdiniStats?: {
+        candidatesTried: number;
+        surviving: number;
+        rounds: number;
+    };
     durationMs: number;
     trace?: {
         params: Record<string, string | number | boolean>;
@@ -46,24 +55,32 @@ export interface VerifyOptions {
     replay?: boolean;
     emitSmtDir?: string;
     assume?: Record<string, string | number | boolean>;
+    excludeTransitions?: string[];
+    spacer?: boolean;
+    spacerTimeoutMs?: number;
 }
 export interface ReachabilityResult {
     transition: string;
     reachable: boolean;
     minSteps?: number;
     disabledByAssume?: boolean;
+    disabledByExclude?: boolean;
+    unreachableDueToExclude?: boolean;
 }
 export interface FlowVerificationReport {
     flowName: string;
     exportName?: string;
     filePath: string;
     solver: "native-z3" | "wasm-z3";
+    maxDepth?: number;
     stateCount: number;
     paramCount: number;
     derivedCount: number;
     actorSummary: string[];
     recordSummary: string[];
     transitionCount: number;
+    assumedParams?: Record<string, string | number | boolean>;
+    excludedTransitions?: string[];
     results: InvariantResult[];
     reachability: ReachabilityResult[];
     smtFiles?: string[];

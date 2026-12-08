@@ -184,20 +184,32 @@ export function createSmtEncoder(flow: ParsedFlow) {
     return { s, actors, records };
   }
 
-  function snapshotDecls(snap: SmtSnapshotNames): string[] {
+  function paramTypedDecls(pNames: Record<string, string>): Array<[string, "Bool" | "Int"]> {
+    return flow.params.map((p) => [pNames[p.name], p.kind === "bool" ? "Bool" : "Int"]);
+  }
+
+  function snapshotTypedDecls(snap: SmtSnapshotNames): Array<[string, "Bool" | "Int"]> {
     return [
-      ...flow.fields.map((f) => `(declare-const ${snap.s[f.name]} ${f.kind === "bool" ? "Bool" : "Int"})`),
+      ...flow.fields.map((f): [string, "Bool" | "Int"] => [snap.s[f.name], f.kind === "bool" ? "Bool" : "Int"]),
       ...flow.actors.flatMap((g) =>
         snap.actors[g.name].flatMap((av) =>
-          g.fields.map((f) => `(declare-const ${av[f.name]} ${f.kind === "bool" ? "Bool" : "Int"})`),
+          g.fields.map((f): [string, "Bool" | "Int"] => [av[f.name], f.kind === "bool" ? "Bool" : "Int"]),
         ),
       ),
       ...flow.records.flatMap((r) =>
         snap.records[r.name].flatMap((rv) =>
-          r.fields.map((f) => `(declare-const ${rv[f.name]} ${f.kind === "bool" ? "Bool" : "Int"})`),
+          r.fields.map((f): [string, "Bool" | "Int"] => [rv[f.name], f.kind === "bool" ? "Bool" : "Int"]),
         ),
       ),
     ];
+  }
+
+  function argTypedDecls(t: ParsedTransition, aNames: Record<string, string>): Array<[string, "Bool" | "Int"]> {
+    return t.args.map((a) => [aNames[a.name], a.kind === "bool" ? "Bool" : "Int"]);
+  }
+
+  function snapshotDecls(snap: SmtSnapshotNames): string[] {
+    return snapshotTypedDecls(snap).map(([v, sort]) => `(declare-const ${v} ${sort})`);
   }
 
   const domainAssertions = (snap: SmtSnapshotNames) => [
@@ -1161,8 +1173,8 @@ export function createSmtEncoder(flow: ParsedFlow) {
   });
 
   return {
-    stateIndex, symbolIndex, symbolTable, encodeValue, paramNames, paramDecls, paramAssertions, paramAssumeAssertions,
-    snapshotNames, snapshotDecls, domainAssertions, argNames, argDecls, argAssertions,
+    stateIndex, symbolIndex, symbolTable, encodeValue, paramNames, paramDecls, paramTypedDecls, paramAssertions, paramAssumeAssertions,
+    snapshotNames, snapshotDecls, snapshotTypedDecls, domainAssertions, argNames, argDecls, argTypedDecls, argAssertions,
     initialAssertions, immutableAssertions, inferredBoundAssertions, invariantExpr, allInvariantsExpr, transitionExpr, snapshotVarList,
     decodeValuesToParams, decodeValuesToSnapshot, decodeValuesToArgs, actionInstances,
   };

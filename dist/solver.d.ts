@@ -11,6 +11,7 @@ export interface BatchQueryResult {
 export interface SmtSolverBackend {
     readonly kind: "native-z3" | "wasm-z3";
     runBatch(preamble: string[], queries: BatchQuery[]): Promise<BatchQueryResult[]>;
+    runHornQuery?(script: string, timeoutMs?: number): Promise<CheckStatus>;
     close(): Promise<void>;
 }
 /** Parses SMT-LIB2 `(get-value ...)` output like `((x 1) (y (- 5)) (b true))`. */

@@ -104,26 +104,310 @@ function parseUpdateBody(expr, selfBinding, expectedKey, label) {
     }
     throw new Error(`Unsupported return expression in ${label}: ${e.getText()}. Return an object literal, "${selfBinding ?? expectedKey}", or a conditional ternary.`);
 }
-function parseFnBlockBody(body, sf, label) {
-    if (!ts.isBlock(body))
-        return { locals: [], returnExpr: unwrap(body) };
-    const locals = [];
-    for (const stmt of body.statements) {
+function paramBindsName(param, name) {
+    if (ts.isIdentifier(param))
+        return param.text === name;
+    if (ts.isObjectBindingPattern(param) || ts.isArrayBindingPattern(param)) {
+        return param.elements.some((el) => !ts.isOmittedExpression(el) && paramBindsName(el.name, name));
+    }
+    return false;
+}
+function renameFreeIdentifier(node, oldName, newName) {
+    const transformer = (context) => {
+        const visitBlockStmts = (stmts) => {
+            const out = [];
+            let shadowed = false;
+            for (const s of stmts) {
+                if (shadowed) {
+                    out.push(s);
+                    continue;
+                }
+                if (ts.isVariableStatement(s)) {
+                    const decls = [];
+                    for (const d of s.declarationList.declarations) {
+                        const nextInit = d.initializer && !shadowed
+                            ? ts.visitNode(d.initializer, visit)
+                            : d.initializer;
+                        decls.push(nextInit === d.initializer
+                            ? d
+                            : ts.factory.updateVariableDeclaration(d, d.name, d.exclamationToken, d.type, nextInit));
+                        if (paramBindsName(d.name, oldName))
+                            shadowed = true;
+                    }
+                    out.push(ts.factory.updateVariableStatement(s, s.modifiers, ts.factory.updateVariableDeclarationList(s.declarationList, decls)));
+                }
+                else {
+                    out.push(ts.visitNode(s, visit));
+                }
+            }
+            return out;
+        };
+        const visit = (n) => {
+            if (ts.isIdentifier(n)) {
+                return n.text === oldName ? ts.factory.createIdentifier(newName) : n;
+            }
+            if (ts.isPropertyAccessExpression(n)) {
+                const nextExpr = ts.visitNode(n.expression, visit);
+                return nextExpr === n.expression ? n : ts.factory.updatePropertyAccessExpression(n, nextExpr, n.name);
+            }
+            if (ts.isShorthandPropertyAssignment(n)) {
+                if (n.name.text === oldName) {
+                    return ts.factory.createPropertyAssignment(n.name, ts.factory.createIdentifier(newName));
+                }
+                return n;
+            }
+            if (ts.isPropertyAssignment(n)) {
+                const nextName = ts.isComputedPropertyName(n.name)
+                    ? ts.visitNode(n.name, visit)
+                    : n.name;
+                const nextInit = ts.visitNode(n.initializer, visit);
+                return nextName === n.name && nextInit === n.initializer
+                    ? n
+                    : ts.factory.updatePropertyAssignment(n, nextName, nextInit);
+            }
+            if (ts.isArrowFunction(n)) {
+                if (n.parameters.some((p) => paramBindsName(p.name, oldName)))
+                    return n;
+                const nextBody = ts.visitNode(n.body, visit);
+                return nextBody === n.body
+                    ? n
+                    : ts.factory.updateArrowFunction(n, n.modifiers, n.typeParameters, n.parameters, n.type, n.equalsGreaterThanToken, nextBody);
+            }
+            if (ts.isBlock(n)) {
+                const nextStmts = visitBlockStmts(n.statements);
+                return ts.factory.updateBlock(n, nextStmts);
+            }
+            return ts.visitEachChild(n, visit, context);
+        };
+        return (root) => ts.visitNode(root, visit);
+    };
+    return ts.transform(node, [transformer]).transformed[0];
+}
+const SYNTHETIC_SF = ts.createSourceFile("synthetic.ts", "", ts.ScriptTarget.Latest);
+const SYNTHETIC_PRINTER = ts.createPrinter();
+export function nodeText(n, sf) {
+    if (n.pos >= 0 && n.end >= 0)
+        return sf ? n.getText(sf) : n.getText();
+    if (ts.isIdentifier(n))
+        return n.text;
+    return SYNTHETIC_PRINTER.printNode(ts.EmitHint.Unspecified, n, sf ?? SYNTHETIC_SF);
+}
+function stmtHasReturn(stmt) {
+    if (ts.isReturnStatement(stmt))
+        return true;
+    if (ts.isBlock(stmt))
+        return stmt.statements.some(stmtHasReturn);
+    if (ts.isIfStatement(stmt)) {
+        return stmtHasReturn(stmt.thenStatement) || (stmt.elseStatement ? stmtHasReturn(stmt.elseStatement) : false);
+    }
+    return false;
+}
+function applySsaExpr(expr, ssa) {
+    let out = expr;
+    for (const [orig, cur] of ssa.entries()) {
+        if (orig !== cur)
+            out = renameFreeIdentifier(out, orig, cur);
+    }
+    return out;
+}
+function parseSimpleAssign(stmt) {
+    if (!ts.isExpressionStatement(stmt))
+        return null;
+    const e = unwrap(stmt.expression);
+    if (!ts.isBinaryExpression(e))
+        return null;
+    const op = e.operatorToken.kind;
+    if (op !== ts.SyntaxKind.EqualsToken &&
+        op !== ts.SyntaxKind.PlusEqualsToken &&
+        op !== ts.SyntaxKind.MinusEqualsToken) {
+        return null;
+    }
+    const lhs = unwrap(e.left);
+    if (!ts.isIdentifier(lhs))
+        return null;
+    return { name: lhs.text, rhs: unwrap(e.right), op };
+}
+function runAssignOnlyBranch(branch, ssa, locals, sf, label) {
+    const txt = (n) => nodeText(n, sf);
+    const stmts = ts.isBlock(branch) ? branch.statements : [branch];
+    for (let i = 0; i < stmts.length; i++) {
+        const stmt = stmts[i];
+        const assign = parseSimpleAssign(stmt);
+        if (assign && ssa.has(assign.name)) {
+            const rhsExpr = assign.op === ts.SyntaxKind.EqualsToken
+                ? applySsaExpr(assign.rhs, ssa)
+                : ts.factory.createBinaryExpression(ts.factory.createIdentifier(ssa.get(assign.name)), assign.op === ts.SyntaxKind.PlusEqualsToken ? ts.SyntaxKind.PlusToken : ts.SyntaxKind.MinusToken, applySsaExpr(assign.rhs, ssa));
+            const fresh = `__ssa${locals.length}_${assign.name}`;
+            locals.push({ name: fresh, init: rhsExpr });
+            ssa.set(assign.name, fresh);
+            continue;
+        }
         if (ts.isVariableStatement(stmt)) {
             for (const d of stmt.declarationList.declarations) {
                 if (!ts.isIdentifier(d.name) || !d.initializer)
-                    throw new Error(`Unsupported local: ${d.getText(sf)}`);
-                locals.push({ name: d.name.text, init: unwrap(d.initializer) });
+                    throw new Error(`Unsupported local: ${txt(d)}`);
+                const dName = d.name.text;
+                const fresh = `__b${locals.length}_${dName}`;
+                locals.push({ name: fresh, init: applySsaExpr(unwrap(d.initializer), ssa) });
+                ssa.set(dName, fresh);
+            }
+            continue;
+        }
+        if (ts.isIfStatement(stmt) && !stmtHasReturn(stmt)) {
+            const condExpr = applySsaExpr(unwrap(stmt.expression), ssa);
+            const baseKeys = Array.from(ssa.keys());
+            const thenSsa = runAssignOnlyBranch(stmt.thenStatement, new Map(ssa), locals, sf, label);
+            const elseSsa = stmt.elseStatement
+                ? runAssignOnlyBranch(stmt.elseStatement, new Map(ssa), locals, sf, label)
+                : new Map(ssa);
+            for (const k of baseKeys) {
+                const tv = thenSsa.get(k);
+                const ev = elseSsa.get(k);
+                if (tv !== ev) {
+                    const merged = `__ssa${locals.length}_${k}`;
+                    locals.push({
+                        name: merged,
+                        init: ts.factory.createConditionalExpression(condExpr, ts.factory.createToken(ts.SyntaxKind.QuestionToken), ts.factory.createIdentifier(tv), ts.factory.createToken(ts.SyntaxKind.ColonToken), ts.factory.createIdentifier(ev)),
+                    });
+                    ssa.set(k, merged);
+                }
+            }
+            continue;
+        }
+        throw new Error(`Unsupported statement in proof block: ${txt(stmt)} (assign only declared let bindings inside non-returning if/else blocks, or use const + ternary / early-return if).`);
+    }
+    return ssa;
+}
+function parseStatementsToExpr(stmts, startIdx, locals, allowLocals, sf, label, continuation, ssa = new Map()) {
+    const txt = (n) => nodeText(n, sf);
+    const parseBranch = (branch, branchSsa, cont) => {
+        if (ts.isBlock(branch)) {
+            return parseStatementsToExpr(branch.statements, 0, locals, false, sf, label, cont, branchSsa);
+        }
+        if (ts.isReturnStatement(branch) && branch.expression) {
+            return applySsaExpr(unwrap(branch.expression), branchSsa);
+        }
+        if (ts.isIfStatement(branch)) {
+            return parseStatementsToExpr([branch], 0, locals, false, sf, label, cont, branchSsa);
+        }
+        throw new Error(`Unsupported statement in proof block: ${txt(branch)}`);
+    };
+    for (let i = startIdx; i < stmts.length; i++) {
+        const stmt = stmts[i];
+        const assign = parseSimpleAssign(stmt);
+        if (assign && ssa.has(assign.name)) {
+            const rhsExpr = assign.op === ts.SyntaxKind.EqualsToken
+                ? applySsaExpr(assign.rhs, ssa)
+                : ts.factory.createBinaryExpression(ts.factory.createIdentifier(ssa.get(assign.name)), assign.op === ts.SyntaxKind.PlusEqualsToken ? ts.SyntaxKind.PlusToken : ts.SyntaxKind.MinusToken, applySsaExpr(assign.rhs, ssa));
+            const fresh = `__ssa${locals.length}_${assign.name}`;
+            locals.push({ name: fresh, init: rhsExpr });
+            ssa.set(assign.name, fresh);
+            continue;
+        }
+        if (ts.isVariableStatement(stmt)) {
+            const isLet = (stmt.declarationList.flags & ts.NodeFlags.Let) !== 0;
+            if (isLet) {
+                for (const d of stmt.declarationList.declarations) {
+                    if (!ts.isIdentifier(d.name) || !d.initializer)
+                        throw new Error(`Unsupported local: ${txt(d)}`);
+                    const dName = d.name.text;
+                    const fresh = `__ssa${locals.length}_${dName}`;
+                    locals.push({ name: fresh, init: applySsaExpr(unwrap(d.initializer), ssa) });
+                    ssa.set(dName, fresh);
+                }
+                continue;
+            }
+            if (!allowLocals) {
+                // Branch-scoped const: alpha-rename to a fresh top-level local and substitute inside the rest of this branch.
+                let rest = stmts.slice(i + 1);
+                const decls = [...stmt.declarationList.declarations];
+                for (let di = 0; di < decls.length; di++) {
+                    const d = decls[di];
+                    if (!ts.isIdentifier(d.name) || !d.initializer)
+                        throw new Error(`Unsupported local: ${txt(d)}`);
+                    const dName = d.name.text;
+                    const fresh = `__b${locals.length}_${dName}`;
+                    const initExpr = applySsaExpr(unwrap(d.initializer), ssa);
+                    locals.push({ name: fresh, init: initExpr });
+                    // Rename remaining declarations' initializers in this same VariableStatement
+                    for (let dj = di + 1; dj < decls.length; dj++) {
+                        const nextD = decls[dj];
+                        if (nextD.initializer) {
+                            decls[dj] = ts.factory.updateVariableDeclaration(nextD, nextD.name, nextD.exclamationToken, nextD.type, renameFreeIdentifier(nextD.initializer, dName, fresh));
+                        }
+                    }
+                    // Rename in remaining statements of this branch (stops automatically on inner shadowing)
+                    const blockWrapped = ts.factory.createBlock(rest);
+                    rest = renameFreeIdentifier(blockWrapped, dName, fresh).statements;
+                }
+                return parseStatementsToExpr(rest, 0, locals, false, sf, label, continuation, ssa);
+            }
+            for (const d of stmt.declarationList.declarations) {
+                if (!ts.isIdentifier(d.name) || !d.initializer)
+                    throw new Error(`Unsupported local: ${txt(d)}`);
+                const dName = d.name.text;
+                if (locals.some((l) => l.name === dName)) {
+                    throw new Error(`Duplicate local binding "${dName}" in proof block: ${label}`);
+                }
+                locals.push({ name: dName, init: applySsaExpr(unwrap(d.initializer), ssa) });
             }
         }
         else if (ts.isReturnStatement(stmt) && stmt.expression) {
-            return { locals, returnExpr: unwrap(stmt.expression) };
+            return applySsaExpr(unwrap(stmt.expression), ssa);
+        }
+        else if (ts.isIfStatement(stmt)) {
+            if (!stmtHasReturn(stmt) && ssa.size > 0) {
+                const condExpr = applySsaExpr(unwrap(stmt.expression), ssa);
+                const baseKeys = Array.from(ssa.keys());
+                const thenSsa = runAssignOnlyBranch(stmt.thenStatement, new Map(ssa), locals, sf, label);
+                const elseSsa = stmt.elseStatement
+                    ? runAssignOnlyBranch(stmt.elseStatement, new Map(ssa), locals, sf, label)
+                    : new Map(ssa);
+                for (const k of baseKeys) {
+                    const tv = thenSsa.get(k);
+                    const ev = elseSsa.get(k);
+                    if (tv !== ev) {
+                        const merged = `__ssa${locals.length}_${k}`;
+                        locals.push({
+                            name: merged,
+                            init: ts.factory.createConditionalExpression(condExpr, ts.factory.createToken(ts.SyntaxKind.QuestionToken), ts.factory.createIdentifier(tv), ts.factory.createToken(ts.SyntaxKind.ColonToken), ts.factory.createIdentifier(ev)),
+                        });
+                        ssa.set(k, merged);
+                    }
+                }
+                continue;
+            }
+            const restExpr = i + 1 < stmts.length
+                ? parseStatementsToExpr(stmts, i + 1, locals, allowLocals, sf, label, continuation, new Map(ssa))
+                : undefined;
+            const restCont = () => {
+                if (restExpr)
+                    return restExpr;
+                if (continuation)
+                    return continuation();
+                throw new Error(`Missing return in proof block: ${label}`);
+            };
+            const condExpr = applySsaExpr(unwrap(stmt.expression), ssa);
+            const thenExpr = parseBranch(stmt.thenStatement, new Map(ssa), restCont);
+            const elseExpr = stmt.elseStatement
+                ? parseBranch(stmt.elseStatement, new Map(ssa), restCont)
+                : restCont();
+            return ts.factory.createConditionalExpression(condExpr, ts.factory.createToken(ts.SyntaxKind.QuestionToken), thenExpr, ts.factory.createToken(ts.SyntaxKind.ColonToken), elseExpr);
         }
         else {
-            throw new Error(`Unsupported statement in proof block: ${stmt.getText(sf)}`);
+            throw new Error(`Unsupported statement in proof block: ${txt(stmt)} (use const + ternary, early-return if, or simple let assignments inside if/else).`);
         }
     }
+    if (continuation)
+        return continuation();
     throw new Error(`Missing return in proof block: ${label}`);
+}
+export function parseFnBlockBody(body, sf, label) {
+    if (!ts.isBlock(body))
+        return { locals: [], returnExpr: unwrap(body) };
+    const locals = [];
+    const returnExpr = parseStatementsToExpr(body.statements, 0, locals, true, sf, label);
+    return { locals, returnExpr };
 }
 function parseFnBody(fn, sf) {
     return parseFnBlockBody(fn.body, sf, fn.getText(sf));
@@ -215,7 +499,7 @@ function collectStringLiterals(node, out = new Set()) {
     });
     return out;
 }
-function inferExprKind(expr, namedEnums, isStatus = false) {
+function inferExprKind(expr, namedEnums, isStatus = false, ctx) {
     if (isStatus)
         return { kind: "state" };
     const explicitEnum = extractExplicitEnumType(expr, namedEnums);
@@ -229,9 +513,36 @@ function inferExprKind(expr, namedEnums, isStatus = false) {
     if (typeof lit === "string")
         return { kind: "enum", enumValues: [lit] };
     const u = unwrap(expr);
+    if (ts.isIdentifier(u) && ctx) {
+        const locIdx = ctx.locals ? ctx.locals.findIndex((l) => l.name === u.text) : -1;
+        if (locIdx >= 0) {
+            return inferExprKind(ctx.locals[locIdx].init, namedEnums, false, { ...ctx, locals: ctx.locals.slice(0, locIdx) });
+        }
+        if (ctx.consts && u.text in ctx.consts) {
+            const cv = ctx.consts[u.text];
+            if (typeof cv === "boolean")
+                return { kind: "bool" };
+            if (typeof cv === "string")
+                return { kind: "enum", enumValues: [cv] };
+            return { kind: "int" };
+        }
+    }
+    if (ts.isPropertyAccessExpression(u) &&
+        ctx?.paramName &&
+        ctx.params &&
+        ts.isIdentifier(unwrap(u.expression)) &&
+        unwrap(u.expression).text === ctx.paramName) {
+        const pDef = ctx.params.find((p) => p.name === u.name.text);
+        if (pDef?.kind === "enum")
+            return { kind: "enum", enumValues: pDef.enumValues };
+        if (pDef?.kind === "bool")
+            return { kind: "bool" };
+        if (pDef?.kind === "int")
+            return { kind: "int" };
+    }
     if (ts.isConditionalExpression(u)) {
-        const tKind = inferExprKind(u.whenTrue, namedEnums);
-        const fKind = inferExprKind(u.whenFalse, namedEnums);
+        const tKind = inferExprKind(u.whenTrue, namedEnums, false, ctx);
+        const fKind = inferExprKind(u.whenFalse, namedEnums, false, ctx);
         if (tKind.kind === "enum" || fKind.kind === "enum") {
             return {
                 kind: "enum",
@@ -263,12 +574,24 @@ function inferExprKind(expr, namedEnums, isStatus = false) {
         return { kind: "bool" };
     return { kind: "int" };
 }
+function parseStringEnumList(arr, label) {
+    const vals = [];
+    for (const el of arr.elements) {
+        const lit = parseLit(el);
+        if (typeof lit !== "string") {
+            throw new Error(`Enum values in ${label} must be string literals, got ${typeof lit} (${JSON.stringify(lit)}). For integer values, use { type: "int", min, max } (or string labels).`);
+        }
+        vals.push(lit);
+    }
+    const uniq = Array.from(new Set(vals));
+    if (uniq.length === 0)
+        throw new Error(`Enum ${label} must have at least one value`);
+    return uniq;
+}
 function parseArgSpec(aName, expr) {
     const u = unwrap(expr);
     if (ts.isArrayLiteralExpression(u)) {
-        const vals = Array.from(new Set(u.elements.map((el) => String(parseLit(el)))));
-        if (vals.length === 0)
-            throw new Error(`Enum arg "${aName}" must have at least one value`);
+        const vals = parseStringEnumList(u, `args.${aName}`);
         return { name: aName, kind: "enum", enumValues: vals };
     }
     if (ts.isObjectLiteralExpression(u)) {
@@ -277,9 +600,7 @@ function parseArgSpec(aName, expr) {
         if (kind === "bool")
             return { name: aName, kind: "bool" };
         if (kind === "enum") {
-            const vals = Array.from(new Set(asArr(sp.get("enum"), `args.${aName}.enum`).elements.map((el) => String(parseLit(el)))));
-            if (vals.length === 0)
-                throw new Error(`Enum arg "${aName}" must have at least one value`);
+            const vals = parseStringEnumList(asArr(sp.get("enum"), `args.${aName}.enum`), `args.${aName}.enum`);
             return { name: aName, kind: "enum", enumValues: vals };
         }
         if (kind === "index") {
@@ -308,7 +629,7 @@ function unwrapTransitionObj(expr) {
     if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && e.expression.name.text === "on" && e.arguments[0]) {
         return asObj(e.arguments[0], "t.on(...)");
     }
-    throw new Error(`Transition must be object literal or t.on({ ... }): ${expr.getText()}`);
+    throw new Error(`Transition must be an object literal or t.on({ from: [...], actor?: "<group>", ... }): ${expr.getText()}`);
 }
 function collectFlowingEnumValues(node, bindings, args, locals, actorGroup, currentRecordName, lookup, out) {
     const visit = (n) => {
@@ -397,6 +718,13 @@ function finalizeEnumFieldValues(field, explicitValues, assignedExprs, namedEnum
 }
 export function parseFlowsFromSource(sourceText, filePath) {
     const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
+    const parseDiags = sf.parseDiagnostics;
+    if (parseDiags && parseDiags.length > 0) {
+        const d = parseDiags[0];
+        const pos = d.start !== undefined ? sf.getLineAndCharacterOfPosition(d.start) : undefined;
+        const loc = pos ? `${filePath}:${pos.line + 1}:${pos.character + 1}` : filePath;
+        throw new SyntaxError(`${loc}: ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`);
+    }
     const consts = {};
     const helpers = {};
     const typeAliases = {};
@@ -446,9 +774,14 @@ export function parseFlowsFromSource(sourceText, filePath) {
     }
     const flows = [];
     const visit = (node) => {
-        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "defineFlow" && node.arguments[0]) {
-            const arg = unwrap(node.arguments[0]);
-            if (ts.isObjectLiteralExpression(arg)) {
+        if (ts.isCallExpression(node)) {
+            const callee = unwrap(node.expression);
+            if (ts.isIdentifier(callee) && callee.text === "defineFlow") {
+                if (node.arguments.length !== 1 || !ts.isObjectLiteralExpression(unwrap(node.arguments[0]))) {
+                    const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+                    throw new Error(`${filePath}:${pos.line + 1}:${pos.character + 1}: defineFlow(...) expects a single config object literal: defineFlow({ name, states, initial, invariants, transitions, ... }).`);
+                }
+                const arg = unwrap(node.arguments[0]);
                 const exportName = ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)
                     ? node.parent.name.text
                     : undefined;
@@ -463,14 +796,41 @@ export function parseFlowsFromSource(sourceText, filePath) {
 export function parseFlowsFromFile(filePath) {
     return parseFlowsFromSource(fs.readFileSync(filePath, "utf8"), filePath);
 }
+const VALID_FLOW_KEYS = new Set([
+    "name", "source", "states", "enums", "params", "paramConstraints",
+    "actors", "records", "initial", "derived", "invariants", "transitions",
+]);
+const VALID_TRANSITION_KEYS = new Set([
+    "from", "to", "source", "actor", "args", "guard", "apply", "applyActor", "applyRecords",
+]);
+const VALID_RECORD_UPDATE_KEYS = new Set(["at", "where", "all", "update"]);
+function assertKnownKeys(props, allowed, label) {
+    for (const k of props.keys()) {
+        if (!allowed.has(k)) {
+            throw new Error(`Unknown property "${k}" in ${label} (allowed: ${Array.from(allowed).join(", ")}).`);
+        }
+    }
+}
+function exprSource(expr, fallback, sf) {
+    const node = expr.pos >= 0 && expr.end >= 0 ? expr : fallback;
+    return node.getText(sf).replace(/\s+/g, " ");
+}
 function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportName) {
     const props = objProps(obj, "defineFlow(...)");
+    assertKnownKeys(props, VALID_FLOW_KEYS, "defineFlow(...)");
     const name = props.get("name") ? String(parseLit(props.get("name"))) : "UnnamedFlow";
+    if (!props.has("states")) {
+        throw new Error(`Missing [${name}].states (add e.g. states: ["active"] and status: "active" in initial).`);
+    }
     const states = asArr(props.get("states"), `[${name}].states`).elements.map((e) => String(parseLit(e)));
+    if (states.length === 0) {
+        throw new Error(`[${name}].states must contain at least one state.`);
+    }
+    const stateSet = new Set(states);
     const enums = { ...typeAliases };
     if (props.has("enums")) {
         for (const [eName, eExpr] of objProps(asObj(props.get("enums"), "enums"), "enums")) {
-            enums[eName] = Array.from(new Set(asArr(eExpr, `enums.${eName}`).elements.map((el) => String(parseLit(el)))));
+            enums[eName] = parseStringEnumList(asArr(eExpr, `enums.${eName}`), `enums.${eName}`);
         }
     }
     const params = [];
@@ -478,7 +838,7 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
         for (const [pName, specExpr] of objProps(asObj(props.get("params"), "params"))) {
             const sp = objProps(asObj(specExpr, `params.${pName}`));
             if (sp.has("enum")) {
-                const vals = Array.from(new Set(asArr(sp.get("enum"), `params.${pName}.enum`).elements.map((el) => String(parseLit(el)))));
+                const vals = parseStringEnumList(asArr(sp.get("enum"), `params.${pName}.enum`), `params.${pName}.enum`);
                 params.push({ name: pName, kind: "enum", enumValues: vals });
             }
             else {
@@ -496,21 +856,45 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
     if (props.has("actors")) {
         for (const [gName, gExpr] of objProps(asObj(props.get("actors"), "actors"))) {
             const gp = objProps(asObj(gExpr, `actors.${gName}`));
+            const initRaw = unwrap(gp.get("initial"));
+            let indexParamName;
+            let initialParamName;
+            let initialLocals = [];
+            let initObj;
+            if (ts.isArrowFunction(initRaw)) {
+                indexParamName = initRaw.parameters[0]?.name.getText(sf);
+                initialParamName = initRaw.parameters[1]?.name.getText(sf);
+                const parsed = parseFnBody(initRaw, sf);
+                initialLocals = parsed.locals;
+                initObj = asObj(parsed.returnExpr, `actors.${gName}.initial()`);
+            }
+            else {
+                initObj = asObj(initRaw, `actors.${gName}.initial`);
+            }
             const aFields = [];
-            for (const [fName, fExpr] of objProps(asObj(gp.get("initial"), `actors.${gName}.initial`))) {
-                const v = parseLit(fExpr);
+            const aKindCtx = { paramName: initialParamName, params, locals: initialLocals, consts };
+            for (const [fName, fExpr] of objProps(initObj)) {
+                const lit = tryLit(fExpr);
                 const explicit = extractExplicitEnumType(fExpr, enums);
-                const inferred = inferExprKind(fExpr, enums);
+                const inferred = inferExprKind(fExpr, enums, false, aKindCtx);
                 const spec = {
                     name: fName,
                     kind: inferred.kind,
                     ...(inferred.enumValues ? { enumValues: inferred.enumValues } : {}),
-                    initialLiteral: v,
+                    initialLiteral: lit,
+                    initialExpr: lit === undefined ? unwrap(fExpr) : undefined,
                 };
                 explicitFieldEnums.set(spec, explicit);
                 aFields.push(spec);
             }
-            actors.push({ name: gName, count: Number(parseLit(gp.get("count"))), fields: aFields });
+            actors.push({
+                name: gName,
+                count: Number(parseLit(gp.get("count"))),
+                ...(indexParamName ? { indexParamName } : {}),
+                ...(initialParamName ? { initialParamName } : {}),
+                initialLocals,
+                fields: aFields,
+            });
         }
     }
     const records = [];
@@ -519,10 +903,12 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
             const rp = objProps(asObj(rExpr, `records.${rName}`));
             const initRaw = unwrap(rp.get("initial"));
             let indexParamName;
+            let initialParamName;
             let initialLocals = [];
             let initObj;
             if (ts.isArrowFunction(initRaw)) {
                 indexParamName = initRaw.parameters[0]?.name.getText(sf);
+                initialParamName = initRaw.parameters[1]?.name.getText(sf);
                 const parsed = parseFnBody(initRaw, sf);
                 initialLocals = parsed.locals;
                 initObj = asObj(parsed.returnExpr, `records.${rName}.initial()`);
@@ -531,10 +917,11 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
                 initObj = asObj(initRaw, `records.${rName}.initial`);
             }
             const rFields = [];
+            const rKindCtx = { paramName: initialParamName, params, locals: initialLocals, consts };
             for (const [fName, fExpr] of objProps(initObj)) {
                 const lit = tryLit(fExpr);
                 const explicit = extractExplicitEnumType(fExpr, enums);
-                const inferred = inferExprKind(fExpr, enums);
+                const inferred = inferExprKind(fExpr, enums, false, rKindCtx);
                 const spec = {
                     name: fName,
                     kind: inferred.kind,
@@ -549,6 +936,7 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
                 name: rName,
                 count: Number(parseLit(rp.get("count"))),
                 ...(indexParamName ? { indexParamName } : {}),
+                ...(initialParamName ? { initialParamName } : {}),
                 initialLocals,
                 fields: rFields,
             });
@@ -556,25 +944,23 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
     }
     const initRaw = unwrap(props.get("initial"));
     const initialParamName = ts.isArrowFunction(initRaw) ? initRaw.parameters[0]?.name.getText(sf) : undefined;
+    let paramConstraint;
+    if (props.has("paramConstraints")) {
+        const fn = asArrow(props.get("paramConstraints"), `[${name}].paramConstraints`);
+        const pName = fn.parameters[0]?.name.getText(sf) ?? "p";
+        const fnBody = parseFnBody(fn, sf);
+        paramConstraint = { paramName: pName, fnBody, source: exprSource(fnBody.returnExpr, fn.body, sf) };
+    }
     const initObj = ts.isArrowFunction(initRaw)
         ? asObj(parseFnBody(initRaw, sf).returnExpr, "initial()")
         : asObj(initRaw, "initial");
     const fields = [];
+    const initParsed = ts.isArrowFunction(initRaw) ? parseFnBody(initRaw, sf) : undefined;
+    const sKindCtx = { paramName: initialParamName, params, locals: initParsed?.locals, consts };
     for (const [fName, fExpr] of objProps(initObj)) {
         const lit = tryLit(fExpr);
         const explicit = extractExplicitEnumType(fExpr, enums);
-        let inferred = inferExprKind(fExpr, enums, fName === "status");
-        // If initial is a param reference (e.g. mode: p.mode), inherit param's kind/enumValues
-        if (lit === undefined && inferred.kind === "int") {
-            const u = unwrap(fExpr);
-            if (ts.isPropertyAccessExpression(u) && ts.isIdentifier(unwrap(u.expression)) && unwrap(u.expression).text === initialParamName) {
-                const pDef = params.find((p) => p.name === u.name.text);
-                if (pDef?.kind === "enum")
-                    inferred = { kind: "enum", enumValues: pDef.enumValues };
-                else if (pDef?.kind === "bool")
-                    inferred = { kind: "bool" };
-            }
-        }
+        const inferred = inferExprKind(fExpr, enums, fName === "status", sKindCtx);
         const spec = {
             name: fName,
             kind: inferred.kind,
@@ -584,6 +970,18 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
         };
         explicitFieldEnums.set(spec, explicit);
         fields.push(spec);
+    }
+    const statusField = fields.find((f) => f.name === "status");
+    if (!statusField) {
+        if (states.length === 1) {
+            fields.unshift({ name: "status", kind: "state", initialLiteral: states[0] });
+        }
+        else {
+            throw new Error(`Missing "status" field in [${name}].initial (expected one of: ${states.map((st) => JSON.stringify(st)).join(", ")}).`);
+        }
+    }
+    else if (typeof statusField.initialLiteral === "string" && !stateSet.has(statusField.initialLiteral)) {
+        throw new Error(`Invalid [${name}].initial.status ${JSON.stringify(statusField.initialLiteral)} (expected one of: ${states.map((st) => JSON.stringify(st)).join(", ")}).`);
     }
     const derived = [];
     if (props.has("derived")) {
@@ -596,7 +994,7 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
     for (const [iName, fnExpr] of objProps(asObj(props.get("invariants"), "invariants"))) {
         const fn = asArrow(fnExpr, `invariants.${iName}`);
         const fnBody = parseFnBody(fn, sf);
-        invariants.push({ name: iName, bindings: parseBindings(fn, sf), fnBody, source: fnBody.returnExpr.getText(sf).replace(/\s+/g, " ") });
+        invariants.push({ name: iName, bindings: parseBindings(fn, sf), fnBody, source: exprSource(fnBody.returnExpr, fn.body, sf) });
     }
     const transRaw = unwrap(props.get("transitions"));
     const transObj = ts.isArrowFunction(transRaw)
@@ -604,9 +1002,29 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
         : asObj(transRaw, "transitions");
     const transitions = [];
     for (const [tName, tVal] of objProps(transObj)) {
-        const tp = objProps(unwrapTransitionObj(tVal));
-        const from = asArr(tp.get("from"), `${tName}.from`).elements.map((e) => String(parseLit(e)));
+        const tp = objProps(unwrapTransitionObj(tVal), `transitions.${tName}`);
+        assertKnownKeys(tp, VALID_TRANSITION_KEYS, `transitions.${tName}`);
+        const fromRaw = tp.get("from");
+        if (!fromRaw) {
+            throw new Error(`Missing ${tName}.from (expected a state name or array of state names).`);
+        }
+        const fromUnwrapped = unwrap(fromRaw);
+        const from = ts.isArrayLiteralExpression(fromUnwrapped)
+            ? fromUnwrapped.elements.map((e) => String(parseLit(e)))
+            : [String(parseLit(fromUnwrapped))];
+        if (from.length === 0) {
+            throw new Error(`${tName}.from must contain at least one state.`);
+        }
+        for (const st of from) {
+            if (!stateSet.has(st)) {
+                throw new Error(`Unknown state ${JSON.stringify(st)} in ${tName}.from (valid states: ${states.map((x) => JSON.stringify(x)).join(", ")}).`);
+            }
+        }
         const to = tp.has("to") ? String(parseLit(tp.get("to"))) : undefined;
+        const tSourceAnchor = tp.has("source") ? String(parseLit(tp.get("source"))) : undefined;
+        if (to !== undefined && !stateSet.has(to)) {
+            throw new Error(`Unknown state ${JSON.stringify(to)} in ${tName}.to (valid states: ${states.map((x) => JSON.stringify(x)).join(", ")}).`);
+        }
         const actorGroup = tp.has("actor") ? String(parseLit(tp.get("actor"))) : undefined;
         const args = tp.has("args")
             ? [...objProps(asObj(tp.get("args"), `${tName}.args`)).entries()].map(([aName, e]) => parseArgSpec(aName, e))
@@ -640,6 +1058,7 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
                 const out = {};
                 for (const [rName, rUpdExpr] of objProps(asObj(tp.get("applyRecords"), `${tName}.applyRecords`), `${tName}.applyRecords`)) {
                     const rp = objProps(asObj(rUpdExpr, `${tName}.applyRecords.${rName}`), `${tName}.applyRecords.${rName}`);
+                    assertKnownKeys(rp, VALID_RECORD_UPDATE_KEYS, `${tName}.applyRecords.${rName}`);
                     const hasAt = rp.has("at");
                     const hasWhere = rp.has("where");
                     const hasAll = rp.has("all") && parseLit(rp.get("all")) === true;
@@ -677,7 +1096,7 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
                 return out;
             })()
             : undefined;
-        transitions.push({ name: tName, from, to, actorGroup, args, guard, apply, applyActor, ...(applyRecords ? { applyRecords } : {}) });
+        transitions.push({ name: tName, ...(tSourceAnchor ? { sourceAnchor: tSourceAnchor } : {}), from, to, actorGroup, args, guard, apply, applyActor, ...(applyRecords ? { applyRecords } : {}) });
     }
     // Finalize enumValues for state, actor, and record fields via a fixed-point pass so cross-field
     // copies (e.g. `ssoDomain: records.users[1].domain`) propagate the full source enum domain.
@@ -725,8 +1144,10 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
         if (!changed)
             break;
     }
+    const flowSourceAnchor = props.has("source") ? String(parseLit(props.get("source"))) : undefined;
     return {
         name,
+        ...(flowSourceAnchor ? { sourceAnchor: flowSourceAnchor } : {}),
         ...(exportName ? { exportName } : {}),
         filePath,
         states,
@@ -734,6 +1155,7 @@ function parseFlowObj(obj, filePath, sf, consts, helpers, typeAliases, exportNam
         consts,
         helpers,
         params,
+        ...(paramConstraint ? { paramConstraint } : {}),
         actors,
         records,
         derived,

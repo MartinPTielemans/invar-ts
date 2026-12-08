@@ -1,7 +1,7 @@
 export type PrimitiveValue = string | number | boolean;
 export type FlowStateBase<S extends string> = {
-    status: S;
-    [key: string]: PrimitiveValue;
+    status?: S;
+    [key: string]: PrimitiveValue | undefined;
 };
 export interface ParamSpec {
     type?: "int" | "bool" | "enum";
@@ -36,25 +36,26 @@ export type ResolvedArgs<M extends ArgsSchema<any> | undefined> = M extends Args
         readonly enum: readonly (infer E extends string)[];
     } ? E : number;
 } : Record<string, never>;
-export interface ActorDef<A extends Record<string, PrimitiveValue> = Record<string, PrimitiveValue>> {
+export interface ActorDef<A extends Record<string, PrimitiveValue> = Record<string, PrimitiveValue>, P extends ParamsSchema = ParamsSchema> {
     count: number;
-    initial: A;
+    initial: A | ((index: number, p: ResolvedParams<NoInfer<P>>) => A);
 }
-export type ActorsSchema = Record<string, ActorDef<any>>;
-export interface RecordDef<Rec extends Record<string, PrimitiveValue> = Record<string, PrimitiveValue>> {
+export type ActorsSchema = Record<string, ActorDef<any, any>>;
+type ActorInitRow<T> = T extends (...args: any[]) => infer R ? R : T;
+export interface RecordDef<Rec extends Record<string, PrimitiveValue> = Record<string, PrimitiveValue>, P extends ParamsSchema = ParamsSchema> {
     count: number;
-    initial: Rec | ((index: number) => Rec);
+    initial: Rec | ((index: number, p: ResolvedParams<NoInfer<P>>) => Rec);
 }
 export type RecordsSchema = Record<string, Record<string, PrimitiveValue>>;
-export type RecordDefs<R extends RecordsSchema> = {
-    [K in keyof R]: RecordDef<R[K]>;
+export type RecordDefs<R extends RecordsSchema, P extends ParamsSchema = ParamsSchema> = {
+    [K in keyof R]: RecordDef<R[K], P>;
 };
 type Widen<V> = V extends number ? number : V extends boolean ? boolean : V extends string ? string extends V ? string : V : V;
 type WidenRec<R> = {
     -readonly [K in keyof R]: Widen<R[K]>;
 };
 export type ResolvedActors<A extends ActorsSchema> = {
-    readonly [K in keyof A]: readonly WidenRec<A[K]["initial"]>[];
+    readonly [K in keyof A]: readonly WidenRec<ActorInitRow<A[K]["initial"]>>[];
 };
 export type ResolvedRecords<R extends RecordsSchema> = {
     readonly [K in keyof R]: readonly WidenRec<R[K]>[];
@@ -112,8 +113,10 @@ export type RecordUpdateSpec<State, P extends ParamsSchema, A extends ActorsSche
     }) => WidenRec<Rec>;
 };
 export interface TransitionDef<State, S extends string, P extends ParamsSchema, A extends ActorsSchema, R extends RecordsSchema, D extends DerivedValues, M extends ArgsSchema<R> | undefined = undefined, ActorKey extends keyof A | undefined = undefined> {
-    from: readonly S[];
+    from: S | readonly S[];
     to?: S;
+    /** Optional source code anchor (e.g. "src/oms/cancelOrder.ts#L170-L215" or "src/oms/cancelOrder.ts#cancelOrder"). */
+    source?: string;
     actor?: ActorKey;
     args?: M;
     guard?: (ctx: TransitionCtx<WidenRec<State>, P, A, R, D, M, ActorKey>) => boolean;
@@ -128,11 +131,14 @@ export interface TransitionBuilder<State, S extends string, P extends ParamsSche
 }
 export interface FlowConfig<S extends string, State extends FlowStateBase<S>, P extends ParamsSchema, A extends ActorsSchema, R extends RecordsSchema, D extends DerivedValues, InvKey extends string, Transitions extends Record<string, TransitionDef<State, S, P, A, R, D, any, any>>> {
     name: string;
+    /** Optional source code anchor for drift checking (e.g. "src/oms/cancelOrder.ts#L1-L220"). */
+    source?: string;
     states: readonly S[];
     enums?: Record<string, readonly string[]>;
     params?: P;
+    paramConstraints?: (p: ResolvedParams<P>) => boolean;
     actors?: A;
-    records?: RecordDefs<R>;
+    records?: RecordDefs<R, P>;
     initial: State | ((p: ResolvedParams<P>) => State);
     derived?: DerivedSchema<State, P, A, R, D>;
     invariants: Record<InvKey, (ctx: InvariantCtx<State, P, A, R, D>) => boolean>;
@@ -142,7 +148,7 @@ export type FlowInstanceState<State, P extends ParamsSchema, A extends ActorsSch
     s: State;
     p: ResolvedParams<P>;
     actors: {
-        [K in keyof A]: WidenRec<A[K]["initial"]>[];
+        [K in keyof A]: WidenRec<ActorInitRow<A[K]["initial"]>>[];
     };
 } & (keyof R extends never ? {
     records?: Record<string, never>;
@@ -164,7 +170,11 @@ type NeedsOpts<T> = T extends TransitionDef<any, any, any, any, any, any, infer 
 type OptArgs<T> = NeedsOpts<T> extends true ? [StepOpts<T>] : [StepOpts<T>?];
 export interface CompiledFlow<S extends string, State extends FlowStateBase<S>, P extends ParamsSchema, A extends ActorsSchema, R extends RecordsSchema, D extends DerivedValues, InvKey extends string, Transitions extends Record<string, TransitionDef<State, S, P, A, R, D, any, any>>> {
     readonly name: string;
+    readonly source?: string;
     readonly states: readonly S[];
+    readonly params?: P;
+    readonly actors?: A;
+    readonly records?: RecordDefs<R, P>;
     readonly transitions: Transitions;
     init(...args: keyof P extends never ? [] : [params: ResolvedParams<P>]): FlowInstanceState<State, P, A, R>;
     initUnchecked(...args: keyof P extends never ? [] : [params: ResolvedParams<P>]): FlowInstanceState<State, P, A, R>;

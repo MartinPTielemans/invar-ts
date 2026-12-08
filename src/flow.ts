@@ -148,6 +148,8 @@ export interface TransitionDef<
 > {
   from: S | readonly S[];
   to?: S;
+  /** Optional source code anchor (e.g. "src/oms/cancelOrder.ts#L170-L215" or "src/oms/cancelOrder.ts#cancelOrder"). */
+  source?: string;
   actor?: ActorKey;
   args?: M;
   guard?: (ctx: TransitionCtx<WidenRec<State>, P, A, R, D, M, ActorKey>) => boolean;
@@ -182,6 +184,8 @@ export interface FlowConfig<
   Transitions extends Record<string, TransitionDef<State, S, P, A, R, D, any, any>>,
 > {
   name: string;
+  /** Optional source code anchor for drift checking (e.g. "src/oms/cancelOrder.ts#L1-L220"). */
+  source?: string;
   states: readonly S[];
   enums?: Record<string, readonly string[]>;
   params?: P;
@@ -226,7 +230,11 @@ export interface CompiledFlow<
   Transitions extends Record<string, TransitionDef<State, S, P, A, R, D, any, any>>,
 > {
   readonly name: string;
+  readonly source?: string;
   readonly states: readonly S[];
+  readonly params?: P;
+  readonly actors?: A;
+  readonly records?: RecordDefs<R, P>;
   readonly transitions: Transitions;
   init(...args: keyof P extends never ? [] : [params: ResolvedParams<P>]): FlowInstanceState<State, P, A, R>;
   initUnchecked(...args: keyof P extends never ? [] : [params: ResolvedParams<P>]): FlowInstanceState<State, P, A, R>;
@@ -438,7 +446,11 @@ export function defineFlow<
 
   return {
     name: config.name,
+    ...(config.source ? { source: config.source } : {}),
     states: config.states,
+    ...(config.params ? { params: config.params } : {}),
+    ...(config.actors ? { actors: config.actors } : {}),
+    ...(config.records ? { records: config.records } : {}),
     transitions,
     initUnchecked: (...a) => createInitial((a[0] ?? {}) as ResolvedParams<P>),
     init(...a) {

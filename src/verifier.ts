@@ -33,7 +33,7 @@ export interface InvariantResult {
   name: string;
   source: string;
   status: "proven" | "violated" | "not_inductive";
-  proofMethod?: "1-induction" | "k-induction" | "houdini-synthesis";
+  proofMethod?: "1-induction" | "k-induction" | "houdini-synthesis" | "spacer-pdr";
   kInductionDepth?: number;
   autoLemmas?: string[];
   provedJointlyWith?: string[];
@@ -61,6 +61,8 @@ export interface VerifyOptions {
   emitSmtDir?: string;
   assume?: Record<string, string | number | boolean>;
   excludeTransitions?: string[];
+  spacer?: boolean;
+  spacerTimeoutMs?: number;
 }
 export interface ReachabilityResult {
   transition: string;
@@ -655,11 +657,13 @@ export async function verifyFlowSourceWithBackend(
   const emitSmtDir = options.emitSmtDir;
   const assume = options.assume;
   const excludeTransitions = options.excludeTransitions;
+  const spacer = options.spacer ?? true;
+  const spacerTimeoutMs = options.spacerTimeoutMs ?? 4000;
   if (emitSmtDir) fs.mkdirSync(emitSmtDir, { recursive: true });
   const reports: FlowVerificationReport[] = [];
   for (const flow of parseFlowsFromSource(source, filePath)) {
     const maxDepth = explicitMaxDepth ?? (flow.actors.length > 0 ? 8 : 6);
-    reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir, assume, excludeTransitions }));
+    reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir, assume, excludeTransitions, spacer, spacerTimeoutMs }));
   }
   return reports;
 }
@@ -683,6 +687,8 @@ export async function verifyFlowFiles(
   const emitSmtDir = options.emitSmtDir;
   const assume = options.assume;
   const excludeTransitions = options.excludeTransitions;
+  const spacer = options.spacer ?? true;
+  const spacerTimeoutMs = options.spacerTimeoutMs ?? 4000;
   if (emitSmtDir) fs.mkdirSync(emitSmtDir, { recursive: true });
 
   const backend = getSolverBackend();
@@ -690,7 +696,7 @@ export async function verifyFlowFiles(
   for (const filePath of filePaths) {
     for (const flow of parseFlowsFromFile(filePath)) {
       const maxDepth = explicitMaxDepth ?? (flow.actors.length > 0 ? 8 : 6);
-      reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir, assume, excludeTransitions }));
+      reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir, assume, excludeTransitions, spacer, spacerTimeoutMs }));
     }
   }
   return reports;
@@ -707,9 +713,11 @@ async function verifySingleFlow(
     emitSmtDir?: string;
     assume?: Record<string, string | number | boolean>;
     excludeTransitions?: string[];
+    spacer: boolean;
+    spacerTimeoutMs: number;
   },
 ): Promise<FlowVerificationReport> {
-  const { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir, assume, excludeTransitions } = opts;
+  const { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir, assume, excludeTransitions, spacer, spacerTimeoutMs } = opts;
   const flowStart = performance.now();
   const enc = createSmtEncoder(flow);
   const excludes = parseExcludes(flow, enc, excludeTransitions);
@@ -3430,6 +3438,162 @@ async function verifySingleFlow(
       if (!madeProgress) break;
     }
 
+    // Z3 Spacer (CHC / PDR / IC3) fallback: automatically synthesizes arbitrary boolean + linear
+    // inductive invariants when template-based Houdini stalls, or detects deep violations beyond maxDepth.
+    const spacerViolationDetected = new Set<number>();
+    if (spacer && backend.runHornQuery && pending.length > 0) {
+      const pTyped = enc.paramTypedDecls(pNames);
+      const preTyped = enc.snapshotTypedDecls(pre);
+      const postTyped = enc.snapshotTypedDecls(post);
+      const invSorts = [...pTyped, ...preTyped].map(([, sort]) => sort);
+      const invAppPre = invSorts.length > 0 ? `(Inv ${[...pTyped, ...preTyped].map(([v]) => v).join(" ")})` : "Inv";
+      const invAppPost = invSorts.length > 0 ? `(Inv ${[...pTyped, ...postTyped].map(([v]) => v).join(" ")})` : "Inv";
+      const fmtBinders = (decls: Array<[string, "Bool" | "Int"]>) => decls.map(([v, s]) => `(${v} ${s})`).join(" ");
+      const wrapForall = (decls: Array<[string, "Bool" | "Int"]>, body: string) =>
+        decls.length > 0 ? `(forall (${fmtBinders(decls)}) ${body})` : body;
+
+      const buildHornBase = (): string[] => {
+        const lines: string[] = [`(declare-fun Inv (${invSorts.join(" ")}) Bool)`];
+        const initCond = smtAnd([
+          ...enc.paramAssertions(pNames),
+          ...assumeAsserts,
+          ...enc.domainAssertions(pre),
+          ...enc.immutableAssertions(pre, pNames),
+          ...enc.inferredBoundAssertions(pre),
+          ...enc.initialAssertions(pre, pNames),
+        ]);
+        lines.push(`(assert ${wrapForall([...pTyped, ...preTyped], `(=> ${initCond} ${invAppPre})`)})`);
+
+        const provenPreConds = knownProvenInvs.map((ki) => enc.invariantExpr(ki, pre, pNames));
+        for (let aIdx = 0; aIdx < enc.actionInstances.length; aIdx++) {
+          const inst = enc.actionInstances[aIdx];
+          if (excludes.whole.has(inst.t.name)) continue;
+          const aN = actionArgNames[aIdx];
+          const aTyped = enc.argTypedDecls(inst.t, aN);
+          const transCond = smtAnd([
+            invAppPre,
+            ...enc.paramAssertions(pNames),
+            ...assumeAsserts,
+            ...enc.domainAssertions(pre),
+            ...enc.immutableAssertions(pre, pNames),
+            ...enc.inferredBoundAssertions(pre),
+            ...provenPreConds,
+            ...enc.argAssertions(inst.t, aN),
+            ...enc.domainAssertions(post),
+            ...enc.immutableAssertions(post, pNames),
+            ...enc.inferredBoundAssertions(post),
+            actionTransExprs[aIdx],
+          ]);
+          lines.push(`(assert ${wrapForall([...pTyped, ...preTyped, ...aTyped, ...postTyped], `(=> ${transCond} ${invAppPost})`)})`);
+        }
+        return lines;
+      };
+
+      const runSpacerFor = async (targetIdxs: number[]): Promise<"sat" | "unsat" | "unknown"> => {
+        const base = buildHornBase();
+        const targetConj = smtAnd(targetIdxs.map((idx) => enc.invariantExpr(flow.invariants[idx], pre, pNames)));
+        const queryCond = smtAnd([
+          invAppPre,
+          ...enc.paramAssertions(pNames),
+          ...assumeAsserts,
+          ...enc.domainAssertions(pre),
+          ...enc.immutableAssertions(pre, pNames),
+          ...enc.inferredBoundAssertions(pre),
+          `(not ${targetConj})`,
+        ]);
+        base.push(`(assert ${wrapForall([...pTyped, ...preTyped], `(=> ${queryCond} false)`)})`);
+        return backend.runHornQuery!(base.join("\n"), spacerTimeoutMs);
+      };
+
+      // Try joint proof of all remaining pending invariants first (fast single Spacer call when all hold)
+      if (pending.length > 1) {
+        const tJoint = performance.now();
+        const jointStatus = await runSpacerFor(pending);
+        const jointMs = Math.round(performance.now() - tJoint);
+        if (jointStatus === "sat") {
+          for (const idx of pending) {
+            const uInv = flow.invariants[idx];
+            knownProvenInvs.push(uInv);
+            resultByIdx.set(idx, {
+              name: uInv.name,
+              source: uInv.source,
+              status: "proven",
+              proofMethod: "spacer-pdr",
+              durationMs: (elapsedByIdx.get(idx) ?? 0) + jointMs,
+            });
+          }
+          pending = [];
+        }
+      }
+
+      // Per-invariant fallback when joint query returned unknown/unsat or only 1 pending invariant remains
+      const stillPending: number[] = [];
+      for (const idx of pending) {
+        const uInv = flow.invariants[idx];
+        const tSp = performance.now();
+        const spStatus = await runSpacerFor([idx]);
+        const spMs = Math.round(performance.now() - tSp);
+        if (spStatus === "sat") {
+          knownProvenInvs.push(uInv);
+          resultByIdx.set(idx, {
+            name: uInv.name,
+            source: uInv.source,
+            status: "proven",
+            proofMethod: "spacer-pdr",
+            durationMs: (elapsedByIdx.get(idx) ?? 0) + spMs,
+          });
+        } else if (spStatus === "unsat") {
+          // Spacer proved a real counterexample exists beyond maxDepth! Try extended BMC to extract + JS-replay it.
+          const deepDepth = Math.min(maxDepth + 12, 24);
+          let deepTrace: InvariantResult["trace"] | null = null;
+          for (let d = maxDepth + 1; d <= deepDepth; d++) {
+            const sys = buildUnrolledSystem(enc, d, `deep_${idx}_${d}`, false, true, assume, excludes);
+            const [res] = await backend.runBatch(
+              [...sys.decls, ...sys.asserts.map((a) => `(assert ${a})`)],
+              [{ assertions: [`(not ${enc.invariantExpr(uInv, sys.snaps[d], sys.pNames)})`], getValues: sys.valVars }],
+            );
+            if (res.status === "sat" && res.values) {
+              const vals = res.values;
+              const params = enc.decodeValuesToParams(vals, sys.pNames);
+              const initial = enc.decodeValuesToSnapshot(vals, sys.snaps[0]);
+              const steps: TraceStep[] = [];
+              for (let k = 0; k < d; k++) {
+                const aIdx = parseSmtInt(vals.get(sys.actNames[k]) ?? "0");
+                const inst = enc.actionInstances[aIdx];
+                steps.push({
+                  action: inst.t.name,
+                  actorLabel: inst.label || undefined,
+                  args: enc.decodeValuesToArgs(vals, inst.t, sys.argGrid[k][aIdx]),
+                  snapshot: enc.decodeValuesToSnapshot(vals, sys.snaps[k + 1]),
+                });
+              }
+              deepTrace = { params, initial, steps };
+              break;
+            }
+          }
+          if (deepTrace) {
+            const replay = await maybeReplay(uInv.name, deepTrace);
+            resultByIdx.set(idx, {
+              name: uInv.name,
+              source: uInv.source,
+              status: "violated",
+              durationMs: (elapsedByIdx.get(idx) ?? 0) + spMs,
+              trace: deepTrace,
+              ...(replay ? { replay } : {}),
+            });
+          } else {
+            spacerViolationDetected.add(idx);
+            elapsedByIdx.set(idx, (elapsedByIdx.get(idx) ?? 0) + spMs);
+            stillPending.push(idx);
+          }
+        } else {
+          elapsedByIdx.set(idx, (elapsedByIdx.get(idx) ?? 0) + spMs);
+          stillPending.push(idx);
+        }
+      }
+      pending = stillPending;
+    }
+
     for (const i of pending) {
       const inv = flow.invariants[i];
       const f = indFail.get(i);
@@ -3437,6 +3601,9 @@ async function verifySingleFlow(
       const suggestions = latestSug.get(i) ?? [];
       const hStats = latestStats.get(i);
       const sugTxt = suggestions.length > 0 ? ` Candidate helper(s): ${suggestions.join(", ")}.` : "";
+      const deepWarn = spacerViolationDetected.has(i)
+        ? ` Z3 Spacer proved a violation is reachable beyond depth ${Math.min(maxDepth + 12, 24)} — raise --max-depth to extract the full trace.`
+        : "";
       resultByIdx.set(i, {
         name: inv.name, source: inv.source, status: "not_inductive", durationMs: elapsedByIdx.get(i) ?? 0,
         ...(suggestions.length > 0 ? { suggestedLemmas: suggestions } : {}),
@@ -3453,8 +3620,8 @@ async function verifySingleFlow(
             }
           : {}),
         repairHint: inst
-          ? `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close. Add a helper invariant ruling out the spurious before-state of "${inst.t.name}" or raise --k-induction.${sugTxt}`
-          : `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close.${sugTxt}`,
+          ? `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close.${deepWarn} Add a helper invariant ruling out the spurious before-state of "${inst.t.name}" or raise --k-induction.${sugTxt}`
+          : `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close.${deepWarn}${sugTxt}`,
       });
     }
 

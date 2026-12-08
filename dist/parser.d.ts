@@ -17,12 +17,16 @@ export interface FieldSpec {
 export interface ActorGroupSpec {
     name: string;
     count: number;
+    indexParamName?: string;
+    initialParamName?: string;
+    initialLocals: LocalBinding[];
     fields: FieldSpec[];
 }
 export interface RecordGroupSpec {
     name: string;
     count: number;
     indexParamName?: string;
+    initialParamName?: string;
     initialLocals: LocalBinding[];
     fields: FieldSpec[];
 }
@@ -90,6 +94,7 @@ export interface ParsedRecordUpdate {
 }
 export interface ParsedTransition {
     name: string;
+    sourceAnchor?: string;
     from: string[];
     to?: string;
     actorGroup?: string;
@@ -117,6 +122,7 @@ export interface ActionInstance {
 }
 export interface ParsedFlow {
     name: string;
+    sourceAnchor?: string;
     exportName?: string;
     filePath: string;
     states: string[];
@@ -124,6 +130,11 @@ export interface ParsedFlow {
     consts: Record<string, string | number | boolean>;
     helpers: Record<string, ParsedHelper>;
     params: ParamDef[];
+    paramConstraint?: {
+        paramName: string;
+        fnBody: ParsedFnBody;
+        source: string;
+    };
     actors: ActorGroupSpec[];
     records: RecordGroupSpec[];
     derived: ParsedDerived[];
@@ -133,6 +144,8 @@ export interface ParsedFlow {
     transitions: ParsedTransition[];
 }
 export declare function unwrap(expr: ts.Expression): ts.Expression;
+export declare function nodeText(n: ts.Node, sf?: ts.SourceFile): string;
+export declare function parseFnBlockBody(body: ts.ConciseBody, sf: ts.SourceFile | undefined, label: string): ParsedFnBody;
 export declare function parseFlowsFromSource(sourceText: string, filePath: string): ParsedFlow[];
 export declare function parseFlowsFromFile(filePath: string): ParsedFlow[];
 //# sourceMappingURL=parser.d.ts.map

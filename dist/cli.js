@@ -2,18 +2,34 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { checkSourceAnchors } from "./anchors.js";
 import { writeCounterexampleTests } from "./codegen.js";
 import { discoverFlowFiles, runMcpServer } from "./mcp.js";
 import { formatSetupSummary, readBundledSkill, runSetup } from "./setup.js";
 import { diffFlowFiles, diffFlowSources, shutdownZ3, verifyFlowFiles, } from "./verifier.js";
-const c = { r: "\x1b[0m", b: "\x1b[1m", d: "\x1b[2m", g: "\x1b[32m", red: "\x1b[31m", y: "\x1b[33m", cy: "\x1b[36m", m: "\x1b[35m" };
+const useColor = Boolean(process.stdout.isTTY) && !("NO_COLOR" in process.env) && process.env.FORCE_COLOR !== "0";
+const c = useColor
+    ? { r: "\x1b[0m", b: "\x1b[1m", d: "\x1b[2m", g: "\x1b[32m", red: "\x1b[31m", y: "\x1b[33m", cy: "\x1b[36m", m: "\x1b[35m" }
+    : { r: "", b: "", d: "", g: "", red: "", y: "", cy: "", m: "" };
 const fmtObj = (o) => `{ ${Object.entries(o).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ")} }`;
 const rowEq = (a, b) => {
     const keys = Object.keys(a);
     return keys.length === Object.keys(b).length && keys.every((k) => a[k] === b[k]);
 };
-const fmtSnap = (snap, prev) => {
-    const parts = [fmtObj(snap.s)];
+const fmtSnap = (snap, prev, multiline = false) => {
+    const sObj = prev
+        ? Object.fromEntries(Object.entries(snap.s).filter(([k, v]) => prev.s[k] !== v))
+        : snap.s;
+    const parts = [];
+    if (!prev || Object.keys(sObj).length > 0)
+        parts.push(fmtObj(sObj));
+    const fmtTable = (name, rows) => {
+        const flatTbl = `${name}=[${rows.join(", ")}]`;
+        if (multiline && rows.length > 1 && flatTbl.length > 110) {
+            return `${name}=[\n          ${rows.join(",\n          ")}\n        ]`;
+        }
+        return flatTbl;
+    };
     if (snap.actors) {
         const groups = Object.entries(snap.actors)
             .map(([g, l]) => {
@@ -21,11 +37,11 @@ const fmtSnap = (snap, prev) => {
             const rows = l
                 .map((a, i) => (!prevL || !prevL[i] || !rowEq(a, prevL[i]) ? `#${i}:${fmtObj(a)}` : null))
                 .filter((x) => x !== null);
-            return rows.length > 0 ? `${g}=[${rows.join(", ")}]` : null;
+            return rows.length > 0 ? fmtTable(g, rows) : null;
         })
             .filter((x) => x !== null);
         if (groups.length > 0)
-            parts.push(`${c.d}${groups.join(" ")}${c.r}`);
+            parts.push(`${c.d}${groups.join(multiline ? "\n        " : " ")}${c.r}`);
     }
     if (snap.records) {
         const tables = Object.entries(snap.records)
@@ -34,36 +50,77 @@ const fmtSnap = (snap, prev) => {
             const rows = l
                 .map((row, i) => (!prevL || !prevL[i] || !rowEq(row, prevL[i]) ? `[${i}]:${fmtObj(row)}` : null))
                 .filter((x) => x !== null);
-            return rows.length > 0 ? `${r}=[${rows.join(", ")}]` : null;
+            return rows.length > 0 ? fmtTable(r, rows) : null;
         })
             .filter((x) => x !== null);
         if (tables.length > 0)
-            parts.push(`${c.d}${tables.join(" ")}${c.r}`);
+            parts.push(`${c.d}${tables.join(multiline ? "\n        " : " ")}${c.r}`);
     }
-    return parts.join(" ");
+    if (parts.length === 0)
+        return `${c.d}(unchanged)${c.r}`;
+    const flat = parts.join(" ");
+    if (multiline && parts.length > 1 && (flat.length > 110 || flat.includes("\n"))) {
+        return `${parts[0]}\n        ${parts.slice(1).join("\n        ")}`;
+    }
+    return flat;
 };
 const fmtCall = (action, actor, args) => `${actor ? `[${actor}] ` : ""}${action}(${args ? Object.entries(args).map(([k, v]) => `${k}=${typeof v === "string" ? JSON.stringify(v) : v}`).join(",") : ""})`;
-function printReport(r, quiet = false, maxDepth = 6) {
-    const rel = path.relative(process.cwd(), r.filePath);
+function printReport(r, quiet = false, maxDepthOpt, kInduction = 3) {
+    const maxDepth = r.maxDepth ?? maxDepthOpt ?? 6;
+    const relRaw = path.relative(process.cwd(), r.filePath);
+    const rel = relRaw.startsWith("..") ? path.basename(r.filePath) : relRaw;
+    const assumedCount = Object.keys(r.assumedParams ?? {}).length;
+    const freeParamCount = Math.max(0, r.paramCount - assumedCount);
+    const paramMeta = r.paramCount === 0
+        ? []
+        : assumedCount === 0
+            ? [`${r.paramCount} symbolic ${r.paramCount === 1 ? "param" : "params"}`]
+            : freeParamCount === 0
+                ? [`${assumedCount} assumed ${assumedCount === 1 ? "param" : "params"}`]
+                : [`${freeParamCount} symbolic, ${assumedCount} assumed params`];
     const meta = [
-        `${r.stateCount} states`, `${r.transitionCount} transitions`,
-        ...(r.paramCount ? [`${r.paramCount} symbolic params`] : []),
+        `${r.stateCount} ${r.stateCount === 1 ? "state" : "states"}`, `${r.transitionCount} ${r.transitionCount === 1 ? "transition" : "transitions"}`,
+        ...paramMeta,
         ...(r.derivedCount ? [`${r.derivedCount} derived`] : []),
         ...(r.actorSummary.length ? [`actors: ${r.actorSummary.join(", ")}`] : []),
         ...(r.recordSummary?.length ? [`records: ${r.recordSummary.join(", ")}`] : []),
+        ...(r.excludedTransitions?.length ? [`excluding: ${r.excludedTransitions.join(", ")}`] : []),
+        `max-depth ${maxDepth}`,
         r.solver,
     ];
     console.log(`\n${c.b}${c.cy}▸ ${r.flowName}${c.r} ${c.d}(${rel} · ${meta.join(" · ")})${c.r}`);
+    const assumeEntries = Object.entries(r.assumedParams ?? {});
+    const assumeScope = assumeEntries.length > 0
+        ? `under --assume ${assumeEntries.map(([k, v]) => `${k}=${v}`).join(",")} · ${assumeEntries.length >= r.paramCount ? "∀ inputs" : "∀ free params/inputs"}, ∞ steps`
+        : "∀ params/inputs, ∞ steps";
+    const exclScope = r.excludedTransitions?.length ? ` · excluding ${r.excludedTransitions.join(",")}` : "";
     for (const res of r.results) {
         if (res.status === "proven") {
-            const kTag = res.proofMethod === "k-induction" ? ` · ${res.kInductionDepth}-induction` : "";
-            console.log(`  ${c.g}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.d}(∀ params/inputs, ∞ steps${kTag} · ${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
+            if (res.vacuousByAssume) {
+                console.log(`  ${c.y}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.y}(vacuous under --assume · ${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
+            }
+            else {
+                const kParts = [];
+                if (res.proofMethod === "k-induction")
+                    kParts.push(`${res.kInductionDepth}-induction`);
+                if (res.proofMethod === "spacer-pdr")
+                    kParts.push("spacer-pdr");
+                if (res.proofMethod === "houdini-synthesis" && res.autoLemmas?.length) {
+                    kParts.push(`auto-lemma: ${res.autoLemmas.join(", ")}`);
+                }
+                if (res.provedJointlyWith?.length) {
+                    kParts.push(`jointly with: ${res.provedJointlyWith.join(", ")}`);
+                }
+                const kTag = kParts.length > 0 ? ` · ${kParts.join(" · ")}` : "";
+                console.log(`  ${c.g}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${assumeScope}${exclScope}${kTag} · ${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
+            }
         }
         else if (res.status === "violated") {
             console.log(`  ${c.red}✗ VIOLATED${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
             if (res.trace) {
                 const pTxt = Object.keys(res.trace.params).length ? ` with params ${fmtObj(res.trace.params)}` : "";
-                console.log(`    ${c.red}Counterexample found by Z3${pTxt}:${c.r}\n      0. init → ${fmtSnap(res.trace.initial)}`);
+                const initNote = res.trace.steps.length === 0 ? " (violated in initial state)" : "";
+                console.log(`    ${c.red}Counterexample found by Z3${pTxt}${initNote}:${c.r}\n      0. init → ${fmtSnap(res.trace.initial, undefined, true)}`);
                 res.trace.steps.forEach((st, i) => {
                     const prevSnap = i === 0 ? res.trace.initial : res.trace.steps[i - 1].snapshot;
                     const mark = i === res.trace.steps.length - 1 ? ` ${c.red}← BREAKS ${res.name}${c.r}` : "";
@@ -79,19 +136,46 @@ function printReport(r, quiet = false, maxDepth = 6) {
             console.log(`  ${c.y}! NOT INDUCTIVE${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${res.durationMs}ms)${c.r}`);
             if (res.inductiveWitness) {
                 const w = res.inductiveWitness;
-                console.log(`    ${c.d}spurious step: ${fmtCall(w.action, w.actorLabel, w.args)} from ${fmtSnap(w.before)}${c.r}`);
+                const pTxt = Object.keys(w.params).length ? ` with params ${fmtObj(w.params)}` : "";
+                const beforeStr = fmtSnapPlain(w.before);
+                if (beforeStr.length > 100) {
+                    console.log(`    ${c.d}spurious step${pTxt}: ${fmtCall(w.action, w.actorLabel, w.args)}\n      from ${beforeStr}${c.r}`);
+                }
+                else {
+                    console.log(`    ${c.d}spurious step${pTxt}: ${fmtCall(w.action, w.actorLabel, w.args)} from ${beforeStr}${c.r}`);
+                }
+            }
+            if (res.suggestedLemmas?.length) {
+                console.log(`    ${c.cy}suggested helper(s):${c.r} ${res.suggestedLemmas.join(", ")}`);
+            }
+            console.log(`    ${c.y}⚠ NOT PROVEN — a real bug may still exist beyond --max-depth ${maxDepth}${c.r} ${c.d}(k-induction tried up to k=${Math.min(kInduction, maxDepth)}; re-run with --max-depth ${Math.max(12, maxDepth + 4)} or add a strengthening helper invariant)${c.r}`);
+            if (res.houdiniStats) {
+                console.log(`    ${c.d}synthesis: tried ${res.houdiniStats.candidatesTried} candidate(s), ${res.houdiniStats.surviving} inductive (${res.houdiniStats.rounds} round(s)), still not sufficient${c.r}`);
             }
         }
     }
-    const dead = r.reachability.filter((x) => !x.reachable && !x.disabledByAssume);
+    const dead = r.reachability.filter((x) => !x.reachable && !x.disabledByAssume && !x.disabledByExclude && !x.unreachableDueToExclude);
     const disabledByAssume = r.reachability.filter((x) => !x.reachable && x.disabledByAssume);
+    const disabledByExclude = r.reachability.filter((x) => !x.reachable && x.disabledByExclude);
+    const unreachDueToExcl = r.reachability.filter((x) => !x.reachable && x.unreachableDueToExclude);
     if (r.reachability.length) {
-        if (dead.length === 0 && disabledByAssume.length === 0) {
-            console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  All ${r.reachability.length} transitions verified reachable from init`);
+        if (dead.length === 0 && disabledByAssume.length === 0 && disabledByExclude.length === 0 && unreachDueToExcl.length === 0) {
+            const partialExcl = (r.excludedTransitions ?? []).filter((e) => e.includes("["));
+            const partialNote = partialExcl.length > 0 ? ` ${c.d}(partial --exclude active: ${partialExcl.join(", ")})${c.r}` : "";
+            console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  All ${r.reachability.length} transitions verified reachable from init${partialNote}`);
         }
         else {
-            if (disabledByAssume.length > 0) {
-                console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  ${r.reachability.length - dead.length - disabledByAssume.length}/${r.reachability.length} reachable (${disabledByAssume.length} disabled by --assume: ${disabledByAssume.map((d) => d.transition).join(", ")})`);
+            const notes = [];
+            if (disabledByAssume.length > 0)
+                notes.push(`${disabledByAssume.length} disabled by --assume: ${disabledByAssume.map((d) => d.transition).join(", ")}`);
+            if (disabledByExclude.length > 0)
+                notes.push(`${disabledByExclude.length} excluded: ${disabledByExclude.map((d) => d.transition).join(", ")}`);
+            if (unreachDueToExcl.length > 0)
+                notes.push(`${unreachDueToExcl.length} unreachable due to exclusions: ${unreachDueToExcl.map((d) => d.transition).join(", ")}`);
+            if (notes.length > 0) {
+                const activeReachable = r.reachability.length - dead.length - disabledByAssume.length - disabledByExclude.length - unreachDueToExcl.length;
+                const badge = disabledByAssume.length > 0 ? `${c.y}⚠ ANTI-VACUITY${c.r}` : `${c.g}✓ ANTI-VACUITY${c.r}`;
+                console.log(`  ${badge}  ${activeReachable}/${r.reachability.length} reachable (${notes.join("; ")})`);
             }
             dead.forEach((d) => console.log(`  ${c.y}⚠ DEAD TRANSITION${c.r}  ${c.b}${d.transition}${c.r} ${c.d}(not reached within --max-depth ${maxDepth}; raise --max-depth if deeper)${c.r}`));
         }
@@ -99,8 +183,10 @@ function printReport(r, quiet = false, maxDepth = 6) {
     if (r.smtFiles?.length)
         console.log(`  ${c.cy}⎙ SMT-LIB2${c.r}  Exported ${r.smtFiles.length} proof obligation(s)`);
     const proven = r.results.filter((x) => x.status === "proven").length;
+    const vacuous = r.results.filter((x) => x.vacuousByAssume).length;
     const ok = proven === r.results.length && dead.length === 0;
-    console.log(`  ${ok ? c.g : c.red}${proven}/${r.results.length} invariants proven${dead.length ? `, ${dead.length} dead transition(s)` : ""}${c.r} ${c.d}(${r.totalDurationMs}ms)${c.r}`);
+    const vacNote = vacuous > 0 ? ` (${vacuous} vacuous under --assume)` : "";
+    console.log(`  ${ok ? c.g : c.red}${proven}/${r.results.length} invariants proven${vacNote}${dead.length ? `, ${dead.length} dead transition(s)` : ""}${c.r} ${c.d}(${r.totalDurationMs}ms)${c.r}`);
 }
 function fmtSnapPlain(snap) {
     const parts = [fmtObj(snap.s)];
@@ -115,7 +201,8 @@ function fmtSnapPlain(snap) {
 function formatVerifyMarkdown(reports) {
     const lines = ["### `invar-ts` Formal Verification Report", ""];
     for (const r of reports) {
-        const rel = path.relative(process.cwd(), r.filePath);
+        const relRaw = path.relative(process.cwd(), r.filePath);
+        const rel = relRaw.startsWith("..") ? path.basename(r.filePath) : relRaw;
         const dead = r.reachability.filter((x) => !x.reachable);
         const proven = r.results.filter((x) => x.status === "proven").length;
         const icon = proven === r.results.length && dead.length === 0 ? "✅" : "❌";
@@ -208,7 +295,7 @@ async function runWatch(files, opts) {
             console.log(`\n${c.d}[${new Date().toLocaleTimeString()}] Changed ${path.relative(process.cwd(), trigger)} — re-verifying...${c.r}`);
         try {
             const reports = await verifyFlowFiles(files, opts);
-            reports.forEach((r) => printReport(r, opts.quiet, opts.maxDepth));
+            reports.forEach((r) => printReport(r, opts.quiet, opts.maxDepth, opts.kInduction));
             console.log(`${c.d}Watching ${files.length} flow file(s) (${Math.round(performance.now() - t0)}ms) · Ctrl+C to exit${c.r}`);
         }
         catch (err) {
@@ -228,15 +315,29 @@ async function runWatch(files, opts) {
 }
 async function main() {
     const raw = process.argv.slice(2);
-    if (!raw.length || raw.includes("--help") || raw.includes("-h")) {
-        console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--assume k=v] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
+    if (raw.includes("--version") || raw.includes("-v")) {
+        const pkgPath = path.resolve(import.meta.dirname, "../package.json");
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        console.log(pkg.version ?? "0.0.0");
         process.exit(0);
     }
-    let json = false, markdown = false, quiet = false, checkReachability = true, replay = true, writeSetup = false, printSkill = false, maxDepth = 6, kInduction = 3;
+    if (!raw.length || raw.includes("--help") || raw.includes("-h")) {
+        console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--no-spacer] [--spacer-timeout MS] [--check-anchors] [--cwd <dir>] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--expect-violated] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar check-anchors [files...] [--cwd <dir>] [--json]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
+        process.exit(0);
+    }
+    let json = false, markdown = false, quiet = false, checkReachability = true, replay = true, spacer = true, checkAnchorsFlag = false, writeSetup = false, printSkill = false, expectViolated = false, kInduction = 3;
+    let maxDepth;
+    let spacerTimeoutMs;
+    let anchorCwd;
     let emitSmtDir;
     let emitTestsDir;
     let testRunner = "vitest";
     const assume = {};
+    const excludeList = [];
+    const parseExcludeList = (rawSpec) => {
+        for (const name of rawSpec.split(",").map((s) => s.trim()).filter(Boolean))
+            excludeList.push(name);
+    };
     const parseAssumePairs = (rawSpec) => {
         for (const pair of rawSpec.split(",").filter(Boolean)) {
             const eq = pair.indexOf("=");
@@ -262,6 +363,16 @@ async function main() {
             checkReachability = false;
         else if (a === "--no-replay")
             replay = false;
+        else if (a === "--no-spacer")
+            spacer = false;
+        else if (a === "--spacer-timeout")
+            spacerTimeoutMs = Number(raw[++i]);
+        else if (a === "--check-anchors")
+            checkAnchorsFlag = true;
+        else if (a === "--cwd")
+            anchorCwd = path.resolve(process.cwd(), raw[++i]);
+        else if (a === "--expect-violated")
+            expectViolated = true;
         else if (a === "--write")
             writeSetup = true;
         else if (a === "--skill")
@@ -270,6 +381,10 @@ async function main() {
             parseAssumePairs(raw[++i] ?? "");
         else if (a.startsWith("--assume="))
             parseAssumePairs(a.slice("--assume=".length));
+        else if (a === "--exclude")
+            parseExcludeList(raw[++i] ?? "");
+        else if (a.startsWith("--exclude="))
+            parseExcludeList(a.slice("--exclude=".length));
         else if (a === "--emit-smt")
             emitSmtDir = path.resolve(process.cwd(), raw[++i]);
         else if (a === "--emit-tests")
@@ -294,6 +409,7 @@ async function main() {
             pos.push(a);
     }
     const assumeOpt = Object.keys(assume).length > 0 ? assume : undefined;
+    const excludeOpt = excludeList.length > 0 ? excludeList : undefined;
     const [cmd, ...rest] = pos;
     if (cmd === "mcp") {
         await runMcpServer();
@@ -349,6 +465,37 @@ async function main() {
         await shutdownZ3();
         process.exit(unsafe ? 1 : 0);
     }
+    const printAnchorReport = (ar) => {
+        if (ar.checked === 0) {
+            console.log(`  ${c.d}No source anchors declared in inspected flow file(s).${c.r}`);
+            return;
+        }
+        if (ar.ok) {
+            console.log(`  ${c.g}✓ ANCHORS${c.r}  All ${ar.checked} source anchor(s) verified clean`);
+        }
+        else {
+            console.log(`  ${c.red}✗ ANCHORS${c.r}  ${ar.failed}/${ar.checked} source anchor(s) drifted:`);
+            for (const item of ar.items.filter((x) => x.status !== "ok")) {
+                console.log(`    ${c.red}•${c.r} ${item.flowName} (${item.owner}): ${item.message}`);
+            }
+        }
+    };
+    if (cmd === "check-anchors") {
+        const files = rest.length ? rest.map((p) => path.resolve(p)) : discoverFlowFiles(process.cwd());
+        if (!files.length) {
+            console.error("No *.flow.ts files found.");
+            process.exit(1);
+        }
+        const ar = checkSourceAnchors(files, { cwd: anchorCwd ?? process.cwd() });
+        if (json)
+            console.log(JSON.stringify(ar, null, 2));
+        else {
+            console.log("");
+            printAnchorReport(ar);
+            console.log("");
+        }
+        process.exit(ar.ok ? 0 : 1);
+    }
     const fileArgs = cmd === "verify" || cmd === "check" || cmd === "watch" ? rest : pos;
     const files = fileArgs.length ? fileArgs.map((p) => path.resolve(p)) : discoverFlowFiles(process.cwd());
     if (!files.length) {
@@ -356,24 +503,42 @@ async function main() {
         process.exit(1);
     }
     if (cmd === "watch") {
-        await runWatch(files, { maxDepth, kInduction, checkReachability, replay, quiet, assume: assumeOpt });
+        await runWatch(files, { maxDepth, kInduction, checkReachability, replay, quiet, assume: assumeOpt, excludeTransitions: excludeOpt });
         return;
     }
-    const reports = await verifyFlowFiles(files, { maxDepth, kInduction, checkReachability, replay, emitSmtDir, assume: assumeOpt });
+    const reports = await verifyFlowFiles(files, { maxDepth, kInduction, checkReachability, replay, emitSmtDir, assume: assumeOpt, excludeTransitions: excludeOpt, spacer, spacerTimeoutMs });
+    const anchorReport = checkAnchorsFlag ? checkSourceAnchors(files, { cwd: anchorCwd ?? process.cwd() }) : undefined;
     const emittedTests = emitTestsDir ? writeCounterexampleTests(reports, emitTestsDir, { runner: testRunner }) : [];
     if (json)
-        console.log(JSON.stringify(emitTestsDir ? { reports, emittedTests } : reports, null, 2));
+        console.log(JSON.stringify(emitTestsDir || anchorReport ? { reports, ...(emittedTests.length ? { emittedTests } : {}), ...(anchorReport ? { anchors: anchorReport } : {}) } : reports, null, 2));
     else if (markdown)
         console.log(formatVerifyMarkdown(reports));
     else {
-        reports.forEach((r) => printReport(r, quiet, maxDepth));
+        reports.forEach((r) => printReport(r, quiet, maxDepth, kInduction));
+        if (anchorReport) {
+            console.log("");
+            printAnchorReport(anchorReport);
+        }
         if (emittedTests.length > 0) {
             console.log(`\n  ${c.cy}⎙ TESTS${c.r}  Generated ${emittedTests.length} counterexample test file(s):`);
             emittedTests.forEach((f) => console.log(`    ${c.d}${path.relative(process.cwd(), f)}${c.r}`));
         }
         console.log("");
     }
-    const failed = reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable && !x.disabledByAssume));
+    const anchorFailed = anchorReport ? !anchorReport.ok : false;
+    const failed = anchorFailed || (expectViolated
+        ? !reports.some((r) => r.results.some((x) => x.status === "violated")) ||
+            reports.some((r) => r.results.some((x) => x.replay?.status === "mismatch"))
+        : reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable && !x.disabledByAssume && !x.disabledByExclude && !x.unreachableDueToExclude)));
+    if (expectViolated && !json && !markdown) {
+        const violatedCount = reports.reduce((acc, r) => acc + r.results.filter((x) => x.status === "violated").length, 0);
+        if (!failed)
+            console.log(`  ${c.g}✓ --expect-violated satisfied${c.r} ${c.d}(${violatedCount} violated invariant(s) reproduced)${c.r}\n`);
+        else {
+            const exclHint = excludeOpt && excludeOpt.length > 0 ? "; note: --exclude was active and may have masked the expected violation" : "";
+            console.log(`  ${c.red}✗ --expect-violated failed${c.r} ${c.d}(expected at least one violated invariant with valid replay${exclHint})${c.r}\n`);
+        }
+    }
     await shutdownZ3();
     process.exit(failed ? 1 : 0);
 }
