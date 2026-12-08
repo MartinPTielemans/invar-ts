@@ -827,4 +827,68 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
     assert.equal(minedRep.results[1].status, "proven");
     assert.equal(minedRep.results[1].vacuousByAssume, true);
   });
+
+  test("v0.5.8: cross-table foreign-key quantified Houdini synthesis and --exclude transition filtering", async () => {
+    const fkSrc = `
+      import { defineFlow } from "invar-ts";
+      export const ForeignKeyRevokeFlow = defineFlow({
+        name: "ForeignKeyRevokeFlow",
+        states: ["active"] as const,
+        params: { fixEnabled: { type: "bool" } },
+        records: {
+          users: { count: 3, initial: (i) => ({ isAdmin: i === 0 }) },
+          tokens: { count: 2, initial: () => ({ live: false, creator: 0 }) },
+        },
+        initial: () => ({ status: "active" as const, badUse: false }),
+        invariants: {
+          noBadUse: ({ s }) => !s.badUse,
+        },
+        transitions: (t) => ({
+          mint: t.on({
+            from: ["active"],
+            args: { u: { type: "index", record: "users" }, tok: { type: "index", record: "tokens" } },
+            guard: ({ records, args }) => records.users[args.u].isAdmin && !records.tokens[args.tok].live,
+            apply: ({ s }) => ({ ...s }),
+            applyRecords: { tokens: { at: ({ args }) => args.tok, update: ({ args }) => ({ live: true, creator: args.u }) } },
+          }),
+          demote: t.on({
+            from: ["active"],
+            args: { u: { type: "index", record: "users" } },
+            guard: ({ records, args }) => records.users[args.u].isAdmin,
+            apply: ({ s }) => ({ ...s }),
+            applyRecords: {
+              users: { at: ({ args }) => args.u, update: () => ({ isAdmin: false }) },
+              tokens: { where: ({ record, args, p }) => p.fixEnabled && record.creator === args.u, update: ({ record }) => ({ ...record, live: false }) },
+            },
+          }),
+          useToken: t.on({
+            from: ["active"],
+            args: { tok: { type: "index", record: "tokens" } },
+            guard: ({ records, args }) => records.tokens[args.tok].live,
+            apply: ({ s, records, args }) => ({
+              ...s,
+              badUse: s.badUse || !records.users[records.tokens[args.tok].creator].isAdmin,
+            }),
+          }),
+        }),
+      });
+    `;
+    const [fixedRep] = await verifyFlowSource(fkSrc, "fk-revoke.flow.ts", {
+      replay: false, kInduction: 1, assume: { fixEnabled: true },
+    });
+    assert.equal(fixedRep.results[0].status, "proven");
+    assert.equal(fixedRep.results[0].proofMethod, "houdini-synthesis");
+    assert.deepEqual(fixedRep.assumedParams, { fixEnabled: true });
+    assert.ok(
+      fixedRep.results[0].autoLemmas?.some((l) => l.includes("records.tokens.every(") && l.includes("records.users[r.creator].isAdmin")),
+      `expected cross-table FK auto-lemma, got ${JSON.stringify(fixedRep.results[0].autoLemmas)}`,
+    );
+
+    const [exclRep] = await verifyFlowSource(fkSrc, "fk-revoke.flow.ts", {
+      replay: false, assume: { fixEnabled: false }, excludeTransitions: ["demote"],
+    });
+    assert.equal(exclRep.results[0].status, "proven");
+    assert.deepEqual(exclRep.excludedTransitions, ["demote"]);
+    assert.equal(exclRep.reachability.find((r) => r.transition === "demote")?.disabledByExclude, true);
+  });
 });

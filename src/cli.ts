@@ -68,9 +68,16 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
     ...(r.derivedCount ? [`${r.derivedCount} derived`] : []),
     ...(r.actorSummary.length ? [`actors: ${r.actorSummary.join(", ")}`] : []),
     ...(r.recordSummary?.length ? [`records: ${r.recordSummary.join(", ")}`] : []),
+    ...(r.excludedTransitions?.length ? [`excluding: ${r.excludedTransitions.join(", ")}`] : []),
     r.solver,
   ];
   console.log(`\n${c.b}${c.cy}▸ ${r.flowName}${c.r} ${c.d}(${rel} · ${meta.join(" · ")})${c.r}`);
+
+  const assumeEntries = Object.entries(r.assumedParams ?? {});
+  const assumeScope = assumeEntries.length > 0
+    ? `under --assume ${assumeEntries.map(([k, v]) => `${k}=${v}`).join(",")} · ${assumeEntries.length >= r.paramCount ? "∀ inputs" : "∀ free params/inputs"}, ∞ steps`
+    : "∀ params/inputs, ∞ steps";
+  const exclScope = r.excludedTransitions?.length ? ` · excluding ${r.excludedTransitions.join(",")}` : "";
 
   for (const res of r.results) {
     if (res.status === "proven") {
@@ -82,7 +89,7 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
           : res.proofMethod === "houdini-synthesis" && res.autoLemmas?.length
             ? ` · auto-lemma: ${res.autoLemmas.join(", ")}`
             : "";
-        console.log(`  ${c.g}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.d}(∀ params/inputs, ∞ steps${kTag} · ${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
+        console.log(`  ${c.g}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${assumeScope}${exclScope}${kTag} · ${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
       }
     } else if (res.status === "violated") {
       console.log(`  ${c.red}✗ VIOLATED${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
@@ -119,14 +126,19 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
     }
   }
 
-  const dead = r.reachability.filter((x) => !x.reachable && !x.disabledByAssume);
+  const dead = r.reachability.filter((x) => !x.reachable && !x.disabledByAssume && !x.disabledByExclude);
   const disabledByAssume = r.reachability.filter((x) => !x.reachable && x.disabledByAssume);
+  const disabledByExclude = r.reachability.filter((x) => !x.reachable && x.disabledByExclude);
   if (r.reachability.length) {
-    if (dead.length === 0 && disabledByAssume.length === 0) {
+    if (dead.length === 0 && disabledByAssume.length === 0 && disabledByExclude.length === 0) {
       console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  All ${r.reachability.length} transitions verified reachable from init`);
     } else {
-      if (disabledByAssume.length > 0) {
-        console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  ${r.reachability.length - dead.length - disabledByAssume.length}/${r.reachability.length} reachable (${disabledByAssume.length} disabled by --assume: ${disabledByAssume.map((d) => d.transition).join(", ")})`);
+      const notes: string[] = [];
+      if (disabledByAssume.length > 0) notes.push(`${disabledByAssume.length} disabled by --assume: ${disabledByAssume.map((d) => d.transition).join(", ")}`);
+      if (disabledByExclude.length > 0) notes.push(`${disabledByExclude.length} excluded: ${disabledByExclude.map((d) => d.transition).join(", ")}`);
+      if (notes.length > 0) {
+        const activeReachable = r.reachability.length - dead.length - disabledByAssume.length - disabledByExclude.length;
+        console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  ${activeReachable}/${r.reachability.length} reachable (${notes.join("; ")})`);
       }
       dead.forEach((d) => console.log(`  ${c.y}⚠ DEAD TRANSITION${c.r}  ${c.b}${d.transition}${c.r} ${c.d}(not reached within --max-depth ${maxDepth}; raise --max-depth if deeper)${c.r}`));
     }
@@ -235,7 +247,7 @@ function readGit(ref: string, rel: string): string | null {
   catch { return null; }
 }
 
-async function runWatch(files: string[], opts: { maxDepth: number; kInduction: number; checkReachability: boolean; replay: boolean; quiet?: boolean; assume?: Record<string, string | number | boolean> }) {
+async function runWatch(files: string[], opts: { maxDepth: number; kInduction: number; checkReachability: boolean; replay: boolean; quiet?: boolean; assume?: Record<string, string | number | boolean>; excludeTransitions?: string[] }) {
   const runOnce = async (trigger?: string) => {
     const t0 = performance.now();
     if (trigger) console.log(`\n${c.d}[${new Date().toLocaleTimeString()}] Changed ${path.relative(process.cwd(), trigger)} — re-verifying...${c.r}`);
@@ -270,7 +282,7 @@ async function main() {
     process.exit(0);
   }
   if (!raw.length || raw.includes("--help") || raw.includes("-h")) {
-    console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
+    console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
     process.exit(0);
   }
 
@@ -279,6 +291,10 @@ async function main() {
   let emitTestsDir: string | undefined;
   let testRunner: TestRunner = "vitest";
   const assume: Record<string, string | number | boolean> = {};
+  const excludeList: string[] = [];
+  const parseExcludeList = (rawSpec: string) => {
+    for (const name of rawSpec.split(",").map((s) => s.trim()).filter(Boolean)) excludeList.push(name);
+  };
   const parseAssumePairs = (rawSpec: string) => {
     for (const pair of rawSpec.split(",").filter(Boolean)) {
       const eq = pair.indexOf("=");
@@ -303,6 +319,8 @@ async function main() {
     else if (a === "--skill") printSkill = true;
     else if (a === "--assume") parseAssumePairs(raw[++i] ?? "");
     else if (a.startsWith("--assume=")) parseAssumePairs(a.slice("--assume=".length));
+    else if (a === "--exclude") parseExcludeList(raw[++i] ?? "");
+    else if (a.startsWith("--exclude=")) parseExcludeList(a.slice("--exclude=".length));
     else if (a === "--emit-smt") emitSmtDir = path.resolve(process.cwd(), raw[++i]);
     else if (a === "--emit-tests") emitTestsDir = path.resolve(process.cwd(), raw[++i]);
     else if (a === "--test-runner") {
@@ -322,6 +340,7 @@ async function main() {
     else pos.push(a);
   }
   const assumeOpt = Object.keys(assume).length > 0 ? assume : undefined;
+  const excludeOpt = excludeList.length > 0 ? excludeList : undefined;
 
   const [cmd, ...rest] = pos;
   if (cmd === "mcp") {
@@ -376,11 +395,11 @@ async function main() {
   if (!files.length) { console.error("No *.flow.ts files found."); process.exit(1); }
 
   if (cmd === "watch") {
-    await runWatch(files, { maxDepth, kInduction, checkReachability, replay, quiet, assume: assumeOpt });
+    await runWatch(files, { maxDepth, kInduction, checkReachability, replay, quiet, assume: assumeOpt, excludeTransitions: excludeOpt });
     return;
   }
 
-  const reports = await verifyFlowFiles(files, { maxDepth, kInduction, checkReachability, replay, emitSmtDir, assume: assumeOpt });
+  const reports = await verifyFlowFiles(files, { maxDepth, kInduction, checkReachability, replay, emitSmtDir, assume: assumeOpt, excludeTransitions: excludeOpt });
   const emittedTests = emitTestsDir ? writeCounterexampleTests(reports, emitTestsDir, { runner: testRunner }) : [];
   if (json) console.log(JSON.stringify(emitTestsDir ? { reports, emittedTests } : reports, null, 2));
   else if (markdown) console.log(formatVerifyMarkdown(reports));
@@ -393,7 +412,7 @@ async function main() {
     console.log("");
   }
 
-  const failed = reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable && !x.disabledByAssume));
+  const failed = reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable && !x.disabledByAssume && !x.disabledByExclude));
   await shutdownZ3();
   process.exit(failed ? 1 : 0);
 }
