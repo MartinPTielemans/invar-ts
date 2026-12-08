@@ -1759,4 +1759,160 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       `expected quantified global-enum-to-record-bool auto-lemma, got ${JSON.stringify(repPG.results[1].autoLemmas)}`,
     );
   });
+
+  test("v0.5.17: strict string enums, malformed defineFlow diagnostic, early-return if blocks, state-conditioned --exclude, and actor-to-record FK synthesis", async () => {
+    // 1. Numeric enum args/params rejected loudly instead of stringified
+    const numEnumSrc = `
+      import { defineFlow } from "invar-ts";
+      export const NumEnumFlow = defineFlow({
+        name: "NumEnumFlow",
+        states: ["active"] as const,
+        initial: () => ({ status: "active" as const, bits: 0 }),
+        invariants: { ok: () => true },
+        transitions: (t) => ({
+          set: t.on({
+            from: ["active"],
+            args: { newBits: { enum: [0, 1, 15] as const } },
+            apply: ({ s, args }) => ({ ...s, bits: args.newBits as any }),
+          }),
+        }),
+      });
+    `;
+    await assert.rejects(
+      () => verifyFlowSource(numEnumSrc, "num-enum.flow.ts", { replay: false }),
+      /Enum values in args\.newBits\.enum must be string literals/,
+    );
+
+    // 2. Malformed defineFlow("name", { ... }) rejected loudly instead of returning []
+    const badCallSrc = `
+      import { defineFlow } from "invar-ts";
+      export const BadCall = (defineFlow as any)("WrongArity", { states: ["a"] });
+    `;
+    await assert.rejects(
+      () => verifyFlowSource(badCallSrc, "bad-call.flow.ts", { replay: false }),
+      /defineFlow\(\.\.\.\) expects a single config object literal/,
+    );
+
+    // 3. Early-return if / else-if statements inside guard & apply block bodies + state-conditioned --exclude
+    const ifAndStateExclSrc = `
+      import { defineFlow } from "invar-ts";
+      type Stage = "idle" | "deleted" | "published";
+      export const EarlyReturnAndStateExcludeFlow = defineFlow({
+        name: "EarlyReturnAndStateExcludeFlow",
+        states: ["active"] as const,
+        initial: () => ({ status: "active" as const, stage: "idle" as Stage, pending: false, bad: false }),
+        invariants: { noBad: ({ s }) => !s.bad },
+        transitions: (t) => ({
+          startFlow: t.on({
+            from: ["active"],
+            guard: ({ s }) => {
+              if (s.pending) return false;
+              if (s.stage === "published") {
+                return false;
+              }
+              return true;
+            },
+            apply: ({ s }) => {
+              if (s.stage === "deleted") {
+                return { ...s, pending: true, bad: true };
+              } else {
+                return { ...s, pending: true };
+              }
+            },
+          }),
+          retargetDelete: t.on({
+            from: ["active"],
+            guard: ({ s }) => s.stage === "idle",
+            apply: ({ s }) => ({ ...s, stage: "deleted" as Stage }),
+          }),
+          finish: t.on({
+            from: ["active"],
+            guard: ({ s }) => s.pending && s.stage === "deleted",
+            apply: ({ s }) => ({ ...s, pending: false, bad: true }),
+          }),
+        }),
+      });
+    `;
+    const [repIfDefault] = await verifyFlowSource(ifAndStateExclSrc, "early-return.flow.ts", { replay: false });
+    assert.equal(repIfDefault.results[0].status, "violated");
+    assert.equal(repIfDefault.results[0].trace?.steps[0].action, "retargetDelete");
+    assert.equal(repIfDefault.results[0].trace?.steps[1].action, "startFlow");
+
+    const [repIfExcl] = await verifyFlowSource(ifAndStateExclSrc, "early-return.flow.ts", {
+      replay: false,
+      excludeTransitions: ["startFlow[s.stage=deleted]"],
+    });
+    assert.equal(repIfExcl.results[0].status, "violated");
+    // Secondary trace starts in idle, then retargetDelete, then finish!
+    assert.equal(repIfExcl.results[0].trace?.steps[0].action, "startFlow");
+    assert.equal(repIfExcl.results[0].trace?.steps[1].action, "retargetDelete");
+    assert.equal(repIfExcl.results[0].trace?.steps[2].action, "finish");
+    assert.equal(repIfExcl.reachability.find((r) => r.transition === "startFlow")?.reachable, true);
+
+    // 4. Quantified enum-to-zero + actor-to-record FK Houdini synthesis (Jackson DSync lock/batch pattern)
+    const actorFkSrc = `
+      import { defineFlow } from "invar-ts";
+      type WStage = "idle" | "acquired" | "fetched";
+      type BStatus = "pending" | "processing" | "delivered" | "failed";
+      export const ActorBatchQueueFlow = defineFlow({
+        name: "ActorBatchQueueFlow",
+        states: ["active"] as const,
+        initial: () => ({ status: "active" as const, lockHolder: -1, running: false }),
+        actors: {
+          worker: { count: 2, initial: { stage: "idle" as WStage, heldBatch: 0 } },
+        },
+        records: {
+          batches: { count: 2, initial: () => ({ status: "pending" as BStatus, deliveries: 0 }) },
+        },
+        invariants: {
+          atMostOnce: ({ records }) => records.batches.every((b) => b.deliveries <= 1),
+        },
+        transitions: (t) => ({
+          acquire: t.on({
+            from: ["active"],
+            actor: "worker",
+            guard: ({ s, actor }) => actor.stage === "idle" && !s.running && s.lockHolder === -1,
+            apply: ({ s, actorIndex }) => ({ ...s, lockHolder: actorIndex, running: true }),
+            applyActor: ({ actor }) => ({ ...actor, stage: "acquired" as WStage }),
+          }),
+          fetch: t.on({
+            from: ["active"],
+            actor: "worker",
+            args: { bid: { type: "index", record: "batches" } },
+            guard: ({ actor, records, args }) =>
+              actor.stage === "acquired" && (records.batches[args.bid].status === "pending" || records.batches[args.bid].status === "failed"),
+            apply: ({ s }) => s,
+            applyActor: ({ actor, args }) => ({ ...actor, stage: "fetched" as WStage, heldBatch: args.bid }),
+            applyRecords: { batches: { at: ({ args }) => args.bid, update: ({ record }) => ({ ...record, status: "processing" as BStatus }) } },
+          }),
+          deliver: t.on({
+            from: ["active"],
+            actor: "worker",
+            guard: ({ actor }) => actor.stage === "fetched",
+            apply: ({ s, actorIndex }) => ({ ...s, lockHolder: s.lockHolder === actorIndex ? -1 : s.lockHolder, running: false }),
+            applyActor: ({ actor }) => ({ ...actor, stage: "idle" as WStage }),
+            applyRecords: { batches: { at: ({ actor }) => actor.heldBatch, update: ({ record }) => ({ status: "delivered" as BStatus, deliveries: record.deliveries + 1 }) } },
+          }),
+          fail: t.on({
+            from: ["active"],
+            actor: "worker",
+            guard: ({ actor }) => actor.stage === "fetched",
+            apply: ({ s, actorIndex }) => ({ ...s, lockHolder: s.lockHolder === actorIndex ? -1 : s.lockHolder, running: false }),
+            applyActor: ({ actor }) => ({ ...actor, stage: "idle" as WStage }),
+            applyRecords: { batches: { at: ({ actor }) => actor.heldBatch, update: ({ record }) => ({ ...record, status: "failed" as BStatus }) } },
+          }),
+        }),
+      });
+    `;
+    const [repAFk] = await verifyFlowSource(actorFkSrc, "actor-fk.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repAFk.results[0].status, "proven");
+    assert.ok(
+      repAFk.results[0].autoLemmas?.some((l) => l.includes("records.batches.every(") && l.includes("deliveries === 0")),
+      `expected quantified enum-to-zero auto-lemma, got ${JSON.stringify(repAFk.results[0].autoLemmas)}`,
+    );
+    assert.ok(
+      repAFk.results[0].autoLemmas?.some((l) => l.includes("actors.worker.every(") && l.includes("records.batches[a.heldBatch]")),
+      `expected actor-to-record FK auto-lemma, got ${JSON.stringify(repAFk.results[0].autoLemmas)}`,
+    );
+  });
 });

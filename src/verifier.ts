@@ -411,6 +411,7 @@ async function tryLoadFlow(filePath: string, flowName: string): Promise<any | nu
 interface ParsedExcludes {
   whole: Set<string>;
   argFilters: Map<string, Array<{ argName: string; rawVal: string | number | boolean; smtVal: string }>>;
+  stateFilters: Map<string, Array<{ fieldName: string; rawVal: string | number | boolean; smtVal: string }>>;
   labels: string[];
 }
 
@@ -421,45 +422,56 @@ function parseExcludes(
 ): ParsedExcludes {
   const whole = new Set<string>();
   const argFilters = new Map<string, Array<{ argName: string; rawVal: string | number | boolean; smtVal: string }>>();
+  const stateFilters = new Map<string, Array<{ fieldName: string; rawVal: string | number | boolean; smtVal: string }>>();
   const labels: string[] = [];
   const transByName = new Map(flow.transitions.map((t) => [t.name, t]));
+  const fieldByName = new Map(flow.fields.map((f) => [f.name, f]));
   const avail = flow.transitions.map((t) => t.name).join(", ");
 
   for (const rawSpec of excludeTransitions ?? []) {
     const spec = rawSpec.trim();
     if (!spec) continue;
-    const m = spec.match(/^([A-Za-z_$][A-Za-z0-9_$]*)(?:\[([A-Za-z_$][A-Za-z0-9_$]*)=([^\]]+)\])?$/);
+    const m = spec.match(/^([A-Za-z_$][A-Za-z0-9_$]*)(?:\[(?:(s)\.)?([A-Za-z_$][A-Za-z0-9_$]*)=([^\]]+)\])?$/);
     if (!m) {
-      throw new Error(`Invalid --exclude "${spec}". Expected transition name or transition[arg=value].`);
+      throw new Error(`Invalid --exclude "${spec}". Expected transition name, transition[arg=value], or transition[s.field=value].`);
     }
-    const [, tName, argName, rawVal] = m;
+    const [, tName, scopePrefix, keyName, rawVal] = m;
     const t = transByName.get(tName);
     if (!t) {
       throw new Error(`Unknown transition "${tName}" in --exclude for "${flow.name}" (available: ${avail}).`);
     }
-    if (argName === undefined) {
+    if (keyName === undefined) {
       if (!whole.has(tName)) {
         whole.add(tName);
         labels.push(tName);
       }
       continue;
     }
-    const arg = t.args.find((a) => a.name === argName);
-    if (!arg) {
+    const arg = scopePrefix === "s" ? undefined : t.args.find((a) => a.name === keyName);
+    const stateField = arg ? undefined : fieldByName.get(keyName);
+    if (!arg && !stateField) {
+      const argAvail = t.args.map((a) => a.name).join(", ") || "none";
+      const stateAvail = flow.fields.map((f) => `s.${f.name}`).join(", ") || "none";
       throw new Error(
-        `Unknown arg "${argName}" on transition "${tName}" in --exclude (available: ${t.args.map((a) => a.name).join(", ") || "none"}).`,
+        `Unknown ${scopePrefix === "s" ? "state field" : "arg/state field"} "${scopePrefix ? `s.${keyName}` : keyName}" on transition "${tName}" in --exclude (args: ${argAvail}; state: ${stateAvail}).`,
       );
     }
+    const kind = arg ? arg.kind : stateField!.kind;
+    const allowedEnums = arg
+      ? arg.enumValues
+      : stateField!.kind === "state"
+        ? flow.states
+        : stateField!.enumValues;
     let parsedVal: string | number | boolean;
-    if (arg.kind === "bool") {
+    if (kind === "bool") {
       if (rawVal !== "true" && rawVal !== "false") {
         throw new Error(`Invalid bool value "${rawVal}" for --exclude ${spec} (expected true or false).`);
       }
       parsedVal = rawVal === "true";
-    } else if (arg.kind === "enum") {
+    } else if (kind === "enum" || kind === "state") {
       const cleanVal = rawVal.replace(/^["']|["']$/g, "");
-      if (arg.enumValues && !arg.enumValues.includes(cleanVal)) {
-        throw new Error(`Invalid enum value "${cleanVal}" for --exclude ${spec} (allowed: ${arg.enumValues.join(", ")}).`);
+      if (allowedEnums && !allowedEnums.includes(cleanVal)) {
+        throw new Error(`Invalid enum value "${cleanVal}" for --exclude ${spec} (allowed: ${allowedEnums.join(", ")}).`);
       }
       parsedVal = cleanVal;
     } else {
@@ -467,23 +479,30 @@ function parseExcludes(
       if (!Number.isInteger(n)) {
         throw new Error(`Invalid integer value "${rawVal}" for --exclude ${spec}.`);
       }
-      if (arg.kind === "index") {
+      if (arg && arg.kind === "index") {
         const rec = flow.records.find((r) => r.name === arg.record);
         if (rec && (n < 0 || n >= rec.count)) {
           throw new Error(`Out-of-range index ${n} for --exclude ${spec} (valid: 0..${rec.count - 1}).`);
         }
-      } else {
+      } else if (arg) {
         if (arg.min !== undefined && n < arg.min) throw new Error(`Out-of-range value ${n} for --exclude ${spec} (min is ${arg.min}).`);
         if (arg.max !== undefined && n > arg.max) throw new Error(`Out-of-range value ${n} for --exclude ${spec} (max is ${arg.max}).`);
       }
       parsedVal = n;
     }
-    const list = argFilters.get(tName) ?? [];
-    list.push({ argName, rawVal: parsedVal, smtVal: enc.encodeValue(arg.kind, parsedVal) });
-    argFilters.set(tName, list);
+    const smtVal = enc.encodeValue(kind, parsedVal);
+    if (arg) {
+      const list = argFilters.get(tName) ?? [];
+      list.push({ argName: keyName, rawVal: parsedVal, smtVal });
+      argFilters.set(tName, list);
+    } else {
+      const list = stateFilters.get(tName) ?? [];
+      list.push({ fieldName: keyName, rawVal: parsedVal, smtVal });
+      stateFilters.set(tName, list);
+    }
     labels.push(spec);
   }
-  return { whole, argFilters, labels };
+  return { whole, argFilters, stateFilters, labels };
 }
 
 function transitionExprWithExclude(
@@ -497,9 +516,14 @@ function transitionExprWithExclude(
 ): string {
   if (excludes?.whole.has(inst.t.name)) return "false";
   const base = enc.transitionExpr(inst, pre, aN, pNames, post);
-  const filters = excludes?.argFilters.get(inst.t.name);
-  if (!filters || filters.length === 0) return base;
-  return smtAnd([base, ...filters.map((f) => `(not (= ${aN[f.argName]} ${f.smtVal}))`)]);
+  const aFilters = excludes?.argFilters.get(inst.t.name) ?? [];
+  const sFilters = excludes?.stateFilters.get(inst.t.name) ?? [];
+  if (aFilters.length === 0 && sFilters.length === 0) return base;
+  return smtAnd([
+    base,
+    ...aFilters.map((f) => `(not (= ${aN[f.argName]} ${f.smtVal}))`),
+    ...sFilters.map((f) => `(not (= ${pre.s[f.fieldName]} ${f.smtVal}))`),
+  ]);
 }
 
 function buildUnrolledSystem(
@@ -1134,6 +1158,53 @@ async function verifySingleFlow(
           }
           for (const e of qEnums) {
             if (!writtenSet.has(e.name)) continue;
+            // Per-row enum-to-counter-zero: r.e === sym || r.x === 0 and r.e !== sym || r.x === 0
+            for (const x of qInts) {
+              if (!writtenSet.has(x.name)) continue;
+              for (const sym of (e.enumValues ?? []).slice(0, 5)) {
+                const sIdx = enc.symbolIndex.get(sym);
+                if (sIdx === undefined || famCount >= 124) continue;
+                pushCand({
+                  label: `${prefix}.${name}.every((${v}) => ${v}.${e.name} === ${JSON.stringify(sym)} || ${v}.${x.name} === 0)`,
+                  preExpr: smtAnd(rowsPre.map((row) => `(=> (not (= ${row[e.name]} ${smtInt(sIdx)})) (= ${row[x.name]} 0))`)),
+                  postExpr: smtAnd(rowsPost.map((row) => `(=> (not (= ${row[e.name]} ${smtInt(sIdx)})) (= ${row[x.name]} 0))`)),
+                });
+                pushCand({
+                  label: `${prefix}.${name}.every((${v}) => ${v}.${e.name} !== ${JSON.stringify(sym)} || ${v}.${x.name} === 0)`,
+                  preExpr: smtAnd(rowsPre.map((row) => `(=> (= ${row[e.name]} ${smtInt(sIdx)}) (= ${row[x.name]} 0))`)),
+                  postExpr: smtAnd(rowsPost.map((row) => `(=> (= ${row[e.name]} ${smtInt(sIdx)}) (= ${row[x.name]} 0))`)),
+                });
+                famCount += 2;
+              }
+            }
+            // Row/actor enum-to-global-index owner & global-bool
+            const initSym = typeof e.initialLiteral === "string" ? e.initialLiteral : undefined;
+            const initIdx = initSym !== undefined ? enc.symbolIndex.get(initSym) : undefined;
+            if (initSym !== undefined && initIdx !== undefined) {
+              for (const sf of flow.fields) {
+                if (!writtenState.has(sf.name) || famCount >= 134) continue;
+                if (sf.kind === "int") {
+                  pushCand({
+                    label: `${prefix}.${name}.every((${v}, i) => ${v}.${e.name} === ${JSON.stringify(initSym)} || s.${sf.name} === i)`,
+                    preExpr: smtAnd(rowsPre.map((row, i) => `(=> (not (= ${row[e.name]} ${smtInt(initIdx)})) (= ${pre.s[sf.name]} ${smtInt(i)}))`)),
+                    postExpr: smtAnd(rowsPost.map((row, i) => `(=> (not (= ${row[e.name]} ${smtInt(initIdx)})) (= ${post.s[sf.name]} ${smtInt(i)}))`)),
+                  });
+                  famCount++;
+                } else if (sf.kind === "bool") {
+                  pushCand({
+                    label: `${prefix}.${name}.every((${v}) => ${v}.${e.name} === ${JSON.stringify(initSym)} || s.${sf.name})`,
+                    preExpr: smtAnd(rowsPre.map((row) => `(=> (not (= ${row[e.name]} ${smtInt(initIdx)})) ${pre.s[sf.name]})`)),
+                    postExpr: smtAnd(rowsPost.map((row) => `(=> (not (= ${row[e.name]} ${smtInt(initIdx)})) ${post.s[sf.name]})`)),
+                  });
+                  pushCand({
+                    label: `${prefix}.${name}.every((${v}) => ${v}.${e.name} === ${JSON.stringify(initSym)} || !s.${sf.name})`,
+                    preExpr: smtAnd(rowsPre.map((row) => `(=> (not (= ${row[e.name]} ${smtInt(initIdx)})) (not ${pre.s[sf.name]}))`)),
+                    postExpr: smtAnd(rowsPost.map((row) => `(=> (not (= ${row[e.name]} ${smtInt(initIdx)})) (not ${post.s[sf.name]}))`)),
+                  });
+                  famCount += 2;
+                }
+              }
+            }
             for (const sym of (e.enumValues ?? []).slice(0, 6)) {
               const eIdx = enc.symbolIndex.get(sym);
               if (eIdx === undefined) continue;
@@ -1165,6 +1236,62 @@ async function verifySingleFlow(
         };
         for (const r of flow.records) emitFullQuantified("records", r.name, r.fields, pre.records[r.name], post.records[r.name], writtenRec.get(r.name));
         for (const g of flow.actors) emitFullQuantified("actors", g.name, g.fields, pre.actors[g.name], post.actors[g.name], writtenActor.get(g.name));
+        // Full-grammar actor-to-record FK dereference: actors.G.every((a) => a.e !== symA || records.R[a.fk].eB === symB)
+        if (flow.actors.length > 0 && flow.records.length > 0) {
+          let actorFkFull = 0;
+          const fkLookupAF = (fkVar: string, rowsB: Array<Record<string, string>>, fName: string): string => {
+            let expr = rowsB[rowsB.length - 1][fName];
+            for (let idx = rowsB.length - 2; idx >= 0; idx--) {
+              expr = `(ite (= ${fkVar} ${idx}) ${rowsB[idx][fName]} ${expr})`;
+            }
+            return expr;
+          };
+          for (const gA of flow.actors) {
+            const rowsPreA = pre.actors[gA.name];
+            const rowsPostA = post.actors[gA.name];
+            const aWritten = writtenActor.get(gA.name) ?? new Set<string>();
+            const aEnums = gA.fields.filter((f) => f.kind === "enum" && aWritten.has(f.name)).slice(0, 2);
+            const aFks = gA.fields.filter((f) => f.kind === "int").slice(0, 2);
+            for (const rB of flow.records) {
+              const rowsPreB = pre.records[rB.name];
+              const rowsPostB = post.records[rB.name];
+              const bWritten = writtenRec.get(rB.name) ?? new Set<string>();
+              const bEnums = rB.fields.filter((f) => f.kind === "enum" && bWritten.has(f.name)).slice(0, 2);
+              const bBools = rB.fields.filter((f) => f.kind === "bool" && bWritten.has(f.name)).slice(0, 2);
+              for (const fk of aFks) {
+                for (const eA of aEnums) {
+                  const initSymA = typeof eA.initialLiteral === "string" ? eA.initialLiteral : undefined;
+                  for (const symA of (eA.enumValues ?? []).slice(0, 5)) {
+                    if (symA === initSymA) continue;
+                    const eAIdx = enc.symbolIndex.get(symA);
+                    if (eAIdx === undefined) continue;
+                    for (const eB of bEnums) {
+                      for (const symB of (eB.enumValues ?? []).slice(0, 5)) {
+                        const sBIdx = enc.symbolIndex.get(symB);
+                        if (sBIdx === undefined || actorFkFull >= 40) continue;
+                        pushCand({
+                          label: `actors.${gA.name}.every((a) => a.${eA.name} !== ${JSON.stringify(symA)} || records.${rB.name}[a.${fk.name}].${eB.name} === ${JSON.stringify(symB)})`,
+                          preExpr: smtAnd(rowsPreA.map((rw) => `(=> (= ${rw[eA.name]} ${smtInt(eAIdx)}) (= ${fkLookupAF(rw[fk.name], rowsPreB, eB.name)} ${smtInt(sBIdx)}))`)),
+                          postExpr: smtAnd(rowsPostA.map((rw) => `(=> (= ${rw[eA.name]} ${smtInt(eAIdx)}) (= ${fkLookupAF(rw[fk.name], rowsPostB, eB.name)} ${smtInt(sBIdx)}))`)),
+                        });
+                        actorFkFull++;
+                      }
+                    }
+                    for (const bB of bBools) {
+                      if (actorFkFull >= 40) break;
+                      pushCand({
+                        label: `actors.${gA.name}.every((a) => a.${eA.name} !== ${JSON.stringify(symA)} || records.${rB.name}[a.${fk.name}].${bB.name})`,
+                        preExpr: smtAnd(rowsPreA.map((rw) => `(=> (= ${rw[eA.name]} ${smtInt(eAIdx)}) ${fkLookupAF(rw[fk.name], rowsPreB, bB.name)})`)),
+                        postExpr: smtAnd(rowsPostA.map((rw) => `(=> (= ${rw[eA.name]} ${smtInt(eAIdx)}) ${fkLookupAF(rw[fk.name], rowsPostB, bB.name)})`)),
+                      });
+                      actorFkFull++;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
 
         // Cross-table & self-referential foreign-key quantified templates
         const fkLookup = (idxVar: string, bRows: Record<string, string>[], bField: string): string => {
@@ -1522,6 +1649,64 @@ async function verifySingleFlow(
           }
           for (const e of qEnums) {
             if (!writtenSet.has(e.name)) continue;
+            // Per-row enum-to-counter-zero: r.e === sym || r.x === 0 and r.e !== sym || r.x === 0
+            for (const x of qInts) {
+              if (!writtenSet.has(x.name)) continue;
+              const nonZeroRows = rowsPre.filter((row) => parseSmtInt(witnessVals.get(row[x.name]) ?? "0") !== 0);
+              if (nonZeroRows.length === 0) continue;
+              const nzEnumIdxs = new Set(nonZeroRows.map((row) => parseSmtInt(witnessVals.get(row[e.name]) ?? "-1")));
+              for (const sym of (e.enumValues ?? []).slice(0, 5)) {
+                const sIdx = enc.symbolIndex.get(sym);
+                if (sIdx === undefined || famCount >= 104) continue;
+                if (nzEnumIdxs.has(sIdx)) {
+                  addQ(`${v}.${e.name} !== ${JSON.stringify(sym)} || ${v}.${x.name} === 0`, (row) => `(=> (= ${row[e.name]} ${smtInt(sIdx)}) (= ${row[x.name]} 0))`, (row) => `(=> (= ${row[e.name]} ${smtInt(sIdx)}) (= ${row[x.name]} 0))`);
+                } else {
+                  addQ(`${v}.${e.name} === ${JSON.stringify(sym)} || ${v}.${x.name} === 0`, (row) => `(=> (not (= ${row[e.name]} ${smtInt(sIdx)})) (= ${row[x.name]} 0))`, (row) => `(=> (not (= ${row[e.name]} ${smtInt(sIdx)})) (= ${row[x.name]} 0))`);
+                }
+              }
+            }
+            // Row/actor enum-to-global-index owner & global-bool: e === initVal || s.g === i, e === initVal || s.b
+            const initSym = typeof e.initialLiteral === "string" ? e.initialLiteral : undefined;
+            const initIdx = initSym !== undefined ? enc.symbolIndex.get(initSym) : undefined;
+            if (initSym !== undefined && initIdx !== undefined) {
+              const nonInitRows: number[] = [];
+              rowsPre.forEach((row, i) => {
+                if (parseSmtInt(witnessVals.get(row[e.name]) ?? "-1") !== initIdx) nonInitRows.push(i);
+              });
+              if (nonInitRows.length > 0) {
+                for (const sf of flow.fields) {
+                  if (!writtenState.has(sf.name) || famCount >= 112) continue;
+                  if (sf.kind === "int") {
+                    const sv = parseSmtInt(witnessVals.get(pre.s[sf.name]) ?? "-999");
+                    if (nonInitRows.some((i) => sv !== i)) {
+                      pushCand({
+                        label: `${prefix}.${name}.every((${v}, i) => ${v}.${e.name} === ${JSON.stringify(initSym)} || s.${sf.name} === i)`,
+                        preExpr: smtAnd(rowsPre.map((row, i) => `(=> (not (= ${row[e.name]} ${smtInt(initIdx)})) (= ${pre.s[sf.name]} ${smtInt(i)}))`)),
+                        postExpr: smtAnd(rowsPost.map((row, i) => `(=> (not (= ${row[e.name]} ${smtInt(initIdx)})) (= ${post.s[sf.name]} ${smtInt(i)}))`)),
+                      });
+                      famCount++;
+                    }
+                  } else if (sf.kind === "bool") {
+                    const sbv = witnessVals.get(pre.s[sf.name]);
+                    if (sbv === "false") {
+                      pushCand({
+                        label: `${prefix}.${name}.every((${v}) => ${v}.${e.name} === ${JSON.stringify(initSym)} || s.${sf.name})`,
+                        preExpr: smtAnd(rowsPre.map((row) => `(=> (not (= ${row[e.name]} ${smtInt(initIdx)})) ${pre.s[sf.name]})`)),
+                        postExpr: smtAnd(rowsPost.map((row) => `(=> (not (= ${row[e.name]} ${smtInt(initIdx)})) ${post.s[sf.name]})`)),
+                      });
+                      famCount++;
+                    } else if (sbv === "true") {
+                      pushCand({
+                        label: `${prefix}.${name}.every((${v}) => ${v}.${e.name} === ${JSON.stringify(initSym)} || !s.${sf.name})`,
+                        preExpr: smtAnd(rowsPre.map((row) => `(=> (not (= ${row[e.name]} ${smtInt(initIdx)})) (not ${pre.s[sf.name]}))`)),
+                        postExpr: smtAnd(rowsPost.map((row) => `(=> (not (= ${row[e.name]} ${smtInt(initIdx)})) (not ${post.s[sf.name]}))`)),
+                      });
+                      famCount++;
+                    }
+                  }
+                }
+              }
+            }
             const symCounts = new Map<number, number>();
             for (const row of rowsPre) {
               const eIdx = parseSmtInt(witnessVals.get(row[e.name]) ?? "-1");
@@ -1709,6 +1894,102 @@ async function verifySingleFlow(
                           });
                           fkWitnessCount++;
                         }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Actor-to-record foreign-key dereference: actors.G.every((a) => a.e !== sym || records.R[a.fk].e2 === sym2)
+        if (flow.actors.length > 0 && flow.records.length > 0) {
+          let actorFkCount = 0;
+          const fkLookupA = (fkVar: string, rowsB: Array<Record<string, string>>, fName: string): string => {
+            let expr = rowsB[rowsB.length - 1][fName];
+            for (let idx = rowsB.length - 2; idx >= 0; idx--) {
+              expr = `(ite (= ${fkVar} ${idx}) ${rowsB[idx][fName]} ${expr})`;
+            }
+            return expr;
+          };
+          for (const gA of flow.actors) {
+            const rowsPreA = pre.actors[gA.name];
+            const rowsPostA = post.actors[gA.name];
+            const aWritten = writtenActor.get(gA.name) ?? new Set<string>();
+            const aEnums = gA.fields.filter((f) => f.kind === "enum" && aWritten.has(f.name)).slice(0, 2);
+            const aBools = gA.fields.filter((f) => f.kind === "bool" && aWritten.has(f.name)).slice(0, 2);
+            const aFks = gA.fields.filter((f) => f.kind === "int").slice(0, 2);
+            for (const rB of flow.records) {
+              const rowsPreB = pre.records[rB.name];
+              const rowsPostB = post.records[rB.name];
+              const bWritten = writtenRec.get(rB.name) ?? new Set<string>();
+              const bEnums = rB.fields.filter((f) => f.kind === "enum" && bWritten.has(f.name)).slice(0, 2);
+              const bBools = rB.fields.filter((f) => f.kind === "bool" && bWritten.has(f.name)).slice(0, 2);
+              for (const fk of aFks) {
+                const allInRange = rowsPreA.every((row) => {
+                  const iv = parseSmtInt(witnessVals.get(row[fk.name]) ?? "-1");
+                  return iv >= 0 && iv < rB.count;
+                });
+                if (!allInRange) continue;
+                for (const eA of aEnums) {
+                  for (const row of rowsPreA) {
+                    const eAIdx = parseSmtInt(witnessVals.get(row[eA.name]) ?? "-1");
+                    const symA = eAIdx >= 0 ? enc.symbolTable[eAIdx] : undefined;
+                    const fkVal = parseSmtInt(witnessVals.get(row[fk.name]) ?? "-1");
+                    if (symA === undefined || fkVal < 0 || fkVal >= rB.count) continue;
+                    const targetRow = rowsPreB[fkVal];
+                    for (const eB of bEnums) {
+                      const targetIdx = parseSmtInt(witnessVals.get(targetRow[eB.name]) ?? "-1");
+                      for (const symB of (eB.enumValues ?? []).slice(0, 5)) {
+                        const sBIdx = enc.symbolIndex.get(symB);
+                        if (sBIdx === undefined || sBIdx === targetIdx || actorFkCount >= 32) continue;
+                        pushCand({
+                          label: `actors.${gA.name}.every((a) => a.${eA.name} !== ${JSON.stringify(symA)} || records.${rB.name}[a.${fk.name}].${eB.name} === ${JSON.stringify(symB)})`,
+                          preExpr: smtAnd(rowsPreA.map((rw) => `(=> (= ${rw[eA.name]} ${smtInt(eAIdx)}) (= ${fkLookupA(rw[fk.name], rowsPreB, eB.name)} ${smtInt(sBIdx)}))`)),
+                          postExpr: smtAnd(rowsPostA.map((rw) => `(=> (= ${rw[eA.name]} ${smtInt(eAIdx)}) (= ${fkLookupA(rw[fk.name], rowsPostB, eB.name)} ${smtInt(sBIdx)}))`)),
+                        });
+                        actorFkCount++;
+                      }
+                    }
+                    for (const bB of bBools) {
+                      if (actorFkCount >= 32) break;
+                      const tv = witnessVals.get(targetRow[bB.name]);
+                      if (tv === "false") {
+                        pushCand({
+                          label: `actors.${gA.name}.every((a) => a.${eA.name} !== ${JSON.stringify(symA)} || records.${rB.name}[a.${fk.name}].${bB.name})`,
+                          preExpr: smtAnd(rowsPreA.map((rw) => `(=> (= ${rw[eA.name]} ${smtInt(eAIdx)}) ${fkLookupA(rw[fk.name], rowsPreB, bB.name)})`)),
+                          postExpr: smtAnd(rowsPostA.map((rw) => `(=> (= ${rw[eA.name]} ${smtInt(eAIdx)}) ${fkLookupA(rw[fk.name], rowsPostB, bB.name)})`)),
+                        });
+                        actorFkCount++;
+                      } else if (tv === "true") {
+                        pushCand({
+                          label: `actors.${gA.name}.every((a) => a.${eA.name} !== ${JSON.stringify(symA)} || !records.${rB.name}[a.${fk.name}].${bB.name})`,
+                          preExpr: smtAnd(rowsPreA.map((rw) => `(=> (= ${rw[eA.name]} ${smtInt(eAIdx)}) (not ${fkLookupA(rw[fk.name], rowsPreB, bB.name)}))`)),
+                          postExpr: smtAnd(rowsPostA.map((rw) => `(=> (= ${rw[eA.name]} ${smtInt(eAIdx)}) (not ${fkLookupA(rw[fk.name], rowsPostB, bB.name)}))`)),
+                        });
+                        actorFkCount++;
+                      }
+                    }
+                  }
+                }
+                for (const bA of aBools) {
+                  for (const row of rowsPreA) {
+                    if (witnessVals.get(row[bA.name]) !== "true" || actorFkCount >= 32) continue;
+                    const fkVal = parseSmtInt(witnessVals.get(row[fk.name]) ?? "-1");
+                    if (fkVal < 0 || fkVal >= rB.count) continue;
+                    const targetRow = rowsPreB[fkVal];
+                    for (const eB of bEnums) {
+                      const targetIdx = parseSmtInt(witnessVals.get(targetRow[eB.name]) ?? "-1");
+                      for (const symB of (eB.enumValues ?? []).slice(0, 5)) {
+                        const sBIdx = enc.symbolIndex.get(symB);
+                        if (sBIdx === undefined || sBIdx === targetIdx || actorFkCount >= 32) continue;
+                        pushCand({
+                          label: `actors.${gA.name}.every((a) => !a.${bA.name} || records.${rB.name}[a.${fk.name}].${eB.name} === ${JSON.stringify(symB)})`,
+                          preExpr: smtAnd(rowsPreA.map((rw) => `(=> ${rw[bA.name]} (= ${fkLookupA(rw[fk.name], rowsPreB, eB.name)} ${smtInt(sBIdx)}))`)),
+                          postExpr: smtAnd(rowsPostA.map((rw) => `(=> ${rw[bA.name]} (= ${fkLookupA(rw[fk.name], rowsPostB, eB.name)} ${smtInt(sBIdx)}))`)),
+                        });
+                        actorFkCount++;
                       }
                     }
                   }
@@ -2078,9 +2359,10 @@ async function verifySingleFlow(
       }));
       let houdiniConverged = false;
       let rounds = 0;
+      const houdiniBudgetMs = backend.kind === "wasm-z3" ? 15000 : 3000;
       const maxRounds = Math.min(active.length + activeUserInvs.length + 1, 10);
       for (let round = 0; round < maxRounds && (active.length > 0 || activeUserInvs.length > 0); round++) {
-        if (performance.now() - synthStart > 2500) break;
+        if (performance.now() - synthStart > houdiniBudgetMs) break;
         rounds++;
         const hypPre = smtAnd([
           ...provenPreExprs,
@@ -2464,7 +2746,7 @@ async function verifySingleFlow(
   }));
   if (checkReachability && flow.transitions.length > 0) {
     const activeActionInstances = hasAnyExclude
-      ? enc.actionInstances.filter((inst) => !excludes.whole.has(inst.t.name) && !excludes.argFilters.has(inst.t.name))
+      ? enc.actionInstances.filter((inst) => !excludes.whole.has(inst.t.name) && !excludes.argFilters.has(inst.t.name) && !excludes.stateFilters.has(inst.t.name))
       : enc.actionInstances;
     const fast = findFastReachableTransitions(flow, activeActionInstances, maxDepth, 128, assume);
     const unreached: number[] = [];

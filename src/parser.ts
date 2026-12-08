@@ -239,22 +239,72 @@ function parseUpdateBody(
   );
 }
 
-function parseFnBlockBody(body: ts.ConciseBody, sf: ts.SourceFile, label: string): ParsedFnBody {
-  if (!ts.isBlock(body)) return { locals: [], returnExpr: unwrap(body) };
-  const locals: LocalBinding[] = [];
-  for (const stmt of body.statements) {
+function parseStatementsToExpr(
+  stmts: readonly ts.Statement[],
+  startIdx: number,
+  locals: LocalBinding[],
+  allowLocals: boolean,
+  sf: ts.SourceFile,
+  label: string,
+): ts.Expression {
+  const parseBranch = (branch: ts.Statement): ts.Expression => {
+    if (ts.isBlock(branch)) {
+      return parseStatementsToExpr(branch.statements, 0, locals, false, sf, label);
+    }
+    if (ts.isReturnStatement(branch) && branch.expression) {
+      return unwrap(branch.expression);
+    }
+    if (ts.isIfStatement(branch)) {
+      return parseStatementsToExpr([branch], 0, locals, false, sf, label);
+    }
+    throw new Error(`Unsupported statement in proof block: ${branch.getText(sf)}`);
+  };
+
+  for (let i = startIdx; i < stmts.length; i++) {
+    const stmt = stmts[i];
     if (ts.isVariableStatement(stmt)) {
+      if (!allowLocals) {
+        throw new Error(`Unsupported local declaration inside conditional branch: ${stmt.getText(sf)}`);
+      }
       for (const d of stmt.declarationList.declarations) {
         if (!ts.isIdentifier(d.name) || !d.initializer) throw new Error(`Unsupported local: ${d.getText(sf)}`);
+        if (locals.some((l) => l.name === d.name.getText(sf))) {
+          throw new Error(`Duplicate local binding "${d.name.text}" in proof block: ${label}`);
+        }
         locals.push({ name: d.name.text, init: unwrap(d.initializer) });
       }
     } else if (ts.isReturnStatement(stmt) && stmt.expression) {
-      return { locals, returnExpr: unwrap(stmt.expression) };
+      return unwrap(stmt.expression);
+    } else if (ts.isIfStatement(stmt)) {
+      const thenExpr = parseBranch(stmt.thenStatement);
+      let elseExpr: ts.Expression;
+      if (stmt.elseStatement) {
+        if (i + 1 < stmts.length) {
+          throw new Error(`Unreachable statement after if/else return in proof block: ${stmts[i + 1].getText(sf)}`);
+        }
+        elseExpr = parseBranch(stmt.elseStatement);
+      } else {
+        elseExpr = parseStatementsToExpr(stmts, i + 1, locals, allowLocals, sf, label);
+      }
+      return ts.factory.createConditionalExpression(
+        unwrap(stmt.expression),
+        ts.factory.createToken(ts.SyntaxKind.QuestionToken),
+        thenExpr,
+        ts.factory.createToken(ts.SyntaxKind.ColonToken),
+        elseExpr,
+      );
     } else {
       throw new Error(`Unsupported statement in proof block: ${stmt.getText(sf)}`);
     }
   }
   throw new Error(`Missing return in proof block: ${label}`);
+}
+
+function parseFnBlockBody(body: ts.ConciseBody, sf: ts.SourceFile, label: string): ParsedFnBody {
+  if (!ts.isBlock(body)) return { locals: [], returnExpr: unwrap(body) };
+  const locals: LocalBinding[] = [];
+  const returnExpr = parseStatementsToExpr(body.statements, 0, locals, true, sf, label);
+  return { locals, returnExpr };
 }
 
 function parseFnBody(fn: ts.ArrowFunction, sf: ts.SourceFile): ParsedFnBody {
@@ -421,11 +471,26 @@ function inferExprKind(
   return { kind: "int" };
 }
 
+function parseStringEnumList(arr: ts.ArrayLiteralExpression, label: string): string[] {
+  const vals: string[] = [];
+  for (const el of arr.elements) {
+    const lit = parseLit(el);
+    if (typeof lit !== "string") {
+      throw new Error(
+        `Enum values in ${label} must be string literals, got ${typeof lit} (${JSON.stringify(lit)}). For integer values, use { type: "int", min, max } (or string labels).`,
+      );
+    }
+    vals.push(lit);
+  }
+  const uniq = Array.from(new Set(vals));
+  if (uniq.length === 0) throw new Error(`Enum ${label} must have at least one value`);
+  return uniq;
+}
+
 function parseArgSpec(aName: string, expr: ts.Expression): ArgFieldSpec {
   const u = unwrap(expr);
   if (ts.isArrayLiteralExpression(u)) {
-    const vals = Array.from(new Set(u.elements.map((el) => String(parseLit(el)))));
-    if (vals.length === 0) throw new Error(`Enum arg "${aName}" must have at least one value`);
+    const vals = parseStringEnumList(u, `args.${aName}`);
     return { name: aName, kind: "enum", enumValues: vals };
   }
   if (ts.isObjectLiteralExpression(u)) {
@@ -433,8 +498,7 @@ function parseArgSpec(aName: string, expr: ts.Expression): ArgFieldSpec {
     const kind = sp.has("type") ? String(parseLit(sp.get("type")!)) : sp.has("enum") ? "enum" : "int";
     if (kind === "bool") return { name: aName, kind: "bool" };
     if (kind === "enum") {
-      const vals = Array.from(new Set(asArr(sp.get("enum"), `args.${aName}.enum`).elements.map((el) => String(parseLit(el)))));
-      if (vals.length === 0) throw new Error(`Enum arg "${aName}" must have at least one value`);
+      const vals = parseStringEnumList(asArr(sp.get("enum"), `args.${aName}.enum`), `args.${aName}.enum`);
       return { name: aName, kind: "enum", enumValues: vals };
     }
     if (kind === "index") {
@@ -630,9 +694,16 @@ export function parseFlowsFromSource(sourceText: string, filePath: string): Pars
   }
   const flows: ParsedFlow[] = [];
   const visit = (node: ts.Node) => {
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "defineFlow" && node.arguments[0]) {
-      const arg = unwrap(node.arguments[0]);
-      if (ts.isObjectLiteralExpression(arg)) {
+    if (ts.isCallExpression(node)) {
+      const callee = unwrap(node.expression);
+      if (ts.isIdentifier(callee) && callee.text === "defineFlow") {
+        if (node.arguments.length !== 1 || !ts.isObjectLiteralExpression(unwrap(node.arguments[0]))) {
+          const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+          throw new Error(
+            `${filePath}:${pos.line + 1}:${pos.character + 1}: defineFlow(...) expects a single config object literal: defineFlow({ name, states, initial, invariants, transitions, ... }).`,
+          );
+        }
+        const arg = unwrap(node.arguments[0]) as ts.ObjectLiteralExpression;
         const exportName =
           ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)
             ? node.parent.name.text
@@ -684,7 +755,7 @@ function parseFlowObj(
   const enums: Record<string, string[]> = { ...typeAliases };
   if (props.has("enums")) {
     for (const [eName, eExpr] of objProps(asObj(props.get("enums"), "enums"), "enums")) {
-      enums[eName] = Array.from(new Set(asArr(eExpr, `enums.${eName}`).elements.map((el) => String(parseLit(el)))));
+      enums[eName] = parseStringEnumList(asArr(eExpr, `enums.${eName}`), `enums.${eName}`);
     }
   }
 
@@ -693,7 +764,7 @@ function parseFlowObj(
     for (const [pName, specExpr] of objProps(asObj(props.get("params"), "params"))) {
       const sp = objProps(asObj(specExpr, `params.${pName}`));
       if (sp.has("enum")) {
-        const vals = Array.from(new Set(asArr(sp.get("enum"), `params.${pName}.enum`).elements.map((el) => String(parseLit(el)))));
+        const vals = parseStringEnumList(asArr(sp.get("enum"), `params.${pName}.enum`), `params.${pName}.enum`);
         params.push({ name: pName, kind: "enum", enumValues: vals });
       } else {
         params.push({
