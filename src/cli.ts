@@ -30,6 +30,13 @@ const fmtSnap = (snap: DecodedSnapshot, prev?: DecodedSnapshot, multiline = fals
     : snap.s;
   const parts: string[] = [];
   if (!prev || Object.keys(sObj).length > 0) parts.push(fmtObj(sObj));
+  const fmtTable = (name: string, rows: string[]) => {
+    const flatTbl = `${name}=[${rows.join(", ")}]`;
+    if (multiline && rows.length > 1 && flatTbl.length > 110) {
+      return `${name}=[\n          ${rows.join(",\n          ")}\n        ]`;
+    }
+    return flatTbl;
+  };
   if (snap.actors) {
     const groups = Object.entries(snap.actors)
       .map(([g, l]) => {
@@ -37,10 +44,10 @@ const fmtSnap = (snap: DecodedSnapshot, prev?: DecodedSnapshot, multiline = fals
         const rows = l
           .map((a, i) => (!prevL || !prevL[i] || !rowEq(a, prevL[i]) ? `#${i}:${fmtObj(a)}` : null))
           .filter((x): x is string => x !== null);
-        return rows.length > 0 ? `${g}=[${rows.join(", ")}]` : null;
+        return rows.length > 0 ? fmtTable(g, rows) : null;
       })
       .filter((x): x is string => x !== null);
-    if (groups.length > 0) parts.push(`${c.d}${groups.join(" ")}${c.r}`);
+    if (groups.length > 0) parts.push(`${c.d}${groups.join(multiline ? "\n        " : " ")}${c.r}`);
   }
   if (snap.records) {
     const tables = Object.entries(snap.records)
@@ -49,14 +56,14 @@ const fmtSnap = (snap: DecodedSnapshot, prev?: DecodedSnapshot, multiline = fals
         const rows = l
           .map((row, i) => (!prevL || !prevL[i] || !rowEq(row, prevL[i]) ? `[${i}]:${fmtObj(row)}` : null))
           .filter((x): x is string => x !== null);
-        return rows.length > 0 ? `${r}=[${rows.join(", ")}]` : null;
+        return rows.length > 0 ? fmtTable(r, rows) : null;
       })
       .filter((x): x is string => x !== null);
-    if (tables.length > 0) parts.push(`${c.d}${tables.join(" ")}${c.r}`);
+    if (tables.length > 0) parts.push(`${c.d}${tables.join(multiline ? "\n        " : " ")}${c.r}`);
   }
   if (parts.length === 0) return `${c.d}(unchanged)${c.r}`;
   const flat = parts.join(" ");
-  if (multiline && parts.length > 1 && flat.length > 110) {
+  if (multiline && parts.length > 1 && (flat.length > 110 || flat.includes("\n"))) {
     return `${parts[0]}\n        ${parts.slice(1).join("\n        ")}`;
   }
   return flat;

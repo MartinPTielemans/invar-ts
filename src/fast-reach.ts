@@ -25,6 +25,7 @@ interface EvalEnv {
   currentRecord?: Record<string, Val>;
   currentRecordIndex?: number;
   actorLocals?: Record<string, Record<string, Val>>;
+  collectionLocals?: Record<string, Record<string, Val>[]>;
   scalarLocals?: Record<string, Val>;
   consts?: Record<string, Val>;
   helpers?: ParsedFlow["helpers"];
@@ -51,13 +52,16 @@ function parseCallbackBody(cb: ts.ArrowFunction): { locals: LocalBinding[]; retu
 
 function resolveCollection(target: ts.Expression, env: EvalEnv): Record<string, Val>[] {
   const t = unwrap(target);
-  if (ts.isIdentifier(t) && env.bindings.others === t.text) return env.actors[env.actorGroup!].filter((_, i) => i !== env.actorIndex);
+  if (ts.isIdentifier(t)) {
+    if (env.collectionLocals?.[t.text]) return env.collectionLocals[t.text];
+    if (env.bindings.others === t.text) return env.actors[env.actorGroup!].filter((_, i) => i !== env.actorIndex);
+  }
   if (ts.isPropertyAccessExpression(t) && ts.isIdentifier(unwrap(t.expression))) {
     const root = (unwrap(t.expression) as ts.Identifier).text;
     if (root === env.bindings.actors) return env.actors[t.name.text];
     if (root === env.bindings.records) return env.records[t.name.text];
   }
-  throw new Error(`Unsupported collection: ${target.getText()}`);
+  throw new Error(`Unsupported collection: ${nodeText(target)}`);
 }
 
 function evalExpr(expr: ts.Expression, env: EvalEnv): any {
@@ -86,12 +90,48 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
     const fnName = (unwrap(e.expression) as ts.Identifier).text;
     const helper = env.helpers?.[fnName];
     if (helper) {
+      const callBindings: CtxBindings = {};
       const callScalars: Record<string, Val> = {};
+      const callActorLocals: Record<string, Record<string, Val>> = {};
+      const callCollections: Record<string, Record<string, Val>[]> = {};
       for (let i = 0; i < helper.params.length; i++) {
-        callScalars[helper.params[i]] = evalExpr(e.arguments[i], env);
+        const pName = helper.params[i];
+        const argExpr = unwrap(e.arguments[i]);
+        let coll: Record<string, Val>[] | undefined;
+        try { coll = resolveCollection(argExpr, env); } catch { coll = undefined; }
+        if (coll) {
+          callCollections[pName] = coll;
+          continue;
+        }
+        if (ts.isElementAccessExpression(argExpr)) {
+          let list: Record<string, Val>[] | undefined;
+          try { list = resolveCollection(argExpr.expression, env); } catch { list = undefined; }
+          if (list) {
+            const idx = Number(evalExpr(argExpr.argumentExpression, env));
+            if (list[idx]) {
+              callActorLocals[pName] = list[idx];
+              continue;
+            }
+          }
+        }
+        if (ts.isIdentifier(argExpr)) {
+          if (argExpr.text === env.bindings.records) { callBindings.records = pName; continue; }
+          if (argExpr.text === env.bindings.actors) { callBindings.actors = pName; continue; }
+          if (argExpr.text === env.bindings.s) { callActorLocals[pName] = env.s; continue; }
+          if (argExpr.text === env.bindings.p) { callActorLocals[pName] = env.p; continue; }
+          if (argExpr.text === env.bindings.d) { callActorLocals[pName] = env.d; continue; }
+          if (argExpr.text === env.bindings.args && env.args) { callActorLocals[pName] = env.args; continue; }
+          if (argExpr.text === env.bindings.record && env.currentRecord) { callActorLocals[pName] = env.currentRecord; continue; }
+          if (argExpr.text === env.bindings.actor && env.actorGroup !== undefined && env.actorIndex !== undefined) {
+            callActorLocals[pName] = env.actors[env.actorGroup][env.actorIndex];
+            continue;
+          }
+          if (env.actorLocals?.[argExpr.text]) { callActorLocals[pName] = env.actorLocals[argExpr.text]; continue; }
+        }
+        callScalars[pName] = evalExpr(argExpr, env);
       }
       const hEnv = withLocals(helper.fnBody.locals, {
-        bindings: {},
+        bindings: callBindings,
         s: env.s,
         p: env.p,
         d: env.d,
@@ -99,6 +139,8 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
         records: env.records,
         consts: env.consts,
         helpers: env.helpers,
+        actorLocals: callActorLocals,
+        collectionLocals: callCollections,
         scalarLocals: callScalars,
       });
       return evalExpr(helper.fnBody.returnExpr, hEnv);

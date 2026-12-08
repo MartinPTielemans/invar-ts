@@ -336,6 +336,7 @@ export function createSmtEncoder(flow: ParsedFlow) {
           throw new Error(`Helper "${fnName}" expects ${helper.params.length} args, got ${e.arguments.length}`);
         }
         const pairs: Array<[string, string]> = [];
+        const callBindings: CtxBindings = {};
         const callScalars: Record<string, string> = {};
         const callCollections: Record<string, Record<string, string>[]> = {};
         const callActorLocals: Record<string, Record<string, string>> = {};
@@ -365,6 +366,14 @@ export function createSmtEncoder(flow: ParsedFlow) {
             }
           }
           if (ts.isIdentifier(argExpr)) {
+            if (argExpr.text === env.bindings.records) {
+              callBindings.records = pName;
+              continue;
+            }
+            if (argExpr.text === env.bindings.actors) {
+              callBindings.actors = pName;
+              continue;
+            }
             if (argExpr.text === env.bindings.s) {
               callActorLocals[pName] = env.snap.s;
               continue;
@@ -403,7 +412,7 @@ export function createSmtEncoder(flow: ParsedFlow) {
           callScalars[pName] = sym;
         }
         const helperEnv: SmtEnv = {
-          bindings: {},
+          bindings: callBindings,
           snap: env.snap,
           pNames: env.pNames,
           actorLocals: callActorLocals,

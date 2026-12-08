@@ -1,5 +1,5 @@
 export type PrimitiveValue = string | number | boolean;
-export type FlowStateBase<S extends string> = { status: S; [key: string]: PrimitiveValue };
+export type FlowStateBase<S extends string> = { status?: S; [key: string]: PrimitiveValue | undefined };
 export interface ParamSpec {
   type?: "int" | "bool" | "enum";
   min?: number;
@@ -278,7 +278,10 @@ export function defineFlow<
     if (config.paramConstraints && !config.paramConstraints(p)) {
       throw new Error(`[${config.name}] Params violate paramConstraints`);
     }
-    const s = typeof config.initial === "function" ? { ...(config.initial as (p: ResolvedParams<P>) => State)(p) } : { ...config.initial };
+    const rawS = typeof config.initial === "function" ? { ...(config.initial as (p: ResolvedParams<P>) => State)(p) } : { ...config.initial };
+    const s = (rawS.status === undefined && config.states.length === 1
+      ? { status: config.states[0], ...rawS }
+      : rawS) as State;
     const actors = Object.fromEntries(
       Object.entries(config.actors ?? {}).map(([k, def]) => [k, Array.from({ length: def.count }, () => ({ ...def.initial }))]),
     );
@@ -380,8 +383,11 @@ export function defineFlow<
     return out;
   }
 
-  const fromMatches = (from: S | readonly S[], status: S): boolean =>
-    typeof from === "string" ? from === status : from.includes(status);
+  const fromMatches = (from: S | readonly S[], status: S | undefined): boolean => {
+    const resolved = status ?? (config.states.length === 1 ? config.states[0] : undefined);
+    if (resolved === undefined) return false;
+    return typeof from === "string" ? from === resolved : from.includes(resolved);
+  };
 
   function applyRaw<K extends keyof Transitions>(inst: FlowInstanceState<State, P, A, R>, action: K, opts?: { args?: any; actorIndex?: number }) {
     const t = transitions[action];

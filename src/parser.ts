@@ -1022,11 +1022,14 @@ function parseFlowObj(
   }
   const statusField = fields.find((f) => f.name === "status");
   if (!statusField) {
-    throw new Error(
-      `Missing "status" field in [${name}].initial (expected one of: ${states.map((st) => JSON.stringify(st)).join(", ")}).`,
-    );
-  }
-  if (typeof statusField.initialLiteral === "string" && !stateSet.has(statusField.initialLiteral)) {
+    if (states.length === 1) {
+      fields.unshift({ name: "status", kind: "state", initialLiteral: states[0] });
+    } else {
+      throw new Error(
+        `Missing "status" field in [${name}].initial (expected one of: ${states.map((st) => JSON.stringify(st)).join(", ")}).`,
+      );
+    }
+  } else if (typeof statusField.initialLiteral === "string" && !stateSet.has(statusField.initialLiteral)) {
     throw new Error(
       `Invalid [${name}].initial.status ${JSON.stringify(statusField.initialLiteral)} (expected one of: ${states.map((st) => JSON.stringify(st)).join(", ")}).`,
     );

@@ -2156,12 +2156,12 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
   });
 
   test("v0.5.20: fail-fast status/state validation, single-string from, branch-scoped const, & record-vs-global Houdini synthesis", async () => {
-    // 1. Fail loudly when initial omits status or uses an undeclared state in initial/from/to
+    // 1. Fail loudly when multi-state initial omits status or uses an undeclared state in initial/from/to
     const missingStatusSrc = `
       import { defineFlow } from "invar-ts";
       export const BadMissingStatus = defineFlow({
         name: "BadMissingStatus",
-        states: ["ready"] as const,
+        states: ["ready", "done"] as const,
         initial: () => ({ x: 0 }) as any,
         invariants: { ok: ({ s }) => s.x >= 0 },
         transitions: { noop: { from: ["ready"], apply: ({ s }) => s } },
@@ -2311,5 +2311,63 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       repET.results[1].autoLemmas?.some((l) => l.includes("!s.totp") && l.includes("!r.alive") && l.includes("r.passedTotp")),
       `expected 3-literal global-bool + record-bool auto-lemma, got ${JSON.stringify(repET.results[1].autoLemmas)}`,
     );
+  });
+
+  test("v0.5.21: 1-state status auto-defaulting (Z3 + JS runtime) & whole-records/actors pure helper arguments", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "invar-v0521-"));
+    try {
+      const flowFile = path.join(tmpDir, "whole-records-helper.flow.ts");
+      const src = `
+        import { defineFlow } from "invar-ts";
+        const canGrant = (
+          recs: { roles: readonly { admin: boolean }[]; teams: readonly { roleId: number }[] },
+          acts: { req: readonly { authed: boolean }[] },
+          teamId: number,
+        ) => acts.req.some((a) => a.authed) && recs.roles[recs.teams[teamId].roleId].admin;
+
+        export const WholeRecordsHelperFlow = defineFlow({
+          name: "WholeRecordsHelperFlow",
+          states: ["active"] as const,
+          params: { fixEnabled: { type: "bool" } },
+          actors: { req: { count: 1, initial: { authed: true } } },
+          records: {
+            roles: { count: 2, initial: (i) => ({ admin: i === 0 }) },
+            teams: { count: 2, initial: (i) => ({ roleId: i }) },
+          },
+          // status intentionally omitted on 1-state flow!
+          initial: () => ({ escalated: false }),
+          invariants: {
+            noEscalation: ({ s }) => !s.escalated,
+          },
+          transitions: (t) => ({
+            grant: t.on({
+              from: "active",
+              args: { tid: { type: "index", record: "teams" } },
+              guard: ({ p, records, actors, args }) => !p.fixEnabled || canGrant(records, actors, args.tid),
+              apply: ({ s, records, actors, args }) => ({
+                ...s,
+                escalated: s.escalated || !canGrant(records, actors, args.tid),
+              }),
+            }),
+          }),
+        });
+      `;
+      fs.writeFileSync(flowFile, src, "utf8");
+      const [repBug] = await verifyFlowFiles([flowFile], {
+        replay: true,
+        assume: { fixEnabled: false },
+      });
+      assert.equal(repBug.results[0].status, "violated");
+      assert.equal(repBug.results[0].replay?.status, "confirmed");
+
+      const [repFix] = await verifyFlowFiles([flowFile], {
+        replay: true,
+        assume: { fixEnabled: true },
+      });
+      assert.equal(repFix.results[0].status, "proven");
+      assert.ok(repFix.reachability.every((r) => r.reachable), "expected grant to remain reachable");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
