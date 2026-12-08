@@ -523,4 +523,77 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
     assert.equal(codeRep.results[0].status, "proven");
     assert.equal(codeRep.results[0].proofMethod, "houdini-synthesis");
   });
+
+  test("v0.5.4: bool ternary record init (i === 0 ? p.a : p.b), block-bodied quantifier callbacks, and !b1 || !b2 synthesis", async () => {
+    const boolTernarySrc = `
+      import { defineFlow } from "invar-ts";
+      export const BoolTernaryInitFlow = defineFlow({
+        name: "BoolTernaryInitFlow",
+        states: ["active"] as const,
+        params: {
+          a: { type: "bool" },
+          b: { type: "bool" },
+        },
+        records: {
+          slots: {
+            count: 2,
+            initial: (i, p) => ({ enabled: i === 0 ? p.a : p.b, touched: false }),
+          },
+        },
+        initial: () => ({ status: "active" as const, ops: 0 }),
+        invariants: {
+          onlyEnabledTouched: ({ records }) =>
+            records.slots.every((row) => {
+              const ok = !row.touched || row.enabled;
+              return ok;
+            }),
+        },
+        transitions: (t) => ({
+          touch: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "slots" } },
+            guard: ({ records, args }) => records.slots[args.id].enabled,
+            apply: ({ s }) => ({ ...s, ops: s.ops + 1 }),
+            applyRecords: {
+              slots: {
+                at: ({ args }) => args.id,
+                update: ({ record }) => ({ ...record, touched: true }),
+              },
+            },
+          }),
+        }),
+      });
+    `;
+    const [rep] = await verifyFlowSource(boolTernarySrc, "bool-ternary-init.flow.ts", { replay: false });
+    assert.equal(rep.results[0].status, "proven");
+    assert.ok(rep.reachability.every((r) => r.reachable));
+
+    // !b1 || !b2 Houdini synthesis
+    const mutualExclSrc = `
+      import { defineFlow } from "invar-ts";
+      export const RemovedCodeFlow = defineFlow({
+        name: "RemovedCodeFlow",
+        states: ["active"] as const,
+        initial: () => ({ status: "active" as const, removed: false, codeKnown: true, rejoined: false }),
+        invariants: {
+          removedNeverRejoins: ({ s }) => !s.rejoined,
+        },
+        transitions: (t) => ({
+          removeAndRotate: t.on({
+            from: ["active"],
+            guard: ({ s }) => !s.removed,
+            apply: ({ s }) => ({ ...s, removed: true, codeKnown: false }),
+          }),
+          rejoinWithCode: t.on({
+            from: ["active"],
+            guard: ({ s }) => s.removed && s.codeKnown,
+            apply: ({ s }) => ({ ...s, rejoined: true }),
+          }),
+        }),
+      });
+    `;
+    const [mRep] = await verifyFlowSource(mutualExclSrc, "removed-code.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(mRep.results[0].status, "proven");
+    assert.equal(mRep.results[0].proofMethod, "houdini-synthesis");
+  });
 });

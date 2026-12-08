@@ -529,12 +529,28 @@ async function verifySingleFlow(
     ): Promise<{ proven: boolean; lemmas: string[]; activePreExprs: Array<{ label: string; preExpr: string }>; suggestions: string[] }> => {
       if (!beforeVals) return { proven: false, lemmas: [], activePreExprs: [], suggestions: [] };
 
-      type ScalarEntry = { label: string; kind: "int" | "bool" | "enum"; preVar: string; postVar: string; rawVal: string | undefined; initEnumVal?: string };
+      const writtenState = new Set<string>(flow.transitions.flatMap((t) => Object.keys(t.apply.updates)));
+      const writtenActor = new Map<string, Set<string>>();
+      const writtenRec = new Map<string, Set<string>>();
+      for (const t of flow.transitions) {
+        if (t.actorGroup && t.applyActor) {
+          if (!writtenActor.has(t.actorGroup)) writtenActor.set(t.actorGroup, new Set());
+          for (const k of Object.keys(t.applyActor.updates)) writtenActor.get(t.actorGroup)!.add(k);
+        }
+        for (const [rName, rSpec] of Object.entries(t.applyRecords ?? {})) {
+          if (!writtenRec.has(rName)) writtenRec.set(rName, new Set());
+          for (const k of Object.keys(rSpec.update.updates)) writtenRec.get(rName)!.add(k);
+        }
+      }
+
+      type ScalarEntry = { label: string; owner: string; kind: "int" | "bool" | "enum"; preVar: string; postVar: string; rawVal: string | undefined; initEnumVal?: string };
       const scalars: ScalarEntry[] = [];
       for (const f of flow.fields) {
+        if (!writtenState.has(f.name)) continue;
         if (f.kind === "int" || f.kind === "bool" || f.kind === "enum" || (f.kind === "state" && flow.states.length > 1)) {
           scalars.push({
             label: `s.${f.name}`,
+            owner: "s",
             kind: f.kind === "state" ? "enum" : f.kind,
             preVar: pre.s[f.name],
             postVar: post.s[f.name],
@@ -544,12 +560,16 @@ async function verifySingleFlow(
         }
       }
       for (const g of flow.actors) {
+        const wa = writtenActor.get(g.name);
+        if (!wa) continue;
         for (let i = 0; i < g.count; i++) {
           for (const f of g.fields) {
+            if (!wa.has(f.name)) continue;
             if (f.kind === "int" || f.kind === "bool" || f.kind === "enum") {
               const preVar = pre.actors[g.name][i][f.name];
               scalars.push({
                 label: `actors.${g.name}[${i}].${f.name}`,
+                owner: `a:${g.name}:${i}`,
                 kind: f.kind,
                 preVar,
                 postVar: post.actors[g.name][i][f.name],
@@ -561,12 +581,16 @@ async function verifySingleFlow(
         }
       }
       for (const r of flow.records) {
+        const wr = writtenRec.get(r.name);
+        if (!wr) continue;
         for (let i = 0; i < r.count; i++) {
           for (const f of r.fields) {
+            if (!wr.has(f.name)) continue;
             if (f.kind === "int" || f.kind === "bool" || f.kind === "enum") {
               const preVar = pre.records[r.name][i][f.name];
               scalars.push({
                 label: `records.${r.name}[${i}].${f.name}`,
+                owner: `r:${r.name}:${i}`,
                 kind: f.kind,
                 preVar,
                 postVar: post.records[r.name][i][f.name],
@@ -683,7 +707,7 @@ async function verifySingleFlow(
         }
       }
 
-      // Family 5: Unary booleans (!b, b), boolean implications (!b1 || b2), and bool-implies-zero (b || x === 0, !b || x === 0)
+      // Family 5: Unary booleans (!b, b), boolean implications (!b1 || b2, !b1 || !b2), and bool-implies-zero (b || x === 0, !b || x === 0)
       famCount = 0;
       for (const a of bools) {
         if (a.rawVal === "true") {
@@ -692,10 +716,17 @@ async function verifySingleFlow(
           pushCand({ label: a.label, preExpr: a.preVar, postExpr: a.postVar });
         }
         if (a.rawVal !== "true") continue;
-        for (const b of bools) {
-          if (a === b || b.rawVal !== "false" || famCount >= 20) continue;
-          pushCand({ label: `!${a.label} || ${b.label}`, preExpr: `(=> ${a.preVar} ${b.preVar})`, postExpr: `(=> ${a.postVar} ${b.postVar})` });
-          famCount++;
+        // Same-owner bool pairs first so per-row invariants aren't crowded out
+        const orderedBools = [...bools.filter((b) => b.owner === a.owner), ...bools.filter((b) => b.owner !== a.owner)];
+        for (const b of orderedBools) {
+          if (a === b || famCount >= 28) continue;
+          if (b.rawVal === "false") {
+            pushCand({ label: `!${a.label} || ${b.label}`, preExpr: `(=> ${a.preVar} ${b.preVar})`, postExpr: `(=> ${a.postVar} ${b.postVar})` });
+            famCount++;
+          } else if (b.rawVal === "true" && a.label < b.label) {
+            pushCand({ label: `!${a.label} || !${b.label}`, preExpr: `(=> ${a.preVar} (not ${b.preVar}))`, postExpr: `(=> ${a.postVar} (not ${b.postVar}))` });
+            famCount++;
+          }
         }
       }
       famCount = 0;
@@ -758,7 +789,8 @@ async function verifySingleFlow(
             });
           }
         }
-        for (const fl of bools) {
+        const orderedBoolsForEnum = [...bools.filter((fl) => fl.owner === e.owner), ...bools.filter((fl) => fl.owner !== e.owner)];
+        for (const fl of orderedBoolsForEnum) {
           if (famCount >= 40) break;
           if (fl.rawVal === "true") {
             pushCand({ label: `!${fl.label} || ${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(=> ${fl.preVar} (not ${eqPre}))`, postExpr: `(=> ${fl.postVar} (not ${eqPost}))` });
@@ -921,6 +953,7 @@ async function verifySingleFlow(
     // Outer fixpoint over unresolved invariants: newly proven k-induction / Houdini invariants
     // and converged auto-lemmas are shared with sibling invariants regardless of declaration order.
     const latestSug = new Map<number, string[]>();
+    const elapsedByIdx = new Map<number, number>();
     let pending = [...unresolved];
     const maxOuter = Math.max(3, unresolved.length + 2);
     for (let outer = 0; outer < maxOuter && pending.length > 0; outer++) {
@@ -1012,6 +1045,7 @@ async function verifySingleFlow(
           });
           madeProgress = true;
         } else {
+          elapsedByIdx.set(i, (elapsedByIdx.get(i) ?? 0) + Math.round(performance.now() - t0));
           if (addedSynthLemma) madeProgress = true;
           if (synth.suggestions.length > 0) latestSug.set(i, synth.suggestions);
           nextPending.push(i);
@@ -1028,7 +1062,7 @@ async function verifySingleFlow(
       const suggestions = latestSug.get(i) ?? [];
       const sugTxt = suggestions.length > 0 ? ` Candidate helper(s): ${suggestions.join(", ")}.` : "";
       resultByIdx.set(i, {
-        name: inv.name, source: inv.source, status: "not_inductive", durationMs: 0,
+        name: inv.name, source: inv.source, status: "not_inductive", durationMs: elapsedByIdx.get(i) ?? 0,
         ...(suggestions.length > 0 ? { suggestedLemmas: suggestions } : {}),
         ...(f && inst
           ? {

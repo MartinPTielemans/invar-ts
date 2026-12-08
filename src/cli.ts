@@ -15,7 +15,10 @@ import {
   type FlowVerificationReport,
 } from "./verifier.js";
 
-const c = { r: "\x1b[0m", b: "\x1b[1m", d: "\x1b[2m", g: "\x1b[32m", red: "\x1b[31m", y: "\x1b[33m", cy: "\x1b[36m", m: "\x1b[35m" };
+const useColor = Boolean(process.stdout.isTTY) && !("NO_COLOR" in process.env) && process.env.FORCE_COLOR !== "0";
+const c = useColor
+  ? { r: "\x1b[0m", b: "\x1b[1m", d: "\x1b[2m", g: "\x1b[32m", red: "\x1b[31m", y: "\x1b[33m", cy: "\x1b[36m", m: "\x1b[35m" }
+  : { r: "", b: "", d: "", g: "", red: "", y: "", cy: "", m: "" };
 const fmtObj = (o: Record<string, string | number | boolean>) => `{ ${Object.entries(o).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ")} }`;
 const rowEq = (a: Record<string, string | number | boolean>, b: Record<string, string | number | boolean>) => {
   const keys = Object.keys(a);

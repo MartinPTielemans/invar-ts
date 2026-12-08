@@ -340,7 +340,19 @@ function collectStringLiterals(node: ts.Node, out = new Set<string>()): Set<stri
   return out;
 }
 
-function inferExprKind(expr: ts.Expression, namedEnums: Record<string, string[]>, isStatus = false): { kind: FieldKind; enumValues?: string[] } {
+interface InferKindCtx {
+  paramName?: string;
+  params?: ParamDef[];
+  locals?: LocalBinding[];
+  consts?: Record<string, string | number | boolean>;
+}
+
+function inferExprKind(
+  expr: ts.Expression,
+  namedEnums: Record<string, string[]>,
+  isStatus = false,
+  ctx?: InferKindCtx,
+): { kind: FieldKind; enumValues?: string[] } {
   if (isStatus) return { kind: "state" };
   const explicitEnum = extractExplicitEnumType(expr, namedEnums);
   if (explicitEnum) return { kind: "enum", enumValues: explicitEnum };
@@ -351,9 +363,33 @@ function inferExprKind(expr: ts.Expression, namedEnums: Record<string, string[]>
   if (typeof lit === "string") return { kind: "enum", enumValues: [lit] };
 
   const u = unwrap(expr);
+  if (ts.isIdentifier(u) && ctx) {
+    const locIdx = ctx.locals ? ctx.locals.findIndex((l) => l.name === u.text) : -1;
+    if (locIdx >= 0) {
+      return inferExprKind(ctx.locals![locIdx].init, namedEnums, false, { ...ctx, locals: ctx.locals!.slice(0, locIdx) });
+    }
+    if (ctx.consts && u.text in ctx.consts) {
+      const cv = ctx.consts[u.text];
+      if (typeof cv === "boolean") return { kind: "bool" };
+      if (typeof cv === "string") return { kind: "enum", enumValues: [cv] };
+      return { kind: "int" };
+    }
+  }
+  if (
+    ts.isPropertyAccessExpression(u) &&
+    ctx?.paramName &&
+    ctx.params &&
+    ts.isIdentifier(unwrap(u.expression)) &&
+    (unwrap(u.expression) as ts.Identifier).text === ctx.paramName
+  ) {
+    const pDef = ctx.params.find((p) => p.name === u.name.text);
+    if (pDef?.kind === "enum") return { kind: "enum", enumValues: pDef.enumValues };
+    if (pDef?.kind === "bool") return { kind: "bool" };
+    if (pDef?.kind === "int") return { kind: "int" };
+  }
   if (ts.isConditionalExpression(u)) {
-    const tKind = inferExprKind(u.whenTrue, namedEnums);
-    const fKind = inferExprKind(u.whenFalse, namedEnums);
+    const tKind = inferExprKind(u.whenTrue, namedEnums, false, ctx);
+    const fKind = inferExprKind(u.whenFalse, namedEnums, false, ctx);
     if (tKind.kind === "enum" || fKind.kind === "enum") {
       return {
         kind: "enum",
@@ -695,18 +731,11 @@ function parseFlowObj(
         initObj = asObj(initRaw, `records.${rName}.initial`);
       }
       const rFields: FieldSpec[] = [];
+      const rKindCtx: InferKindCtx = { paramName: initialParamName, params, locals: initialLocals, consts };
       for (const [fName, fExpr] of objProps(initObj)) {
         const lit = tryLit(fExpr);
         const explicit = extractExplicitEnumType(fExpr, enums);
-        let inferred = inferExprKind(fExpr, enums);
-        if (lit === undefined && inferred.kind === "int" && initialParamName) {
-          const u = unwrap(fExpr);
-          if (ts.isPropertyAccessExpression(u) && ts.isIdentifier(unwrap(u.expression)) && (unwrap(u.expression) as ts.Identifier).text === initialParamName) {
-            const pDef = params.find((p) => p.name === u.name.text);
-            if (pDef?.kind === "enum") inferred = { kind: "enum", enumValues: pDef.enumValues };
-            else if (pDef?.kind === "bool") inferred = { kind: "bool" };
-          }
-        }
+        const inferred = inferExprKind(fExpr, enums, false, rKindCtx);
         const spec: FieldSpec = {
           name: fName,
           kind: inferred.kind,
@@ -742,19 +771,12 @@ function parseFlowObj(
     : asObj(initRaw, "initial");
 
   const fields: FieldSpec[] = [];
+  const initParsed = ts.isArrowFunction(initRaw) ? parseFnBody(initRaw, sf) : undefined;
+  const sKindCtx: InferKindCtx = { paramName: initialParamName, params, locals: initParsed?.locals, consts };
   for (const [fName, fExpr] of objProps(initObj)) {
     const lit = tryLit(fExpr);
     const explicit = extractExplicitEnumType(fExpr, enums);
-    let inferred = inferExprKind(fExpr, enums, fName === "status");
-    // If initial is a param reference (e.g. mode: p.mode), inherit param's kind/enumValues
-    if (lit === undefined && inferred.kind === "int") {
-      const u = unwrap(fExpr);
-      if (ts.isPropertyAccessExpression(u) && ts.isIdentifier(unwrap(u.expression)) && (unwrap(u.expression) as ts.Identifier).text === initialParamName) {
-        const pDef = params.find((p) => p.name === u.name.text);
-        if (pDef?.kind === "enum") inferred = { kind: "enum", enumValues: pDef.enumValues };
-        else if (pDef?.kind === "bool") inferred = { kind: "bool" };
-      }
-    }
+    const inferred = inferExprKind(fExpr, enums, fName === "status", sKindCtx);
     const spec: FieldSpec = {
       name: fName,
       kind: inferred.kind,

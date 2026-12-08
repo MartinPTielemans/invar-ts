@@ -43,8 +43,22 @@ const JS_BIN: Partial<Record<ts.SyntaxKind, (l: any, r: any) => any>> = {
   [ts.SyntaxKind.ExclamationEqualsToken]: (l, r) => l !== r,
 };
 
-function arrowBody(cb: ts.ArrowFunction): ts.Expression {
-  return ts.isBlock(cb.body) ? unwrap(cb.body.statements.find(ts.isReturnStatement)!.expression!) : unwrap(cb.body);
+function parseCallbackBody(cb: ts.ArrowFunction): { locals: LocalBinding[]; returnExpr: ts.Expression } {
+  if (!ts.isBlock(cb.body)) return { locals: [], returnExpr: unwrap(cb.body) };
+  const locals: LocalBinding[] = [];
+  for (const stmt of cb.body.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) {
+          throw new Error(`Unsupported local in callback: ${decl.getText()}`);
+        }
+        locals.push({ name: decl.name.text, init: unwrap(decl.initializer) });
+      }
+    } else if (ts.isReturnStatement(stmt) && stmt.expression) {
+      return { locals, returnExpr: unwrap(stmt.expression) };
+    }
+  }
+  throw new Error(`Missing return in callback: ${cb.getText()}`);
 }
 
 function resolveCollection(target: ts.Expression, env: EvalEnv): Record<string, Val>[] {
@@ -67,14 +81,15 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
       const cb = unwrap(inner.arguments[0]) as ts.ArrowFunction;
       const v = cb.parameters[0].name.getText();
       const idxName = cb.parameters[1]?.name.getText();
-      const pred = arrowBody(cb);
-      return resolveCollection(inner.expression.expression, env).filter((item, i) =>
-        Boolean(evalExpr(pred, {
+      const cbBody = parseCallbackBody(cb);
+      return resolveCollection(inner.expression.expression, env).filter((item, i) => {
+        const itemEnv = withLocals(cbBody.locals, {
           ...env,
           actorLocals: { ...env.actorLocals, [v]: item },
           ...(idxName ? { scalarLocals: { ...env.scalarLocals, [idxName]: i } } : {}),
-        })),
-      ).length;
+        });
+        return Boolean(evalExpr(cbBody.returnExpr, itemEnv));
+      }).length;
     }
     return resolveCollection(inner, env).length;
   }
@@ -108,29 +123,32 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
       const cb = unwrap(e.arguments[0]) as ts.ArrowFunction;
       const v = cb.parameters[0].name.getText();
       const idxName = cb.parameters[1]?.name.getText();
-      const pred = arrowBody(cb);
+      const cbBody = parseCallbackBody(cb);
       const list = resolveCollection(e.expression.expression, env);
-      const check = (item: Record<string, Val>, i: number) =>
-        Boolean(evalExpr(pred, {
+      const check = (item: Record<string, Val>, i: number) => {
+        const itemEnv = withLocals(cbBody.locals, {
           ...env,
           actorLocals: { ...env.actorLocals, [v]: item },
           ...(idxName ? { scalarLocals: { ...env.scalarLocals, [idxName]: i } } : {}),
-        }));
+        });
+        return Boolean(evalExpr(cbBody.returnExpr, itemEnv));
+      };
       return m === "some" ? list.some(check) : list.every(check);
     }
     if (m === "reduce") {
       const cb = unwrap(e.arguments[0]) as ts.ArrowFunction;
       const accName = cb.parameters[0].name.getText();
       const itemName = cb.parameters[1].name.getText();
-      const body = arrowBody(cb);
+      const cbBody = parseCallbackBody(cb);
       const items = resolveCollection(e.expression.expression, env);
       let acc = e.arguments[1] ? evalExpr(e.arguments[1], env) : 0;
       for (const item of items) {
-        acc = evalExpr(body, {
+        const itemEnv = withLocals(cbBody.locals, {
           ...env,
           scalarLocals: { ...env.scalarLocals, [accName]: acc },
           actorLocals: { ...env.actorLocals, [itemName]: item },
         });
+        acc = evalExpr(cbBody.returnExpr, itemEnv);
       }
       return acc;
     }

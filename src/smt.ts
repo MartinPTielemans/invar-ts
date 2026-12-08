@@ -61,10 +61,24 @@ export function parseSmtInt(raw: string): number {
   return neg ? -Number(neg[1]) : Number(s);
 }
 
-function arrowBody(cb: ts.ArrowFunction): ts.Expression {
-  return ts.isBlock(cb.body)
-    ? unwrap(cb.body.statements.find(ts.isReturnStatement)!.expression!)
-    : unwrap(cb.body);
+function parseCallbackBody(cb: ts.ArrowFunction): { locals: LocalBinding[]; returnExpr: ts.Expression } {
+  if (!ts.isBlock(cb.body)) return { locals: [], returnExpr: unwrap(cb.body) };
+  const locals: LocalBinding[] = [];
+  for (const stmt of cb.body.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) {
+          throw new Error(`Unsupported local in callback: ${decl.getText()}`);
+        }
+        locals.push({ name: decl.name.text, init: unwrap(decl.initializer) });
+      }
+    } else if (ts.isReturnStatement(stmt) && stmt.expression) {
+      return { locals, returnExpr: unwrap(stmt.expression) };
+    } else {
+      throw new Error(`Unsupported statement in callback: ${stmt.getText()}`);
+    }
+  }
+  throw new Error(`Missing return in callback: ${cb.getText()}`);
 }
 
 export function createSmtEncoder(flow: ParsedFlow) {
@@ -307,15 +321,15 @@ export function createSmtEncoder(flow: ParsedFlow) {
         const cb = unwrap(inner.arguments[0]) as ts.ArrowFunction;
         const vName = cb.parameters[0].name.getText();
         const idxName = cb.parameters[1]?.name.getText();
-        const pred = arrowBody(cb);
-        const terms = resolveCollection(inner.expression.expression, env).map(
-          (item, i) =>
-            `(ite ${compileExpr(pred, {
-              ...env,
-              actorLocals: { ...env.actorLocals, [vName]: item },
-              ...(idxName ? { scalarLocals: { ...env.scalarLocals, [idxName]: smtInt(i) } } : {}),
-            })} 1 0)`,
-        );
+        const cbBody = parseCallbackBody(cb);
+        const terms = resolveCollection(inner.expression.expression, env).map((item, i) => {
+          const itemEnv: SmtEnv = {
+            ...env,
+            actorLocals: { ...env.actorLocals, [vName]: item },
+            ...(idxName ? { scalarLocals: { ...env.scalarLocals, [idxName]: smtInt(i) } } : {}),
+          };
+          return `(ite ${wrapLocals(cbBody.locals, itemEnv, (le) => compileExpr(cbBody.returnExpr, le))} 1 0)`;
+        });
         return terms.length === 0 ? "0" : terms.length === 1 ? terms[0] : `(+ ${terms.join(" ")})`;
       }
       return smtInt(resolveCollection(inner, env).length);
@@ -355,30 +369,32 @@ export function createSmtEncoder(flow: ParsedFlow) {
         const cb = unwrap(e.arguments[0]) as ts.ArrowFunction;
         const vName = cb.parameters[0].name.getText();
         const idxName = cb.parameters[1]?.name.getText();
-        const pred = arrowBody(cb);
-        const clauses = resolveCollection(e.expression.expression, env).map((item, i) =>
-          compileExpr(pred, {
+        const cbBody = parseCallbackBody(cb);
+        const clauses = resolveCollection(e.expression.expression, env).map((item, i) => {
+          const itemEnv: SmtEnv = {
             ...env,
             actorLocals: { ...env.actorLocals, [vName]: item },
             ...(idxName ? { scalarLocals: { ...env.scalarLocals, [idxName]: smtInt(i) } } : {}),
-          }),
-        );
+          };
+          return wrapLocals(cbBody.locals, itemEnv, (le) => compileExpr(cbBody.returnExpr, le));
+        });
         return m === "some" ? smtOr(clauses) : smtAnd(clauses);
       }
       if (m === "reduce") {
         const cb = unwrap(e.arguments[0]) as ts.ArrowFunction;
         const accName = cb.parameters[0].name.getText();
         const itemName = cb.parameters[1].name.getText();
-        const body = arrowBody(cb);
+        const cbBody = parseCallbackBody(cb);
         const items = resolveCollection(e.expression.expression, env);
         let exprAcc = e.arguments[1] ? compileExpr(e.arguments[1], env) : "0";
         for (let i = 0; i < items.length; i++) {
           const sym = `__red_${accName}_${i}`;
-          const step = compileExpr(body, {
+          const itemEnv: SmtEnv = {
             ...env,
             scalarLocals: { ...env.scalarLocals, [accName]: sym },
             actorLocals: { ...env.actorLocals, [itemName]: items[i] },
-          });
+          };
+          const step = wrapLocals(cbBody.locals, itemEnv, (le) => compileExpr(cbBody.returnExpr, le));
           exprAcc = `(let ((${sym} ${exprAcc})) ${step})`;
         }
         return exprAcc;
