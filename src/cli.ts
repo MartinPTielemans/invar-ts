@@ -94,7 +94,12 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
       if (res.inductiveWitness) {
         const w = res.inductiveWitness;
         const pTxt = Object.keys(w.params).length ? ` with params ${fmtObj(w.params)}` : "";
-        console.log(`    ${c.d}spurious step${pTxt}: ${fmtCall(w.action, w.actorLabel, w.args)} from ${fmtSnap(w.before)}${c.r}`);
+        const beforeStr = fmtSnap(w.before);
+        if (beforeStr.length > 100) {
+          console.log(`    ${c.d}spurious step${pTxt}: ${fmtCall(w.action, w.actorLabel, w.args)}\n      from ${beforeStr}${c.r}`);
+        } else {
+          console.log(`    ${c.d}spurious step${pTxt}: ${fmtCall(w.action, w.actorLabel, w.args)} from ${beforeStr}${c.r}`);
+        }
       }
       if (res.suggestedLemmas?.length) {
         console.log(`    ${c.cy}suggested helper(s):${c.r} ${res.suggestedLemmas.join(", ")}`);

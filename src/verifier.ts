@@ -336,11 +336,19 @@ async function verifySingleFlow(
   const allArgDecls = enc.actionInstances.flatMap((inst, i) => enc.argDecls(inst.t, actionArgNames[i]));
   const actionTransExprs = enc.actionInstances.map((inst, i) => enc.transitionExpr(inst, pre, actionArgNames[i], pNames, post));
 
-  // 2-query batched proof: base + disjunctive induction across all transitions in 1 round-trip
-  const [baseRes, indRes] = await backend.runBatch(sharedPreamble, [
+  // Batched proof: base + disjunctive induction (+ init satisfiability check when paramConstraints/assume present)
+  const checkInitSat = Boolean(flow.paramConstraint || (assume && Object.keys(assume).length > 0));
+  const batchQueries: BatchQuery[] = [
     { assertions: [...initAsserts, `(not ${allInvPre})`] },
     { decls: allArgDecls, assertions: [allInvPre, smtOr(actionTransExprs), `(not ${allInvPost})`] },
-  ]);
+    ...(checkInitSat ? [{ assertions: initAsserts }] : []),
+  ];
+  const [baseRes, indRes, initSatRes] = await backend.runBatch(sharedPreamble, batchQueries);
+  if (initSatRes && initSatRes.status === "unsat") {
+    throw new Error(
+      `Unsatisfiable paramConstraints / --assume combination for "${flow.name}" (no valid initial state exists).`,
+    );
+  }
   const batchMs = Math.round(performance.now() - flowStart);
 
   if (emitSmtDir) {
@@ -521,16 +529,17 @@ async function verifySingleFlow(
     ): Promise<{ proven: boolean; lemmas: string[]; activePreExprs: Array<{ label: string; preExpr: string }>; suggestions: string[] }> => {
       if (!beforeVals) return { proven: false, lemmas: [], activePreExprs: [], suggestions: [] };
 
-      type ScalarEntry = { label: string; kind: "int" | "bool" | "enum"; preVar: string; postVar: string; rawVal: string | undefined };
+      type ScalarEntry = { label: string; kind: "int" | "bool" | "enum"; preVar: string; postVar: string; rawVal: string | undefined; initEnumVal?: string };
       const scalars: ScalarEntry[] = [];
       for (const f of flow.fields) {
-        if (f.kind === "int" || f.kind === "bool" || f.kind === "enum" || f.kind === "state") {
+        if (f.kind === "int" || f.kind === "bool" || f.kind === "enum" || (f.kind === "state" && flow.states.length > 1)) {
           scalars.push({
             label: `s.${f.name}`,
             kind: f.kind === "state" ? "enum" : f.kind,
             preVar: pre.s[f.name],
             postVar: post.s[f.name],
             rawVal: beforeVals.get(pre.s[f.name]),
+            ...(typeof f.initialLiteral === "string" ? { initEnumVal: f.initialLiteral } : {}),
           });
         }
       }
@@ -545,6 +554,7 @@ async function verifySingleFlow(
                 preVar,
                 postVar: post.actors[g.name][i][f.name],
                 rawVal: beforeVals.get(preVar),
+                ...(typeof f.initialLiteral === "string" ? { initEnumVal: f.initialLiteral } : {}),
               });
             }
           }
@@ -561,6 +571,7 @@ async function verifySingleFlow(
                 preVar,
                 postVar: post.records[r.name][i][f.name],
                 rawVal: beforeVals.get(preVar),
+                ...(typeof f.initialLiteral === "string" ? { initEnumVal: f.initialLiteral } : {}),
               });
             }
           }
@@ -650,13 +661,21 @@ async function verifySingleFlow(
             }
           }
           for (const cc of sumInts) {
-            if (cc === a || cc === b || famCount >= 24) continue;
+            if (cc === a || cc === b || famCount >= 32) continue;
             const cv = parseSmtInt(cc.rawVal ?? "0");
             if (av + bv > cv) {
               pushCand({
                 label: `${a.label} + ${b.label} <= ${cc.label}`,
                 preExpr: `(<= (+ ${a.preVar} ${b.preVar}) ${cc.preVar})`,
                 postExpr: `(<= (+ ${a.postVar} ${b.postVar}) ${cc.postVar})`,
+              });
+              famCount++;
+            }
+            if (cv > av + bv && famCount < 32) {
+              pushCand({
+                label: `${cc.label} <= ${a.label} + ${b.label}`,
+                preExpr: `(<= ${cc.preVar} (+ ${a.preVar} ${b.preVar}))`,
+                postExpr: `(<= ${cc.postVar} (+ ${a.postVar} ${b.postVar}))`,
               });
               famCount++;
             }
@@ -700,7 +719,7 @@ async function verifySingleFlow(
         }
       }
 
-      // Family 7: Enum & state-guarded templates (e !== val, !b || e !== val, e !== val || a < b, e !== val || b)
+      // Family 7: Enum & state-guarded templates (e !== val, e === initVal, !b || e !== val, b || e !== val, e !== val || a < b, e !== val || b)
       famCount = 0;
       for (const e of enums) {
         const idx = parseSmtInt(e.rawVal ?? "0");
@@ -709,14 +728,28 @@ async function verifySingleFlow(
         const eqPre = `(= ${e.preVar} ${smtInt(idx)})`;
         const eqPost = `(= ${e.postVar} ${smtInt(idx)})`;
         pushCand({ label: `${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(not ${eqPre})`, postExpr: `(not ${eqPost})` });
+        if (e.initEnumVal !== undefined && e.initEnumVal !== sym) {
+          const initIdx = enc.symbolTable.indexOf(e.initEnumVal);
+          if (initIdx >= 0) {
+            pushCand({
+              label: `${e.label} === ${JSON.stringify(e.initEnumVal)}`,
+              preExpr: `(= ${e.preVar} ${smtInt(initIdx)})`,
+              postExpr: `(= ${e.postVar} ${smtInt(initIdx)})`,
+            });
+          }
+        }
         for (const fl of bools) {
-          if (famCount >= 36) break;
+          if (famCount >= 40) break;
           if (fl.rawVal === "true") {
             pushCand({ label: `!${fl.label} || ${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(=> ${fl.preVar} (not ${eqPre}))`, postExpr: `(=> ${fl.postVar} (not ${eqPost}))` });
             famCount++;
           } else if (fl.rawVal === "false") {
             pushCand({ label: `${e.label} !== ${JSON.stringify(sym)} || ${fl.label}`, preExpr: `(=> ${eqPre} ${fl.preVar})`, postExpr: `(=> ${eqPost} ${fl.postVar})` });
             famCount++;
+            if (famCount < 40) {
+              pushCand({ label: `${fl.label} || ${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(=> (not ${fl.preVar}) (not ${eqPre}))`, postExpr: `(=> (not ${fl.postVar}) (not ${eqPost}))` });
+              famCount++;
+            }
           }
         }
         for (const a of ints) {
@@ -853,7 +886,8 @@ async function verifySingleFlow(
     // and converged auto-lemmas are shared with sibling invariants regardless of declaration order.
     const latestSug = new Map<number, string[]>();
     let pending = [...unresolved];
-    for (let outer = 0; outer < Math.max(1, unresolved.length) && pending.length > 0; outer++) {
+    const maxOuter = Math.max(3, unresolved.length + 2);
+    for (let outer = 0; outer < maxOuter && pending.length > 0; outer++) {
       let madeProgress = false;
       const nextPending: number[] = [];
       for (const i of pending) {
@@ -894,7 +928,7 @@ async function verifySingleFlow(
           }
         }
 
-        const provedAtK = await tryKInduction(inv);
+        const provedAtK = outer === 0 ? await tryKInduction(inv) : null;
         if (provedAtK !== null) {
           knownProvenInvs.push(inv);
           resultByIdx.set(i, {
@@ -907,11 +941,13 @@ async function verifySingleFlow(
 
         const f = indFail.get(i);
         const synth = await tryHoudiniSynthesis(inv, f?.vals);
+        let addedSynthLemma = false;
         for (const item of synth.activePreExprs) {
           if (!synthPreSet.has(item.preExpr)) {
             synthPreSet.add(item.preExpr);
             synthPreExprs.push(item.preExpr);
             synthLabelMap.set(item.preExpr, item.label);
+            addedSynthLemma = true;
           }
         }
         if (synth.proven) {
@@ -922,6 +958,7 @@ async function verifySingleFlow(
           });
           madeProgress = true;
         } else {
+          if (addedSynthLemma) madeProgress = true;
           if (synth.suggestions.length > 0) latestSug.set(i, synth.suggestions);
           nextPending.push(i);
         }

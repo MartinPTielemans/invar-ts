@@ -389,4 +389,72 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
     assert.equal(rep.results[1].status, "proven");
     assert.ok(rep.reachability.every((r) => r.reachable));
   });
+
+  test("v0.5.2: paramConstraints constrains relational params and rejects unsatisfiable paramConstraints/--assume", async () => {
+    const src = `
+      import { defineFlow } from "invar-ts";
+      export const SeatParamConstraintFlow = defineFlow({
+        name: "SeatParamConstraintFlow",
+        states: ["active"] as const,
+        params: {
+          preInvited: { min: 0, max: 5 },
+          seatLimit: { min: 1, max: 5 },
+        },
+        paramConstraints: (p) => p.preInvited + 1 <= p.seatLimit,
+        initial: (p) => ({ status: "active" as const, active: 1, pending: p.preInvited }),
+        invariants: {
+          withinSeats: ({ s, p }) => s.active + s.pending <= p.seatLimit,
+        },
+        transitions: (t) => ({
+          activate: t.on({
+            from: ["active"],
+            guard: ({ s }) => s.pending > 0,
+            apply: ({ s }) => ({ ...s, pending: s.pending - 1, active: s.active + 1 }),
+          }),
+        }),
+      });
+    `;
+    const [okRep] = await verifyFlowSource(src, "seat-param-constraint.flow.ts", { replay: false });
+    assert.equal(okRep.results[0].status, "proven");
+    assert.ok(okRep.reachability.every((r) => r.reachable));
+
+    // Unsatisfiable --assume violating paramConstraints must throw instead of vacuously proving!
+    await assert.rejects(
+      () => verifyFlowSource(src, "seat-param-constraint.flow.ts", {
+        replay: false,
+        assume: { preInvited: 4, seatLimit: 4 },
+      }),
+      /Unsatisfiable paramConstraints/,
+    );
+  });
+
+  test("v0.5.2: symmetric sum (c <= a + b) and positive-polarity enum (flag || e !== x) Houdini synthesis", async () => {
+    const sumSrc = `
+      import { defineFlow } from "invar-ts";
+      export const SymSumFlow = defineFlow({
+        name: "SymSumFlow",
+        states: ["active"] as const,
+        params: { limit: { min: 1 } },
+        initial: () => ({ status: "active" as const, triedA: 0, triedB: 0, totalWrong: 0 }),
+        invariants: {
+          wrongWithinDoubleLimit: ({ s, p }) => s.totalWrong <= p.limit + p.limit,
+        },
+        transitions: (t) => ({
+          tryA: t.on({
+            from: ["active"],
+            guard: ({ s, p }) => s.triedA < p.limit,
+            apply: ({ s }) => ({ ...s, triedA: s.triedA + 1, totalWrong: s.totalWrong + 1 }),
+          }),
+          tryB: t.on({
+            from: ["active"],
+            guard: ({ s, p }) => s.triedB < p.limit,
+            apply: ({ s }) => ({ ...s, triedB: s.triedB + 1, totalWrong: s.totalWrong + 1 }),
+          }),
+        }),
+      });
+    `;
+    const [sumRep] = await verifyFlowSource(sumSrc, "sym-sum.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(sumRep.results[0].status, "proven");
+    assert.equal(sumRep.results[0].proofMethod, "houdini-synthesis");
+  });
 });

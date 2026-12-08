@@ -241,6 +241,20 @@ export function findFastReachableTransitions(
     }),
   ) as Record<string, Val>;
 
+  if (flow.paramConstraint) {
+    const ok = evalExpr(flow.paramConstraint.fnBody.returnExpr, withLocals(flow.paramConstraint.fnBody.locals, {
+      bindings: { p: flow.paramConstraint.paramName },
+      s: {},
+      p,
+      d: {},
+      actors: {},
+      records: {},
+      consts: flow.consts,
+      helpers: flow.helpers,
+    }));
+    if (!ok) return reached;
+  }
+
   const initS: Record<string, Val> = {};
   for (const f of flow.fields) {
     initS[f.name] = f.initialExpr

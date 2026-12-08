@@ -143,8 +143,8 @@ export function createSmtEncoder(flow: ParsedFlow) {
     return out;
   };
 
-  const paramAssertions = (pNames: Record<string, string>) =>
-    flow.params.flatMap((p) => {
+  const paramAssertions = (pNames: Record<string, string>) => {
+    const out = flow.params.flatMap((p) => {
       if (p.kind === "enum") return enumConstraint(pNames[p.name], p.enumValues);
       if (p.kind !== "int") return [];
       return [
@@ -152,6 +152,13 @@ export function createSmtEncoder(flow: ParsedFlow) {
         ...(p.max !== undefined ? [`(<= ${pNames[p.name]} ${smtInt(p.max)})`] : []),
       ];
     });
+    if (flow.paramConstraint) {
+      const dummySnap: SmtSnapshotNames = { s: {}, actors: {}, records: {} };
+      const env: SmtEnv = { bindings: { p: flow.paramConstraint.paramName }, snap: dummySnap, pNames };
+      out.push(wrapLocals(flow.paramConstraint.fnBody.locals, env, (e) => compileExpr(flow.paramConstraint!.fnBody.returnExpr, e)));
+    }
+    return out;
+  };
 
   function snapshotNames(prefix: string): SmtSnapshotNames {
     const s = Object.fromEntries(flow.fields.map((f) => [f.name, `${prefix}_${f.name}`]));

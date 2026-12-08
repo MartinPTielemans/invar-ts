@@ -181,6 +181,7 @@ export interface FlowConfig<
   states: readonly S[];
   enums?: Record<string, readonly string[]>;
   params?: P;
+  paramConstraints?: (p: ResolvedParams<P>) => boolean;
   actors?: A;
   records?: RecordDefs<R, P>;
   initial: State | ((p: ResolvedParams<P>) => State);
@@ -273,6 +274,9 @@ export function defineFlow<
       } else if (typeof val !== "number" || !Number.isInteger(val) || (spec.min !== undefined && val < spec.min) || (spec.max !== undefined && val > spec.max)) {
         throw new Error(`[${config.name}] Invalid param "${k}"=${val}`);
       }
+    }
+    if (config.paramConstraints && !config.paramConstraints(p)) {
+      throw new Error(`[${config.name}] Params violate paramConstraints`);
     }
     const s = typeof config.initial === "function" ? { ...(config.initial as (p: ResolvedParams<P>) => State)(p) } : { ...config.initial };
     const actors = Object.fromEntries(

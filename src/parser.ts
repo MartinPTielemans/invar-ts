@@ -106,6 +106,7 @@ export interface ParsedFlow {
   consts: Record<string, string | number | boolean>;
   helpers: Record<string, ParsedHelper>;
   params: ParamDef[];
+  paramConstraint?: { paramName: string; fnBody: ParsedFnBody; source: string };
   actors: ActorGroupSpec[];
   records: RecordGroupSpec[];
   derived: ParsedDerived[];
@@ -722,6 +723,13 @@ function parseFlowObj(
 
   const initRaw = unwrap(props.get("initial")!);
   const initialParamName = ts.isArrowFunction(initRaw) ? initRaw.parameters[0]?.name.getText(sf) : undefined;
+  let paramConstraint: ParsedFlow["paramConstraint"];
+  if (props.has("paramConstraints")) {
+    const fn = asArrow(props.get("paramConstraints")!, `[${name}].paramConstraints`);
+    const pName = fn.parameters[0]?.name.getText(sf) ?? "p";
+    const fnBody = parseFnBody(fn, sf);
+    paramConstraint = { paramName: pName, fnBody, source: fnBody.returnExpr.getText(sf).replace(/\s+/g, " ") };
+  }
   const initObj = ts.isArrowFunction(initRaw)
     ? asObj(parseFnBody(initRaw, sf).returnExpr, "initial()")
     : asObj(initRaw, "initial");
@@ -904,6 +912,7 @@ function parseFlowObj(
     consts,
     helpers,
     params,
+    ...(paramConstraint ? { paramConstraint } : {}),
     actors,
     records,
     derived,
