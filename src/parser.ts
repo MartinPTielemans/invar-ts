@@ -239,6 +239,100 @@ function parseUpdateBody(
   );
 }
 
+function paramBindsName(param: ts.BindingName, name: string): boolean {
+  if (ts.isIdentifier(param)) return param.text === name;
+  if (ts.isObjectBindingPattern(param) || ts.isArrayBindingPattern(param)) {
+    return param.elements.some((el) => !ts.isOmittedExpression(el) && paramBindsName(el.name, name));
+  }
+  return false;
+}
+
+function renameFreeIdentifier<T extends ts.Node>(node: T, oldName: string, newName: string): T {
+  const transformer: ts.TransformerFactory<ts.Node> = (context) => {
+    const visitBlockStmts = (stmts: readonly ts.Statement[]): ts.Statement[] => {
+      const out: ts.Statement[] = [];
+      let shadowed = false;
+      for (const s of stmts) {
+        if (shadowed) {
+          out.push(s);
+          continue;
+        }
+        if (ts.isVariableStatement(s)) {
+          const decls: ts.VariableDeclaration[] = [];
+          for (const d of s.declarationList.declarations) {
+            const nextInit = d.initializer && !shadowed
+              ? (ts.visitNode(d.initializer, visit) as ts.Expression)
+              : d.initializer;
+            decls.push(
+              nextInit === d.initializer
+                ? d
+                : ts.factory.updateVariableDeclaration(d, d.name, d.exclamationToken, d.type, nextInit),
+            );
+            if (paramBindsName(d.name, oldName)) shadowed = true;
+          }
+          out.push(
+            ts.factory.updateVariableStatement(
+              s,
+              s.modifiers,
+              ts.factory.updateVariableDeclarationList(s.declarationList, decls),
+            ),
+          );
+        } else {
+          out.push(ts.visitNode(s, visit) as ts.Statement);
+        }
+      }
+      return out;
+    };
+    const visit: ts.Visitor = (n): ts.Node => {
+      if (ts.isIdentifier(n)) {
+        return n.text === oldName ? ts.factory.createIdentifier(newName) : n;
+      }
+      if (ts.isPropertyAccessExpression(n)) {
+        const nextExpr = ts.visitNode(n.expression, visit) as ts.Expression;
+        return nextExpr === n.expression ? n : ts.factory.updatePropertyAccessExpression(n, nextExpr, n.name);
+      }
+      if (ts.isShorthandPropertyAssignment(n)) {
+        if (n.name.text === oldName) {
+          return ts.factory.createPropertyAssignment(n.name, ts.factory.createIdentifier(newName));
+        }
+        return n;
+      }
+      if (ts.isPropertyAssignment(n)) {
+        const nextName = ts.isComputedPropertyName(n.name)
+          ? (ts.visitNode(n.name, visit) as ts.PropertyName)
+          : n.name;
+        const nextInit = ts.visitNode(n.initializer, visit) as ts.Expression;
+        return nextName === n.name && nextInit === n.initializer
+          ? n
+          : ts.factory.updatePropertyAssignment(n, nextName, nextInit);
+      }
+      if (ts.isArrowFunction(n)) {
+        if (n.parameters.some((p) => paramBindsName(p.name, oldName))) return n;
+        const nextBody = ts.visitNode(n.body, visit) as ts.ConciseBody;
+        return nextBody === n.body
+          ? n
+          : ts.factory.updateArrowFunction(n, n.modifiers, n.typeParameters, n.parameters, n.type, n.equalsGreaterThanToken, nextBody);
+      }
+      if (ts.isBlock(n)) {
+        const nextStmts = visitBlockStmts(n.statements);
+        return ts.factory.updateBlock(n, nextStmts);
+      }
+      return ts.visitEachChild(n, visit, context);
+    };
+    return (root) => ts.visitNode(root, visit)!;
+  };
+  return ts.transform(node, [transformer]).transformed[0] as T;
+}
+
+const SYNTHETIC_SF = ts.createSourceFile("synthetic.ts", "", ts.ScriptTarget.Latest);
+const SYNTHETIC_PRINTER = ts.createPrinter();
+
+export function nodeText(n: ts.Node, sf?: ts.SourceFile): string {
+  if (n.pos >= 0 && n.end >= 0) return sf ? n.getText(sf) : n.getText();
+  if (ts.isIdentifier(n)) return n.text;
+  return SYNTHETIC_PRINTER.printNode(ts.EmitHint.Unspecified, n, sf ?? SYNTHETIC_SF);
+}
+
 function parseStatementsToExpr(
   stmts: readonly ts.Statement[],
   startIdx: number,
@@ -248,7 +342,7 @@ function parseStatementsToExpr(
   label: string,
   continuation?: () => ts.Expression,
 ): ts.Expression {
-  const txt = (n: ts.Node) => (sf ? n.getText(sf) : n.getText());
+  const txt = (n: ts.Node) => nodeText(n, sf);
   const parseBranch = (branch: ts.Statement, cont?: () => ts.Expression): ts.Expression => {
     if (ts.isBlock(branch)) {
       return parseStatementsToExpr(branch.statements, 0, locals, false, sf, label, cont);
@@ -266,7 +360,34 @@ function parseStatementsToExpr(
     const stmt = stmts[i];
     if (ts.isVariableStatement(stmt)) {
       if (!allowLocals) {
-        throw new Error(`Unsupported local declaration inside conditional branch: ${txt(stmt)}`);
+        // Branch-scoped const: alpha-rename to a fresh top-level local and substitute inside the rest of this branch.
+        let rest: readonly ts.Statement[] = stmts.slice(i + 1);
+        const decls = [...stmt.declarationList.declarations];
+        for (let di = 0; di < decls.length; di++) {
+          const d = decls[di];
+          if (!ts.isIdentifier(d.name) || !d.initializer) throw new Error(`Unsupported local: ${txt(d)}`);
+          const dName = d.name.text;
+          const fresh = `__b${locals.length}_${dName}`;
+          const initExpr = unwrap(d.initializer);
+          locals.push({ name: fresh, init: initExpr });
+          // Rename remaining declarations' initializers in this same VariableStatement
+          for (let dj = di + 1; dj < decls.length; dj++) {
+            const nextD = decls[dj];
+            if (nextD.initializer) {
+              decls[dj] = ts.factory.updateVariableDeclaration(
+                nextD,
+                nextD.name,
+                nextD.exclamationToken,
+                nextD.type,
+                renameFreeIdentifier(nextD.initializer, dName, fresh),
+              );
+            }
+          }
+          // Rename in remaining statements of this branch (stops automatically on inner shadowing)
+          const blockWrapped = ts.factory.createBlock(rest);
+          rest = renameFreeIdentifier(blockWrapped, dName, fresh).statements;
+        }
+        return parseStatementsToExpr(rest, 0, locals, false, sf, label, continuation);
       }
       for (const d of stmt.declarationList.declarations) {
         if (!ts.isIdentifier(d.name) || !d.initializer) throw new Error(`Unsupported local: ${txt(d)}`);
@@ -770,6 +891,10 @@ function parseFlowObj(
     throw new Error(`Missing [${name}].states (add e.g. states: ["active"] and status: "active" in initial).`);
   }
   const states = asArr(props.get("states"), `[${name}].states`).elements.map((e) => String(parseLit(e)));
+  if (states.length === 0) {
+    throw new Error(`[${name}].states must contain at least one state.`);
+  }
+  const stateSet = new Set(states);
 
   const enums: Record<string, string[]> = { ...typeAliases };
   if (props.has("enums")) {
@@ -895,6 +1020,17 @@ function parseFlowObj(
     explicitFieldEnums.set(spec, explicit);
     fields.push(spec);
   }
+  const statusField = fields.find((f) => f.name === "status");
+  if (!statusField) {
+    throw new Error(
+      `Missing "status" field in [${name}].initial (expected one of: ${states.map((st) => JSON.stringify(st)).join(", ")}).`,
+    );
+  }
+  if (typeof statusField.initialLiteral === "string" && !stateSet.has(statusField.initialLiteral)) {
+    throw new Error(
+      `Invalid [${name}].initial.status ${JSON.stringify(statusField.initialLiteral)} (expected one of: ${states.map((st) => JSON.stringify(st)).join(", ")}).`,
+    );
+  }
 
   const derived: ParsedDerived[] = [];
   if (props.has("derived")) {
@@ -920,8 +1056,30 @@ function parseFlowObj(
   for (const [tName, tVal] of objProps(transObj)) {
     const tp = objProps(unwrapTransitionObj(tVal), `transitions.${tName}`);
     assertKnownKeys(tp, VALID_TRANSITION_KEYS, `transitions.${tName}`);
-    const from = asArr(tp.get("from"), `${tName}.from`).elements.map((e) => String(parseLit(e)));
+    const fromRaw = tp.get("from");
+    if (!fromRaw) {
+      throw new Error(`Missing ${tName}.from (expected a state name or array of state names).`);
+    }
+    const fromUnwrapped = unwrap(fromRaw);
+    const from = ts.isArrayLiteralExpression(fromUnwrapped)
+      ? fromUnwrapped.elements.map((e) => String(parseLit(e)))
+      : [String(parseLit(fromUnwrapped))];
+    if (from.length === 0) {
+      throw new Error(`${tName}.from must contain at least one state.`);
+    }
+    for (const st of from) {
+      if (!stateSet.has(st)) {
+        throw new Error(
+          `Unknown state ${JSON.stringify(st)} in ${tName}.from (valid states: ${states.map((x) => JSON.stringify(x)).join(", ")}).`,
+        );
+      }
+    }
     const to = tp.has("to") ? String(parseLit(tp.get("to")!)) : undefined;
+    if (to !== undefined && !stateSet.has(to)) {
+      throw new Error(
+        `Unknown state ${JSON.stringify(to)} in ${tName}.to (valid states: ${states.map((x) => JSON.stringify(x)).join(", ")}).`,
+      );
+    }
     const actorGroup = tp.has("actor") ? String(parseLit(tp.get("actor")!)) : undefined;
     const args: ArgFieldSpec[] = tp.has("args")
       ? [...objProps(asObj(tp.get("args"), `${tName}.args`)).entries()].map(([aName, e]) => parseArgSpec(aName, e))

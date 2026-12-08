@@ -142,7 +142,7 @@ export interface TransitionDef<
   M extends ArgsSchema<R> | undefined = undefined,
   ActorKey extends keyof A | undefined = undefined,
 > {
-  from: readonly S[];
+  from: S | readonly S[];
   to?: S;
   actor?: ActorKey;
   args?: M;
@@ -380,9 +380,12 @@ export function defineFlow<
     return out;
   }
 
+  const fromMatches = (from: S | readonly S[], status: S): boolean =>
+    typeof from === "string" ? from === status : from.includes(status);
+
   function applyRaw<K extends keyof Transitions>(inst: FlowInstanceState<State, P, A, R>, action: K, opts?: { args?: any; actorIndex?: number }) {
     const t = transitions[action];
-    if (!t || !t.from.includes(inst.s.status)) throw new Error(`[${config.name}] Transition "${String(action)}" not allowed from "${inst.s.status}"`);
+    if (!t || !fromMatches(t.from, inst.s.status)) throw new Error(`[${config.name}] Transition "${String(action)}" not allowed from "${inst.s.status}"`);
     const argErr = validateArgs(inst, t, opts?.args);
     if (argErr) throw new Error(`[${config.name}] ${argErr}`);
     const ctx = buildCtx(inst, t, opts);
@@ -432,7 +435,7 @@ export function defineFlow<
     derive,
     can(inst, action, ...opts) {
       const t = transitions[action];
-      if (!t || !t.from.includes(inst.s.status)) return false;
+      if (!t || !fromMatches(t.from, inst.s.status)) return false;
       if (validateArgs(inst, t, (opts[0] as any)?.args)) return false;
       const ctx = buildCtx(inst, t, opts[0] as any);
       if (t.guard && !t.guard(ctx)) return false;

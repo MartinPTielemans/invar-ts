@@ -4,7 +4,7 @@ import * as path from "node:path";
 import * as ts from "typescript";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { findFastReachableTransitions } from "./fast-reach.js";
-import { parseFlowsFromFile, parseFlowsFromSource, unwrap, type CtxBindings, type ParsedFlow, type ParsedInvariant } from "./parser.js";
+import { nodeText, parseFlowsFromFile, parseFlowsFromSource, unwrap, type CtxBindings, type ParsedFlow, type ParsedInvariant } from "./parser.js";
 import { createSmtEncoder, parseSmtInt, smtAnd, smtInt, smtLit, smtOr, type SmtSnapshotNames } from "./smt.js";
 import { getSolverBackend, shutdownSolver, type BatchQuery, type SmtSolverBackend } from "./solver.js";
 
@@ -208,7 +208,7 @@ function mineStatePredicates(flow: ParsedFlow): MinedPredicate[] {
     if (!isBoolAst(e, bindings)) return;
     const scope = inspectExprScope(e, bindings, localNames);
     if (!scope.ok || scope.stateFields.size < 2) return;
-    const label = e.getText().trim().replace(/\s+/g, " ");
+    const label = nodeText(e).trim().replace(/\s+/g, " ");
     const key = label.replace(/\s+/g, "");
     if (seen.has(key) || label.length > 140) return;
     seen.add(key);
@@ -1163,6 +1163,45 @@ async function verifySingleFlow(
                 addQ(`!${v}.${b1.name} || ${v}.${x.name} === p.${ip.name}`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} ${pNames[ip.name]}))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} ${pNames[ip.name]}))`);
                 addQ(`!${v}.${b1.name} || ${v}.${x.name} <= p.${ip.name}`, (row) => `(=> ${row[b1.name]} (<= ${row[x.name]} ${pNames[ip.name]}))`, (row) => `(=> ${row[b1.name]} (<= ${row[x.name]} ${pNames[ip.name]}))`);
               }
+              // Record-bool-guarded record-int vs global-int inequalities (e.g. !sess.alive || sess.issuedAt >= s.deactivationEpoch, < s.clock)
+              let rgFullCount = 0;
+              for (const sf of flow.fields) {
+                if (sf.kind !== "int" || (!writtenSet.has(b1.name) && !writtenSet.has(x.name) && !writtenState.has(sf.name)) || rgFullCount >= 18) continue;
+                pushCand({
+                  label: `${prefix}.${name}.every((${v}) => !${v}.${b1.name} || ${v}.${x.name} >= s.${sf.name})`,
+                  preExpr: smtAnd(rowsPre.map((row) => `(=> ${row[b1.name]} (>= ${row[x.name]} ${pre.s[sf.name]}))`)),
+                  postExpr: smtAnd(rowsPost.map((row) => `(=> ${row[b1.name]} (>= ${row[x.name]} ${post.s[sf.name]}))`)),
+                });
+                pushCand({
+                  label: `${prefix}.${name}.every((${v}) => !${v}.${b1.name} || ${v}.${x.name} < s.${sf.name})`,
+                  preExpr: smtAnd(rowsPre.map((row) => `(=> ${row[b1.name]} (< ${row[x.name]} ${pre.s[sf.name]}))`)),
+                  postExpr: smtAnd(rowsPost.map((row) => `(=> ${row[b1.name]} (< ${row[x.name]} ${post.s[sf.name]}))`)),
+                });
+                pushCand({
+                  label: `${prefix}.${name}.every((${v}) => !${v}.${b1.name} || ${v}.${x.name} <= s.${sf.name})`,
+                  preExpr: smtAnd(rowsPre.map((row) => `(=> ${row[b1.name]} (<= ${row[x.name]} ${pre.s[sf.name]}))`)),
+                  postExpr: smtAnd(rowsPost.map((row) => `(=> ${row[b1.name]} (<= ${row[x.name]} ${post.s[sf.name]}))`)),
+                });
+                pushCand({
+                  label: `${prefix}.${name}.every((${v}) => !${v}.${b1.name} || ${v}.${x.name} > s.${sf.name})`,
+                  preExpr: smtAnd(rowsPre.map((row) => `(=> ${row[b1.name]} (> ${row[x.name]} ${pre.s[sf.name]}))`)),
+                  postExpr: smtAnd(rowsPost.map((row) => `(=> ${row[b1.name]} (> ${row[x.name]} ${post.s[sf.name]}))`)),
+                });
+                rgFullCount += 4;
+              }
+            }
+            // 3-literal mixed global-bool + record-bool Horn clauses: !s.g || !r.b1 || r.b2
+            let gbFullCount = 0;
+            for (const gb of stateBools.slice(0, 6)) {
+              for (const b2 of qBools) {
+                if (b2 === b1 || gbFullCount >= 18) continue;
+                pushCand({
+                  label: `${prefix}.${name}.every((${v}) => !${gb.label} || !${v}.${b1.name} || ${v}.${b2.name})`,
+                  preExpr: smtAnd(rowsPre.map((row) => `(=> (and ${gb.preVar} ${row[b1.name]}) ${row[b2.name]})`)),
+                  postExpr: smtAnd(rowsPost.map((row) => `(=> (and ${gb.postVar} ${row[b1.name]}) ${row[b2.name]})`)),
+                });
+                gbFullCount++;
+              }
             }
           }
           for (const x of qInts) {
@@ -1516,12 +1555,17 @@ async function verifySingleFlow(
             }
           }
         }
-        // Pairwise integer orderings (a <= b) and bool-switched linear param offsets (x === (fl ? p.a ± p.c : p.a))
+        // Pairwise integer orderings (a <= b, and a < b on global state ints), unary zero-equality (a === 0), and bool-switched linear param offsets
         for (const a of fInts) {
+          pushCand({ label: `${a.label} === 0`, preExpr: `(= ${a.preVar} 0)`, postExpr: `(= ${a.postVar} 0)` });
           for (const b of fInts) {
             if (a === b || scalarFullCount >= 360) continue;
             pushCand({ label: `${a.label} <= ${b.label}`, preExpr: `(<= ${a.preVar} ${b.preVar})`, postExpr: `(<= ${a.postVar} ${b.postVar})` });
             scalarFullCount++;
+            if (a.owner === "s" && b.owner === "s" && scalarFullCount < 372) {
+              pushCand({ label: `${a.label} < ${b.label}`, preExpr: `(< ${a.preVar} ${b.preVar})`, postExpr: `(< ${a.postVar} ${b.postVar})` });
+              scalarFullCount++;
+            }
           }
           for (let ii = 0; ii < fInts.length && scalarFullCount < 390; ii++) {
             const b = fInts[ii];
@@ -1679,6 +1723,75 @@ async function verifySingleFlow(
                 }
                 if (rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && parseSmtInt(witnessVals.get(row[x.name]) ?? "0") > pv)) {
                   addQ(`!${v}.${b1.name} || ${v}.${x.name} <= p.${ip.name}`, (row) => `(=> ${row[b1.name]} (<= ${row[x.name]} ${pNames[ip.name]}))`, (row) => `(=> ${row[b1.name]} (<= ${row[x.name]} ${pNames[ip.name]}))`);
+                }
+              }
+              // Record-bool-guarded record-int vs global-int inequalities (witness-directed)
+              let rgWitCount = 0;
+              for (const sf of flow.fields) {
+                if (sf.kind !== "int" || (!writtenSet.has(b1.name) && !writtenSet.has(x.name) && !writtenState.has(sf.name)) || rgWitCount >= 32) continue;
+                const sv = parseSmtInt(witnessVals.get(pre.s[sf.name]) ?? "0");
+                if (rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && parseSmtInt(witnessVals.get(row[x.name]) ?? "0") < sv)) {
+                  pushCand({
+                    label: `${prefix}.${name}.every((${v}) => !${v}.${b1.name} || ${v}.${x.name} >= s.${sf.name})`,
+                    preExpr: smtAnd(rowsPre.map((row) => `(=> ${row[b1.name]} (>= ${row[x.name]} ${pre.s[sf.name]}))`)),
+                    postExpr: smtAnd(rowsPost.map((row) => `(=> ${row[b1.name]} (>= ${row[x.name]} ${post.s[sf.name]}))`)),
+                  });
+                  rgWitCount++;
+                }
+                if (rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && parseSmtInt(witnessVals.get(row[x.name]) ?? "0") >= sv)) {
+                  pushCand({
+                    label: `${prefix}.${name}.every((${v}) => !${v}.${b1.name} || ${v}.${x.name} < s.${sf.name})`,
+                    preExpr: smtAnd(rowsPre.map((row) => `(=> ${row[b1.name]} (< ${row[x.name]} ${pre.s[sf.name]}))`)),
+                    postExpr: smtAnd(rowsPost.map((row) => `(=> ${row[b1.name]} (< ${row[x.name]} ${post.s[sf.name]}))`)),
+                  });
+                  rgWitCount++;
+                }
+                if (rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && parseSmtInt(witnessVals.get(row[x.name]) ?? "0") > sv)) {
+                  pushCand({
+                    label: `${prefix}.${name}.every((${v}) => !${v}.${b1.name} || ${v}.${x.name} <= s.${sf.name})`,
+                    preExpr: smtAnd(rowsPre.map((row) => `(=> ${row[b1.name]} (<= ${row[x.name]} ${pre.s[sf.name]}))`)),
+                    postExpr: smtAnd(rowsPost.map((row) => `(=> ${row[b1.name]} (<= ${row[x.name]} ${post.s[sf.name]}))`)),
+                  });
+                  rgWitCount++;
+                }
+                if (rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && parseSmtInt(witnessVals.get(row[x.name]) ?? "0") <= sv)) {
+                  pushCand({
+                    label: `${prefix}.${name}.every((${v}) => !${v}.${b1.name} || ${v}.${x.name} > s.${sf.name})`,
+                    preExpr: smtAnd(rowsPre.map((row) => `(=> ${row[b1.name]} (> ${row[x.name]} ${pre.s[sf.name]}))`)),
+                    postExpr: smtAnd(rowsPost.map((row) => `(=> ${row[b1.name]} (> ${row[x.name]} ${post.s[sf.name]}))`)),
+                  });
+                  rgWitCount++;
+                }
+              }
+            }
+            // 3-literal mixed global-bool + record-bool Horn clauses (witness-directed)
+            let gbWitCount = 0;
+            for (const gb of stateBools.slice(0, 6)) {
+              for (const b2 of qBools) {
+                if (b2 === b1 || gbWitCount >= 24) continue;
+                const hasTF = rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && witnessVals.get(row[b2.name]) === "false");
+                if (hasTF && gb.rawVal === "true") {
+                  pushCand({
+                    label: `${prefix}.${name}.every((${v}) => !${gb.label} || !${v}.${b1.name} || ${v}.${b2.name})`,
+                    preExpr: smtAnd(rowsPre.map((row) => `(=> (and ${gb.preVar} ${row[b1.name]}) ${row[b2.name]})`)),
+                    postExpr: smtAnd(rowsPost.map((row) => `(=> (and ${gb.postVar} ${row[b1.name]}) ${row[b2.name]})`)),
+                  });
+                  gbWitCount++;
+                } else if (hasTF && gb.rawVal === "false") {
+                  pushCand({
+                    label: `${prefix}.${name}.every((${v}) => ${gb.label} || !${v}.${b1.name} || ${v}.${b2.name})`,
+                    preExpr: smtAnd(rowsPre.map((row) => `(=> (and (not ${gb.preVar}) ${row[b1.name]}) ${row[b2.name]})`)),
+                    postExpr: smtAnd(rowsPost.map((row) => `(=> (and (not ${gb.postVar}) ${row[b1.name]}) ${row[b2.name]})`)),
+                  });
+                  gbWitCount++;
+                }
+                if (b1.name < b2.name && gb.rawVal === "true" && rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && witnessVals.get(row[b2.name]) === "true")) {
+                  pushCand({
+                    label: `${prefix}.${name}.every((${v}) => !${gb.label} || !${v}.${b1.name} || !${v}.${b2.name})`,
+                    preExpr: smtAnd(rowsPre.map((row) => `(=> (and ${gb.preVar} ${row[b1.name]}) (not ${row[b2.name]}))`)),
+                    postExpr: smtAnd(rowsPost.map((row) => `(=> (and ${gb.postVar} ${row[b1.name]}) (not ${row[b2.name]}))`)),
+                  });
+                  gbWitCount++;
                 }
               }
             }
@@ -2195,15 +2308,19 @@ async function verifySingleFlow(
           }
         }
 
-        // Family 1: Non-negativity / positivity bounds
+        // Family 1: Non-negativity / positivity / zero-equality bounds
         famCount = 0;
         for (const a of ints) {
           const av = parseSmtInt(a.rawVal ?? "0");
-          if (av < 0 && famCount < 16) {
+          if (av !== 0 && famCount < 24) {
+            pushCand({ label: `${a.label} === 0`, preExpr: `(= ${a.preVar} 0)`, postExpr: `(= ${a.postVar} 0)` });
+            famCount++;
+          }
+          if (av < 0 && famCount < 24) {
             pushCand({ label: `${a.label} >= 0`, preExpr: `(>= ${a.preVar} 0)`, postExpr: `(>= ${a.postVar} 0)` });
             famCount++;
           }
-          if (av < 1 && famCount < 16) {
+          if (av < 1 && famCount < 24) {
             pushCand({ label: `${a.label} >= 1`, preExpr: `(>= ${a.preVar} 1)`, postExpr: `(>= ${a.postVar} 1)` });
             famCount++;
           }
@@ -2705,8 +2822,29 @@ async function verifySingleFlow(
       }
 
       const existingSources = new Set(knownProvenInvs.map((pi) => pi.source.replace(/\s+/g, "")));
+      const ghostFlagPrefixes = new Set(
+        flow.invariants
+          .map((ui) => ui.source.replace(/\s+/g, ""))
+          .filter((src) => /^!s\.[A-Za-z0-9_]+$/.test(src))
+          .map((src) => src.slice(1)),
+      );
+      const rankSuggestion = (lbl: string): number => {
+        const compact = lbl.replace(/\s+/g, "");
+        let score = 0;
+        // Deprioritize tautological clauses that merely negate another invariant's ghost flag (e.g. !s.violationFlag || ...)
+        for (const gf of ghostFlagPrefixes) {
+          if (compact.includes(`!${gf}||`) || compact.includes(`||!${gf}`)) {
+            score += 1000;
+            break;
+          }
+        }
+        if (lbl.includes(".every(")) score -= 40;
+        if (lbl.includes(" >= ") || lbl.includes(" <= ") || lbl.includes(" < ") || lbl.includes(" > ") || lbl.includes(" === ")) score -= 15;
+        return score + lbl.length * 0.1;
+      };
       const novelSuggestions = active
         .filter((c) => !existingSources.has(c.label.replace(/\s+/g, "")))
+        .sort((a, b) => rankSuggestion(a.label) - rankSuggestion(b.label))
         .slice(0, 3)
         .map((c) => c.label);
       return {
@@ -2804,11 +2942,31 @@ async function verifySingleFlow(
           }
           if (withSynthClosed) {
             knownProvenInvs.push(inv);
-            const usedLabels = synthPreExprs.map((e) => synthLabelMap.get(e)).filter((x): x is string => Boolean(x));
+            const pool = synthPreExprs
+              .map((e) => ({ preExpr: e, label: synthLabelMap.get(e) }))
+              .filter((x): x is { preExpr: string; label: string } => Boolean(x.label));
+            const isQuantLbl = (lbl: string) => lbl.includes(".every(");
+            const effLenLbl = (lbl: string) => lbl.length - (lbl.includes(" === ") ? 4 : 0);
+            pool.sort((a, b) => {
+              const qa = isQuantLbl(a.label) ? 0 : 1;
+              const qb = isQuantLbl(b.label) ? 0 : 1;
+              if (qa !== qb) return qa - qb;
+              return effLenLbl(a.label) - effLenLbl(b.label);
+            });
+            const minimal = [...pool];
+            for (let k = minimal.length - 1; k >= 0; k--) {
+              const without = minimal.filter((_, j) => j !== k);
+              const [r] = await backend.runBatch(sharedPreamble, [{
+                decls: allArgDecls,
+                assertions: [smtAnd([...siblingExprs, invPre, ...without.map((c) => c.preExpr)]), smtOr(actionTransExprs), `(not ${invPost})`],
+              }]);
+              if (r.status === "unsat") minimal.splice(k, 1);
+            }
+            const usedLabels = minimal.map((c) => c.label);
             resultByIdx.set(i, {
               name: inv.name, source: inv.source, status: "proven",
               proofMethod: "houdini-synthesis",
-              ...(usedLabels.length > 0 ? { autoLemmas: usedLabels.slice(0, 3) } : {}),
+              ...(usedLabels.length > 0 ? { autoLemmas: usedLabels } : {}),
               durationMs: Math.round(performance.now() - t0),
             });
             madeProgress = true;

@@ -2154,4 +2154,162 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       `expected zero-guarded eq auto-lemma, got ${JSON.stringify(repZE.results[0].autoLemmas)}`,
     );
   });
+
+  test("v0.5.20: fail-fast status/state validation, single-string from, branch-scoped const, & record-vs-global Houdini synthesis", async () => {
+    // 1. Fail loudly when initial omits status or uses an undeclared state in initial/from/to
+    const missingStatusSrc = `
+      import { defineFlow } from "invar-ts";
+      export const BadMissingStatus = defineFlow({
+        name: "BadMissingStatus",
+        states: ["ready"] as const,
+        initial: () => ({ x: 0 }) as any,
+        invariants: { ok: ({ s }) => s.x >= 0 },
+        transitions: { noop: { from: ["ready"], apply: ({ s }) => s } },
+      });
+    `;
+    await assert.rejects(
+      () => verifyFlowSource(missingStatusSrc, "missing-status.flow.ts", { replay: false }),
+      /Missing "status" field in \[BadMissingStatus\]\.initial/,
+    );
+
+    const badFromSrc = `
+      import { defineFlow } from "invar-ts";
+      export const BadFromState = defineFlow({
+        name: "BadFromState",
+        states: ["ready"] as const,
+        initial: () => ({ status: "ready" as const, x: 0 }),
+        invariants: { ok: ({ s }) => s.x >= 0 },
+        transitions: { noop: { from: "typo" as any, apply: ({ s }) => s } },
+      });
+    `;
+    await assert.rejects(
+      () => verifyFlowSource(badFromSrc, "bad-from.flow.ts", { replay: false }),
+      /Unknown state "typo" in noop\.from/,
+    );
+
+    // 2. Single-string from: "active" + branch-scoped const inside if/else branches (including callbacks & same-name siblings)
+    const branchConstSrc = `
+      import { defineFlow } from "invar-ts";
+      export const BranchConstFlow = defineFlow({
+        name: "BranchConstFlow",
+        states: ["active"] as const,
+        params: { fixEnabled: { type: "bool" } },
+        records: { items: { count: 2, initial: () => ({ active: false }) } },
+        initial: () => ({ status: "active" as const, limit: 1 }),
+        invariants: {
+          withinLimit: ({ s, records }) => records.items.filter((m) => m.active).length <= s.limit,
+        },
+        transitions: (t) => ({
+          activate: t.on({
+            from: "active",
+            args: { id: { type: "index", record: "items" } },
+            guard: ({ s, p, records, args }) => {
+              if (records.items[args.id].active) return false;
+              if (p.fixEnabled) {
+                const activeCount = records.items.filter((m) => m.active).length;
+                if (activeCount + 1 > s.limit) return false;
+              } else {
+                const activeCount = 0;
+                if (activeCount < 0) return false;
+              }
+              return true;
+            },
+            apply: ({ s }) => s,
+            applyRecords: { items: { at: ({ args }) => args.id, update: () => ({ active: true }) } },
+          }),
+        }),
+      });
+    `;
+    const [repBCBug] = await verifyFlowSource(branchConstSrc, "branch-const.flow.ts", {
+      replay: false, assume: { fixEnabled: false },
+    });
+    assert.equal(repBCBug.results[0].status, "violated");
+    const [repBCFix] = await verifyFlowSource(branchConstSrc, "branch-const.flow.ts", {
+      replay: false, assume: { fixEnabled: true },
+    });
+    assert.equal(repBCFix.results[0].status, "proven");
+
+    // 3. Record-bool-guarded record-int vs global-int (!r.alive || r.issuedAt > s.revokedAt) & 3-literal (!s.totp || !r.alive || r.passedTotp)
+    const epochTotpSrc = `
+      import { defineFlow } from "invar-ts";
+      export const EpochTotpFlow = defineFlow({
+        name: "EpochTotpFlow",
+        states: ["active"] as const,
+        records: {
+          sessions: { count: 2, initial: () => ({ alive: false, issuedAt: 0, passedTotp: false }) },
+        },
+        initial: () => ({
+          status: "active" as const,
+          clock: 1,
+          revokedAt: 0,
+          totp: false,
+          usedStale: false,
+          usedPreTotp: false,
+        }),
+        invariants: {
+          noStale: ({ s }) => !s.usedStale,
+          noPreTotp: ({ s }) => !s.usedPreTotp,
+        },
+        transitions: (t) => ({
+          login: t.on({
+            from: "active",
+            args: { sid: { type: "index", record: "sessions" } },
+            guard: ({ s, records, args }) => !records.sessions[args.sid].alive && s.clock < 10,
+            apply: ({ s }) => ({ ...s, clock: s.clock + 1 }),
+            applyRecords: {
+              sessions: {
+                at: ({ args }) => args.sid,
+                update: ({ s }) => ({ alive: true, issuedAt: s.clock, passedTotp: s.totp }),
+              },
+            },
+          }),
+          revokeAll: t.on({
+            from: "active",
+            guard: ({ s }) => s.clock < 10,
+            apply: ({ s }) => ({ ...s, revokedAt: s.clock, clock: s.clock + 1 }),
+            applyRecords: {
+              sessions: { all: true, update: ({ record }) => ({ ...record, alive: false }) },
+            },
+          }),
+          enableTotp: t.on({
+            from: "active",
+            args: { sid: { type: "index", record: "sessions" } },
+            guard: ({ s, records, args }) => !s.totp && records.sessions[args.sid].alive && s.clock < 10,
+            apply: ({ s }) => ({ ...s, totp: true, clock: s.clock + 1 }),
+            applyRecords: {
+              sessions: {
+                all: true,
+                update: ({ record, index, args }) =>
+                  index === args.sid ? { ...record, passedTotp: true } : { ...record, alive: false },
+              },
+            },
+          }),
+          useSession: t.on({
+            from: "active",
+            args: { sid: { type: "index", record: "sessions" } },
+            guard: ({ records, args }) => records.sessions[args.sid].alive,
+            apply: ({ s, records, args }) => {
+              const sess = records.sessions[args.sid];
+              return {
+                ...s,
+                usedStale: s.usedStale || sess.issuedAt <= s.revokedAt,
+                usedPreTotp: s.usedPreTotp || (s.totp && !sess.passedTotp),
+              };
+            },
+          }),
+        }),
+      });
+    `;
+    const [repET] = await verifyFlowSource(epochTotpSrc, "epoch-totp.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repET.results[0].status, "proven");
+    assert.equal(repET.results[1].status, "proven");
+    assert.ok(
+      repET.results[0].autoLemmas?.some((l) => l.includes("r.issuedAt") && l.includes("s.revokedAt")),
+      `expected record-int vs global-int auto-lemma, got ${JSON.stringify(repET.results[0].autoLemmas)}`,
+    );
+    assert.ok(
+      repET.results[1].autoLemmas?.some((l) => l.includes("!s.totp") && l.includes("!r.alive") && l.includes("r.passedTotp")),
+      `expected 3-literal global-bool + record-bool auto-lemma, got ${JSON.stringify(repET.results[1].autoLemmas)}`,
+    );
+  });
 });

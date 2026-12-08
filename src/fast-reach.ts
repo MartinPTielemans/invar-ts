@@ -1,5 +1,6 @@
 import * as ts from "typescript";
 import {
+  nodeText,
   parseFnBlockBody,
   unwrap,
   type ActionInstance,
@@ -45,7 +46,7 @@ const JS_BIN: Partial<Record<ts.SyntaxKind, (l: any, r: any) => any>> = {
 };
 
 function parseCallbackBody(cb: ts.ArrowFunction): { locals: LocalBinding[]; returnExpr: ts.Expression } {
-  return parseFnBlockBody(cb.body, undefined, cb.getText());
+  return parseFnBlockBody(cb.body, undefined, nodeText(cb));
 }
 
 function resolveCollection(target: ts.Expression, env: EvalEnv): Record<string, Val>[] {
@@ -66,8 +67,8 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
     const inner = unwrap(e.expression);
     if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression) && inner.expression.name.text === "filter") {
       const cb = unwrap(inner.arguments[0]) as ts.ArrowFunction;
-      const v = cb.parameters[0].name.getText();
-      const idxName = cb.parameters[1]?.name.getText();
+      const v = nodeText(cb.parameters[0].name);
+      const idxName = cb.parameters[1] ? nodeText(cb.parameters[1].name) : undefined;
       const cbBody = parseCallbackBody(cb);
       return resolveCollection(inner.expression.expression, env).filter((item, i) => {
         const itemEnv = withLocals(cbBody.locals, {
@@ -108,8 +109,8 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
     const m = e.expression.name.text;
     if (m === "some" || m === "every") {
       const cb = unwrap(e.arguments[0]) as ts.ArrowFunction;
-      const v = cb.parameters[0].name.getText();
-      const idxName = cb.parameters[1]?.name.getText();
+      const v = nodeText(cb.parameters[0].name);
+      const idxName = cb.parameters[1] ? nodeText(cb.parameters[1].name) : undefined;
       const cbBody = parseCallbackBody(cb);
       const list = resolveCollection(e.expression.expression, env);
       const check = (item: Record<string, Val>, i: number) => {
@@ -124,8 +125,8 @@ function evalExpr(expr: ts.Expression, env: EvalEnv): any {
     }
     if (m === "reduce") {
       const cb = unwrap(e.arguments[0]) as ts.ArrowFunction;
-      const accName = cb.parameters[0].name.getText();
-      const itemName = cb.parameters[1].name.getText();
+      const accName = nodeText(cb.parameters[0].name);
+      const itemName = nodeText(cb.parameters[1].name);
       const cbBody = parseCallbackBody(cb);
       const items = resolveCollection(e.expression.expression, env);
       let acc = e.arguments[1] ? evalExpr(e.arguments[1], env) : 0;
