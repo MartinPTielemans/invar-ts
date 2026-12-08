@@ -901,6 +901,10 @@ async function verifySingleFlow(
             famCount++;
           };
           for (const b1 of qBools) {
+            if (writtenSet.has(b1.name)) {
+              addQ(`!${v}.${b1.name}`, (row) => `(not ${row[b1.name]})`, (row) => `(not ${row[b1.name]})`);
+              addQ(`${v}.${b1.name}`, (row) => row[b1.name], (row) => row[b1.name]);
+            }
             for (const b2 of qBools) {
               if (b1 === b2 || (!writtenSet.has(b1.name) && !writtenSet.has(b2.name))) continue;
               addQ(`!${v}.${b1.name} || ${v}.${b2.name}`, (row) => `(=> ${row[b1.name]} ${row[b2.name]})`, (row) => `(=> ${row[b1.name]} ${row[b2.name]})`);
@@ -1044,14 +1048,28 @@ async function verifySingleFlow(
         }
         for (const fl of fBools) {
           for (const bp of boolParams) {
-            if (scalarFullCount >= 270) break;
+            if (scalarFullCount >= 285) break;
             pushCand({ label: `!${fl.label} || p.${bp.name}`, preExpr: `(=> ${fl.preVar} ${pNames[bp.name]})`, postExpr: `(=> ${fl.postVar} ${pNames[bp.name]})` });
             pushCand({ label: `!${fl.label} || !p.${bp.name}`, preExpr: `(=> ${fl.preVar} (not ${pNames[bp.name]}))`, postExpr: `(=> ${fl.postVar} (not ${pNames[bp.name]}))` });
             pushCand({ label: `${fl.label} || p.${bp.name}`, preExpr: `(=> (not ${fl.preVar}) ${pNames[bp.name]})`, postExpr: `(=> (not ${fl.postVar}) ${pNames[bp.name]})` });
             scalarFullCount += 3;
+            for (const fl2 of fBools) {
+              if (fl2 === fl || fl2.owner !== fl.owner || scalarFullCount >= 285) continue;
+              pushCand({
+                label: `!p.${bp.name} || !${fl.label} || ${fl2.label}`,
+                preExpr: `(=> (and ${pNames[bp.name]} ${fl.preVar}) ${fl2.preVar})`,
+                postExpr: `(=> (and ${pNames[bp.name]} ${fl.postVar}) ${fl2.postVar})`,
+              });
+              pushCand({
+                label: `p.${bp.name} || !${fl.label} || ${fl2.label}`,
+                preExpr: `(=> (and (not ${pNames[bp.name]}) ${fl.preVar}) ${fl2.preVar})`,
+                postExpr: `(=> (and (not ${pNames[bp.name]}) ${fl.postVar}) ${fl2.postVar})`,
+              });
+              scalarFullCount += 2;
+            }
           }
           for (const x of fInts) {
-            if (scalarFullCount >= 290) break;
+            if (scalarFullCount >= 310) break;
             pushCand({ label: `${fl.label} || ${x.label} === 0`, preExpr: `(=> (not ${fl.preVar}) (= ${x.preVar} 0))`, postExpr: `(=> (not ${fl.postVar}) (= ${x.postVar} 0))` });
             pushCand({ label: `!${fl.label} || ${x.label} === 0`, preExpr: `(=> ${fl.preVar} (= ${x.preVar} 0))`, postExpr: `(=> ${fl.postVar} (= ${x.postVar} 0))` });
             pushCand({ label: `${fl.label} || ${x.label} >= 1`, preExpr: `(=> (not ${fl.preVar}) (>= ${x.preVar} 1))`, postExpr: `(=> (not ${fl.postVar}) (>= ${x.postVar} 1))` });
@@ -1086,6 +1104,10 @@ async function verifySingleFlow(
             famCount++;
           };
           for (const b1 of qBools) {
+            if (writtenSet.has(b1.name)) {
+              addQ(`!${v}.${b1.name}`, (row) => `(not ${row[b1.name]})`, (row) => `(not ${row[b1.name]})`);
+              addQ(`${v}.${b1.name}`, (row) => row[b1.name], (row) => row[b1.name]);
+            }
             for (const b2 of qBools) {
               if (b1 === b2 || (!writtenSet.has(b1.name) && !writtenSet.has(b2.name))) continue;
               const hasTF = rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && witnessVals.get(row[b2.name]) === "false");
@@ -1485,7 +1507,7 @@ async function verifySingleFlow(
         famCount = 0;
         for (const fl of bools) {
           for (const bp of boolParams) {
-            if (famCount >= 16) break;
+            if (famCount >= 28) break;
             const bpv = witnessVals.get(pNames[bp.name]);
             if (fl.rawVal === "true" && bpv === "false") {
               pushCand({ label: `!${fl.label} || p.${bp.name}`, preExpr: `(=> ${fl.preVar} ${pNames[bp.name]})`, postExpr: `(=> ${fl.postVar} ${pNames[bp.name]})` });
@@ -1497,9 +1519,36 @@ async function verifySingleFlow(
               pushCand({ label: `${fl.label} || p.${bp.name}`, preExpr: `(=> (not ${fl.preVar}) ${pNames[bp.name]})`, postExpr: `(=> (not ${fl.postVar}) ${pNames[bp.name]})` });
               famCount++;
             }
+            if (fl.rawVal === "true") {
+              for (const fl2 of bools) {
+                if (fl2 === fl || fl2.owner !== fl.owner || famCount >= 28) continue;
+                if (fl2.rawVal === "false" && bpv === "true") {
+                  pushCand({
+                    label: `!p.${bp.name} || !${fl.label} || ${fl2.label}`,
+                    preExpr: `(=> (and ${pNames[bp.name]} ${fl.preVar}) ${fl2.preVar})`,
+                    postExpr: `(=> (and ${pNames[bp.name]} ${fl.postVar}) ${fl2.postVar})`,
+                  });
+                  famCount++;
+                } else if (fl2.rawVal === "false" && bpv === "false") {
+                  pushCand({
+                    label: `p.${bp.name} || !${fl.label} || ${fl2.label}`,
+                    preExpr: `(=> (and (not ${pNames[bp.name]}) ${fl.preVar}) ${fl2.preVar})`,
+                    postExpr: `(=> (and (not ${pNames[bp.name]}) ${fl.postVar}) ${fl2.postVar})`,
+                  });
+                  famCount++;
+                } else if (fl2.rawVal === "true" && bpv === "true" && fl.label < fl2.label) {
+                  pushCand({
+                    label: `!p.${bp.name} || !${fl.label} || !${fl2.label}`,
+                    preExpr: `(=> (and ${pNames[bp.name]} ${fl.preVar}) (not ${fl2.preVar}))`,
+                    postExpr: `(=> (and ${pNames[bp.name]} ${fl.postVar}) (not ${fl2.postVar}))`,
+                  });
+                  famCount++;
+                }
+              }
+            }
           }
           for (const x of ints) {
-            if (famCount >= 28) break;
+            if (famCount >= 40) break;
             const xv = parseSmtInt(x.rawVal ?? "0");
             if (xv !== 0) {
               if (fl.rawVal === "false") {

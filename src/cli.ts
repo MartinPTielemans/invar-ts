@@ -24,7 +24,7 @@ const rowEq = (a: Record<string, string | number | boolean>, b: Record<string, s
   const keys = Object.keys(a);
   return keys.length === Object.keys(b).length && keys.every((k) => a[k] === b[k]);
 };
-const fmtSnap = (snap: DecodedSnapshot, prev?: DecodedSnapshot) => {
+const fmtSnap = (snap: DecodedSnapshot, prev?: DecodedSnapshot, multiline = false) => {
   const sObj = prev
     ? Object.fromEntries(Object.entries(snap.s).filter(([k, v]) => prev.s[k] !== v))
     : snap.s;
@@ -54,7 +54,12 @@ const fmtSnap = (snap: DecodedSnapshot, prev?: DecodedSnapshot) => {
       .filter((x): x is string => x !== null);
     if (tables.length > 0) parts.push(`${c.d}${tables.join(" ")}${c.r}`);
   }
-  return parts.length > 0 ? parts.join(" ") : `${c.d}(unchanged)${c.r}`;
+  if (parts.length === 0) return `${c.d}(unchanged)${c.r}`;
+  const flat = parts.join(" ");
+  if (multiline && parts.length > 1 && flat.length > 110) {
+    return `${parts[0]}\n        ${parts.slice(1).join("\n        ")}`;
+  }
+  return flat;
 };
 const fmtCall = (action: string, actor?: string, args?: Record<string, string | number | boolean>) =>
   `${actor ? `[${actor}] ` : ""}${action}(${args ? Object.entries(args).map(([k, v]) => `${k}=${typeof v === "string" ? JSON.stringify(v) : v}`).join(",") : ""})`;
@@ -109,7 +114,7 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6, kIn
       if (res.trace) {
         const pTxt = Object.keys(res.trace.params).length ? ` with params ${fmtObj(res.trace.params)}` : "";
         const initNote = res.trace.steps.length === 0 ? " (violated in initial state)" : "";
-        console.log(`    ${c.red}Counterexample found by Z3${pTxt}${initNote}:${c.r}\n      0. init → ${fmtSnap(res.trace.initial)}`);
+        console.log(`    ${c.red}Counterexample found by Z3${pTxt}${initNote}:${c.r}\n      0. init → ${fmtSnap(res.trace.initial, undefined, true)}`);
         res.trace.steps.forEach((st, i) => {
           const prevSnap = i === 0 ? res.trace!.initial : res.trace!.steps[i - 1].snapshot;
           const mark = i === res.trace!.steps.length - 1 ? ` ${c.red}← BREAKS ${res.name}${c.r}` : "";

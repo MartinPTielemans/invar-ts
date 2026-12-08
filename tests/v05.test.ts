@@ -1259,4 +1259,82 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
     assert.equal(repC.results[0].status, "proven");
     assert.equal(repC.results[0].proofMethod, "houdini-synthesis");
   });
+
+  test("v0.5.13: unary quantified bool (records.T.every(!r.b)) and 3-literal bool-param (!p.bp || !b1 || b2) synthesis", async () => {
+    // 1. Unary quantified bool synthesis on records
+    const unaryQuantSrc = `
+      import { defineFlow } from "invar-ts";
+      export const UnaryQuantBoolFlow = defineFlow({
+        name: "UnaryQuantBoolFlow",
+        states: ["active"] as const,
+        records: {
+          providers: { count: 2, initial: () => ({ owner: 0, shared: false, tainted: false }) },
+        },
+        initial: () => ({ status: "active" as const, leaked: false }),
+        invariants: {
+          noLeak: ({ s }) => !s.leaked,
+        },
+        transitions: (t) => ({
+          share: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "providers" }, shared: { type: "bool" } },
+            apply: ({ s }) => s,
+            applyRecords: { providers: { at: ({ args }) => args.id, update: ({ record, args }) => ({ ...record, shared: args.shared }) } },
+          }),
+          safeUpdate: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "providers" } },
+            guard: ({ records, args }) => records.providers[args.id].owner === 0,
+            apply: ({ s }) => s,
+            applyRecords: { providers: { at: ({ args }) => args.id, update: ({ record }) => ({ ...record, tainted: false }) } },
+          }),
+          useProvider: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "providers" } },
+            apply: ({ s, records, args }) => ({ ...s, leaked: s.leaked || records.providers[args.id].tainted }),
+          }),
+        }),
+      });
+    `;
+    const [repU] = await verifyFlowSource(unaryQuantSrc, "unary-quant-bool.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repU.results[0].status, "proven");
+    assert.deepEqual(repU.results[0].autoLemmas, ["records.providers.every((r) => !r.tainted)"]);
+
+    // 2. 3-literal bool-param + 2-bool implication (!p.ruleOn || !s.issued || s.hasRule)
+    const paramBoolSrc = `
+      import { defineFlow } from "invar-ts";
+      export const ParamBoolImplicationFlow = defineFlow({
+        name: "ParamBoolImplicationFlow",
+        states: ["active"] as const,
+        params: { ruleOn: { type: "bool" }, limit: { min: 1, max: 3 } },
+        initial: () => ({ status: "active" as const, issued: false, enabled: false, hasRule: false, idle: 0, escaped: false }),
+        invariants: {
+          noEscape: ({ s, p }) => !p.ruleOn || !s.escaped,
+        },
+        transitions: (t) => ({
+          issue: t.on({
+            from: ["active"],
+            guard: ({ s }) => !s.issued,
+            apply: ({ s, p }) => ({ ...s, issued: true, enabled: true, hasRule: p.ruleOn, idle: 0 }),
+          }),
+          sweep: t.on({
+            from: ["active"],
+            guard: ({ s }) => s.issued,
+            apply: ({ s, p }) => ({
+              ...s,
+              idle: s.idle + 1,
+              enabled: s.enabled && !(s.hasRule && s.idle + 1 >= p.limit),
+              escaped: s.escaped || (s.enabled && !(s.hasRule && s.idle + 1 >= p.limit) && s.idle + 1 > p.limit),
+            }),
+          }),
+        }),
+      });
+    `;
+    const [repP] = await verifyFlowSource(paramBoolSrc, "param-bool-implication.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repP.results[0].status, "proven");
+    assert.ok(
+      repP.results[0].autoLemmas?.includes("!p.ruleOn || !s.issued || s.hasRule"),
+      `expected 3-lit bool-param auto-lemma, got ${JSON.stringify(repP.results[0].autoLemmas)}`,
+    );
+  });
 });
