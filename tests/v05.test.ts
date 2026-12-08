@@ -1107,4 +1107,156 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       `expected single quantified auto-lemma, got ${JSON.stringify(rep.results[0].autoLemmas)}`,
     );
   });
+
+  test("v0.5.12: helpers accepting p/d/args, reduce index, bool-disjunction + state-guarded-zero + param-offset synthesis, and provedJointlyWith", async () => {
+    // 1. Pure helpers taking p, d, and args objects + .reduce((acc, r, i) => ...)
+    const helperParamsSrc = `
+      import { defineFlow } from "invar-ts";
+      const allows = (params: { enabled: boolean; cap: number }, a: { delta: number }) =>
+        params.enabled && a.delta <= params.cap;
+      const underCap = (der: { total: number }, params: { cap: number }) => der.total <= params.cap;
+      export const HelperParamsAndReduceFlow = defineFlow({
+        name: "HelperParamsAndReduceFlow",
+        states: ["active"] as const,
+        params: { enabled: { type: "bool" }, cap: { min: 2, max: 10 } },
+        records: {
+          slots: { count: 2, initial: () => ({ amt: 0 }) },
+        },
+        initial: () => ({ status: "active" as const }),
+        derived: {
+          total: ({ records }) => records.slots.reduce((acc, r, i) => acc + (i >= 0 ? r.amt : 0), 0),
+        },
+        invariants: {
+          withinCap: ({ d, p }) => underCap(d, p),
+        },
+        transitions: (t) => ({
+          add: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "slots" }, delta: { type: "int", min: 1, max: 5 } },
+            guard: ({ d, p, args }) => allows(p, args) && d.total + args.delta <= p.cap,
+            apply: ({ s }) => ({ ...s }),
+            applyRecords: {
+              slots: { at: ({ args }) => args.id, update: ({ record, args }) => ({ amt: record.amt + args.delta }) },
+            },
+          }),
+        }),
+      });
+    `;
+    const [repP] = await verifyFlowSource(helperParamsSrc, "helper-params-reduce.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repP.results[0].status, "proven");
+
+    // 2. Witness bool-disjunction (a || b) + provedJointlyWith attribution
+    const jointSrc = `
+      import { defineFlow } from "invar-ts";
+      type Who = "none" | "victim" | "attacker";
+      export const JointTotpFlow = defineFlow({
+        name: "JointTotpFlow",
+        states: ["active"] as const,
+        initial: () => ({
+          status: "active" as const,
+          totpEnabled: true,
+          secretOwner: "victim" as Who,
+          recoveryOwner: "victim" as Who,
+          victimEverDisabled: false,
+          attackerPassed: false,
+        }),
+        invariants: {
+          enrolledOwner: ({ s }) => !s.totpEnabled || s.secretOwner === "victim" || s.victimEverDisabled,
+          recoveryOwnerOk: ({ s }) => !s.totpEnabled || s.recoveryOwner === "victim" || s.victimEverDisabled,
+          noAttackerPass: ({ s }) => !s.attackerPassed || s.victimEverDisabled,
+        },
+        transitions: (t) => ({
+          setup: t.on({
+            from: ["active"],
+            args: { caller: ["victim", "attacker"] as const },
+            guard: ({ s }) => !s.totpEnabled,
+            apply: ({ s, args }) => ({ ...s, secretOwner: args.caller as Who }),
+          }),
+          enable: t.on({
+            from: ["active"],
+            args: { caller: ["victim", "attacker"] as const },
+            guard: ({ s, args }) => s.secretOwner === args.caller,
+            apply: ({ s, args }) => ({ ...s, totpEnabled: true, recoveryOwner: args.caller as Who }),
+          }),
+          disable: t.on({
+            from: ["active"],
+            args: { caller: ["victim", "attacker"] as const },
+            guard: ({ s, args }) => s.secretOwner === args.caller || s.recoveryOwner === args.caller,
+            apply: ({ s, args }) => ({
+              ...s,
+              totpEnabled: false,
+              secretOwner: "none" as Who,
+              recoveryOwner: "none" as Who,
+              victimEverDisabled: s.victimEverDisabled || args.caller === "victim",
+            }),
+          }),
+          attackerLogin: t.on({
+            from: ["active"],
+            guard: ({ s }) => s.totpEnabled && (s.secretOwner === "attacker" || s.recoveryOwner === "attacker"),
+            apply: ({ s }) => ({ ...s, attackerPassed: true }),
+          }),
+        }),
+      });
+    `;
+    const [repJ] = await verifyFlowSource(jointSrc, "joint-totp.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repJ.results.filter((r) => r.status === "proven").length, 3);
+    assert.ok(
+      repJ.results[0].autoLemmas?.length === 1 && repJ.results[0].autoLemmas[0].includes("||"),
+      `expected single bool-disjunction auto-lemma, got ${JSON.stringify(repJ.results[0].autoLemmas)}`,
+    );
+    assert.ok(
+      repJ.results[2].provedJointlyWith?.includes("enrolledOwner"),
+      `expected provedJointlyWith to include enrolledOwner, got ${JSON.stringify(repJ.results[2].provedJointlyWith)}`,
+    );
+
+    // 3. State-guarded zero (s.status !== "Draft" || s.paid === 0) + bool-switched param offset + paid <= total
+    const couponSrc = `
+      import { defineFlow } from "invar-ts";
+      export const DraftCouponOrderFlow = defineFlow({
+        name: "DraftCouponOrderFlow",
+        states: ["Draft", "Paying", "Settled"] as const,
+        params: {
+          listTotal: { min: 2, max: 100 },
+          discount: { min: 1, max: 100 },
+        },
+        paramConstraints: (p) => p.discount < p.listTotal,
+        initial: (p) => ({
+          status: "Draft" as const,
+          total: p.listTotal,
+          paid: 0,
+          coupon: false,
+        }),
+        invariants: {
+          settledNotOverpaid: ({ s }) => s.status !== "Settled" || s.paid <= s.total,
+        },
+        transitions: (t) => ({
+          applyCoupon: t.on({
+            from: ["Draft"],
+            guard: ({ s }) => !s.coupon,
+            apply: ({ s, p }) => ({ ...s, coupon: true, total: s.total - p.discount }),
+          }),
+          removeCoupon: t.on({
+            from: ["Draft"],
+            guard: ({ s }) => s.coupon,
+            apply: ({ s, p }) => ({ ...s, coupon: false, total: s.total + p.discount }),
+          }),
+          checkout: t.on({ from: ["Draft"], to: "Paying", apply: ({ s }) => s }),
+          pay: t.on({
+            from: ["Paying"],
+            guard: ({ s }) => s.paid < s.total,
+            apply: ({ s }) => ({ ...s, paid: s.total }),
+          }),
+          settle: t.on({
+            from: ["Paying"],
+            to: "Settled",
+            guard: ({ s }) => s.paid >= s.total,
+            apply: ({ s }) => s,
+          }),
+        }),
+      });
+    `;
+    const [repC] = await verifyFlowSource(couponSrc, "draft-coupon-order.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repC.results[0].status, "proven");
+    assert.equal(repC.results[0].proofMethod, "houdini-synthesis");
+  });
 });

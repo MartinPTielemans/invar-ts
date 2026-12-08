@@ -93,11 +93,15 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6, kIn
       if (res.vacuousByAssume) {
         console.log(`  ${c.y}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.y}(vacuous under --assume · ${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
       } else {
-        const kTag = res.proofMethod === "k-induction"
-          ? ` · ${res.kInductionDepth}-induction`
-          : res.proofMethod === "houdini-synthesis" && res.autoLemmas?.length
-            ? ` · auto-lemma: ${res.autoLemmas.join(", ")}`
-            : "";
+        const kParts: string[] = [];
+        if (res.proofMethod === "k-induction") kParts.push(`${res.kInductionDepth}-induction`);
+        if (res.proofMethod === "houdini-synthesis" && res.autoLemmas?.length) {
+          kParts.push(`auto-lemma: ${res.autoLemmas.join(", ")}`);
+        }
+        if (res.provedJointlyWith?.length) {
+          kParts.push(`jointly with: ${res.provedJointlyWith.join(", ")}`);
+        }
+        const kTag = kParts.length > 0 ? ` · ${kParts.join(" · ")}` : "";
         console.log(`  ${c.g}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${assumeScope}${exclScope}${kTag} · ${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
       }
     } else if (res.status === "violated") {

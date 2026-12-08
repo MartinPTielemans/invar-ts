@@ -36,6 +36,7 @@ export interface InvariantResult {
   proofMethod?: "1-induction" | "k-induction" | "houdini-synthesis";
   kInductionDepth?: number;
   autoLemmas?: string[];
+  provedJointlyWith?: string[];
   suggestedLemmas?: string[];
   vacuousByAssume?: boolean;
   houdiniStats?: { candidatesTried: number; surviving: number; rounds: number };
@@ -694,18 +695,22 @@ async function verifySingleFlow(
       proven: boolean;
       provenUserInvIdxs: number[];
       lemmasByInv: Map<number, string[]>;
+      jointWithByInv: Map<number, string[]>;
       activePreExprs: Array<{ label: string; preExpr: string }>;
       suggestions: string[];
       stats: { candidatesTried: number; surviving: number; rounds: number };
     }> => {
       if (mode === "witness" && !beforeVals) {
         return {
-          proven: false, provenUserInvIdxs: [], lemmasByInv: new Map(), activePreExprs: [], suggestions: [],
+          proven: false, provenUserInvIdxs: [], lemmasByInv: new Map(), jointWithByInv: new Map(), activePreExprs: [], suggestions: [],
           stats: { candidatesTried: 0, surviving: 0, rounds: 0 },
         };
       }
 
-      const writtenState = new Set<string>(flow.transitions.flatMap((t) => Object.keys(t.apply.updates)));
+      const writtenState = new Set<string>(flow.transitions.flatMap((t) => [
+        ...Object.keys(t.apply.updates),
+        ...(t.to !== undefined ? ["status"] : []),
+      ]));
       const writtenActor = new Map<string, Set<string>>();
       const writtenRec = new Map<string, Set<string>>();
       for (const t of flow.transitions) {
@@ -986,7 +991,8 @@ async function verifySingleFlow(
         }
         for (const e of fEnums) {
           const orderedB = [...fBools.filter((fl) => fl.owner === e.owner), ...fBools.filter((fl) => fl.owner !== e.owner)];
-          for (const sym of (e.enumValues ?? []).slice(0, 5)) {
+          const orderedI = [...fInts.filter((x) => x.owner === e.owner), ...fInts.filter((x) => x.owner !== e.owner)];
+          for (const sym of (e.enumValues ?? []).slice(0, 6)) {
             const sIdx = enc.symbolIndex.get(sym);
             if (sIdx === undefined) continue;
             const eqPre = `(= ${e.preVar} ${smtInt(sIdx)})`;
@@ -998,18 +1004,54 @@ async function verifySingleFlow(
               pushCand({ label: `${e.label} !== ${JSON.stringify(sym)} || ${fl.label}`, preExpr: `(=> ${eqPre} ${fl.preVar})`, postExpr: `(=> ${eqPost} ${fl.postVar})` });
               scalarFullCount += 3;
             }
+            for (const x of orderedI) {
+              if (scalarFullCount >= 195) break;
+              pushCand({ label: `${e.label} !== ${JSON.stringify(sym)} || ${x.label} === 0`, preExpr: `(=> ${eqPre} (= ${x.preVar} 0))`, postExpr: `(=> ${eqPost} (= ${x.postVar} 0))` });
+              scalarFullCount++;
+            }
+          }
+        }
+        // Pairwise integer orderings (a <= b) and bool-switched linear param offsets (x === (fl ? p.a ± p.c : p.a))
+        for (const a of fInts) {
+          for (const b of fInts) {
+            if (a === b || scalarFullCount >= 220) continue;
+            pushCand({ label: `${a.label} <= ${b.label}`, preExpr: `(<= ${a.preVar} ${b.preVar})`, postExpr: `(<= ${a.postVar} ${b.postVar})` });
+            scalarFullCount++;
+          }
+        }
+        if (intParams.length >= 2) {
+          for (const x of fInts) {
+            for (const fl of fBools) {
+              if (x.owner !== fl.owner || scalarFullCount >= 252) continue;
+              for (const pa of intParams.slice(0, 4)) {
+                for (const pc of intParams.slice(0, 4)) {
+                  if (pa === pc || scalarFullCount >= 252) continue;
+                  pushCand({
+                    label: `${x.label} === (${fl.label} ? p.${pa.name} - p.${pc.name} : p.${pa.name})`,
+                    preExpr: `(= ${x.preVar} (ite ${fl.preVar} (- ${pNames[pa.name]} ${pNames[pc.name]}) ${pNames[pa.name]}))`,
+                    postExpr: `(= ${x.postVar} (ite ${fl.postVar} (- ${pNames[pa.name]} ${pNames[pc.name]}) ${pNames[pa.name]}))`,
+                  });
+                  pushCand({
+                    label: `${x.label} === (${fl.label} ? p.${pa.name} + p.${pc.name} : p.${pa.name})`,
+                    preExpr: `(= ${x.preVar} (ite ${fl.preVar} (+ ${pNames[pa.name]} ${pNames[pc.name]}) ${pNames[pa.name]}))`,
+                    postExpr: `(= ${x.postVar} (ite ${fl.postVar} (+ ${pNames[pa.name]} ${pNames[pc.name]}) ${pNames[pa.name]}))`,
+                  });
+                  scalarFullCount += 2;
+                }
+              }
+            }
           }
         }
         for (const fl of fBools) {
           for (const bp of boolParams) {
-            if (scalarFullCount >= 180) break;
+            if (scalarFullCount >= 270) break;
             pushCand({ label: `!${fl.label} || p.${bp.name}`, preExpr: `(=> ${fl.preVar} ${pNames[bp.name]})`, postExpr: `(=> ${fl.postVar} ${pNames[bp.name]})` });
             pushCand({ label: `!${fl.label} || !p.${bp.name}`, preExpr: `(=> ${fl.preVar} (not ${pNames[bp.name]}))`, postExpr: `(=> ${fl.postVar} (not ${pNames[bp.name]}))` });
             pushCand({ label: `${fl.label} || p.${bp.name}`, preExpr: `(=> (not ${fl.preVar}) ${pNames[bp.name]})`, postExpr: `(=> (not ${fl.postVar}) ${pNames[bp.name]})` });
             scalarFullCount += 3;
           }
           for (const x of fInts) {
-            if (scalarFullCount >= 196) break;
+            if (scalarFullCount >= 290) break;
             pushCand({ label: `${fl.label} || ${x.label} === 0`, preExpr: `(=> (not ${fl.preVar}) (= ${x.preVar} 0))`, postExpr: `(=> (not ${fl.postVar}) (= ${x.postVar} 0))` });
             pushCand({ label: `!${fl.label} || ${x.label} === 0`, preExpr: `(=> ${fl.preVar} (= ${x.preVar} 0))`, postExpr: `(=> ${fl.postVar} (= ${x.postVar} 0))` });
             pushCand({ label: `${fl.label} || ${x.label} >= 1`, preExpr: `(=> (not ${fl.preVar}) (>= ${x.preVar} 1))`, postExpr: `(=> (not ${fl.postVar}) (>= ${x.postVar} 1))` });
@@ -1317,7 +1359,7 @@ async function verifySingleFlow(
           }
         }
 
-        // Family 3: Param comparisons (a <= p.k, a < p.k)
+        // Family 3: Param comparisons (a <= p.k, a < p.k) and bool-switched linear param offsets
         famCount = 0;
         for (const a of ints) {
           const av = parseSmtInt(a.rawVal ?? "0");
@@ -1329,6 +1371,39 @@ async function verifySingleFlow(
               famCount++;
               pushCand({ label: `${a.label} < p.${p.name}`, preExpr: `(< ${a.preVar} ${pNames[p.name]})`, postExpr: `(< ${a.postVar} ${pNames[p.name]})` });
               famCount++;
+            }
+          }
+        }
+        if (intParams.length >= 2) {
+          let linCount = 0;
+          for (const x of ints) {
+            const xv = parseSmtInt(x.rawVal ?? "0");
+            for (const fl of bools) {
+              if (x.owner !== fl.owner || linCount >= 24) continue;
+              const flv = fl.rawVal === "true";
+              for (const pa of intParams.slice(0, 4)) {
+                const pav = parseSmtInt(witnessVals.get(pNames[pa.name]) ?? "0");
+                for (const pc of intParams.slice(0, 4)) {
+                  if (pa === pc || linCount >= 24) continue;
+                  const pcv = parseSmtInt(witnessVals.get(pNames[pc.name]) ?? "0");
+                  if (xv !== (flv ? pav - pcv : pav)) {
+                    pushCand({
+                      label: `${x.label} === (${fl.label} ? p.${pa.name} - p.${pc.name} : p.${pa.name})`,
+                      preExpr: `(= ${x.preVar} (ite ${fl.preVar} (- ${pNames[pa.name]} ${pNames[pc.name]}) ${pNames[pa.name]}))`,
+                      postExpr: `(= ${x.postVar} (ite ${fl.postVar} (- ${pNames[pa.name]} ${pNames[pc.name]}) ${pNames[pa.name]}))`,
+                    });
+                    linCount++;
+                  }
+                  if (xv !== (flv ? pav + pcv : pav) && linCount < 24) {
+                    pushCand({
+                      label: `${x.label} === (${fl.label} ? p.${pa.name} + p.${pc.name} : p.${pa.name})`,
+                      preExpr: `(= ${x.preVar} (ite ${fl.preVar} (+ ${pNames[pa.name]} ${pNames[pc.name]}) ${pNames[pa.name]}))`,
+                      postExpr: `(= ${x.postVar} (ite ${fl.postVar} (+ ${pNames[pa.name]} ${pNames[pc.name]}) ${pNames[pa.name]}))`,
+                    });
+                    linCount++;
+                  }
+                }
+              }
             }
           }
         }
@@ -1377,7 +1452,7 @@ async function verifySingleFlow(
           }
         }
 
-        // Family 5: Unary booleans (!b, b), boolean implications (!b1 || b2, !b1 || !b2), and bool-implies-zero (b || x === 0, !b || x === 0)
+        // Family 5: Unary booleans (!b, b), boolean disjunctions/implications (!b1 || b2, !b1 || !b2, b1 || b2), and bool-implies-zero
         famCount = 0;
         for (const a of bools) {
           if (a.rawVal === "true") {
@@ -1385,16 +1460,25 @@ async function verifySingleFlow(
           } else if (a.rawVal === "false") {
             pushCand({ label: a.label, preExpr: a.preVar, postExpr: a.postVar });
           }
-          if (a.rawVal !== "true") continue;
           const orderedBools = [...bools.filter((b) => b.owner === a.owner), ...bools.filter((b) => b.owner !== a.owner)];
-          for (const b of orderedBools) {
-            if (a === b || famCount >= 28) continue;
-            if (b.rawVal === "false") {
-              pushCand({ label: `!${a.label} || ${b.label}`, preExpr: `(=> ${a.preVar} ${b.preVar})`, postExpr: `(=> ${a.postVar} ${b.postVar})` });
-              famCount++;
-            } else if (b.rawVal === "true" && a.label < b.label) {
-              pushCand({ label: `!${a.label} || !${b.label}`, preExpr: `(=> ${a.preVar} (not ${b.preVar}))`, postExpr: `(=> ${a.postVar} (not ${b.postVar}))` });
-              famCount++;
+          if (a.rawVal === "true") {
+            for (const b of orderedBools) {
+              if (a === b || famCount >= 32) continue;
+              if (b.rawVal === "false") {
+                pushCand({ label: `!${a.label} || ${b.label}`, preExpr: `(=> ${a.preVar} ${b.preVar})`, postExpr: `(=> ${a.postVar} ${b.postVar})` });
+                famCount++;
+              } else if (b.rawVal === "true" && a.label < b.label) {
+                pushCand({ label: `!${a.label} || !${b.label}`, preExpr: `(=> ${a.preVar} (not ${b.preVar}))`, postExpr: `(=> ${a.postVar} (not ${b.postVar}))` });
+                famCount++;
+              }
+            }
+          } else if (a.rawVal === "false") {
+            for (const b of orderedBools) {
+              if (a === b || famCount >= 32) continue;
+              if (b.rawVal === "false" && a.label < b.label) {
+                pushCand({ label: `${a.label} || ${b.label}`, preExpr: `(or ${a.preVar} ${b.preVar})`, postExpr: `(or ${a.postVar} ${b.postVar})` });
+                famCount++;
+              }
             }
           }
         }
@@ -1498,8 +1582,16 @@ async function verifySingleFlow(
           }
           for (const a of ints) {
             const av = parseSmtInt(a.rawVal ?? "0");
+            if (av !== 0 && famCount < 54) {
+              pushCand({
+                label: `${e.label} !== ${JSON.stringify(sym)} || ${a.label} === 0`,
+                preExpr: `(=> ${eqPre} (= ${a.preVar} 0))`,
+                postExpr: `(=> ${eqPost} (= ${a.postVar} 0))`,
+              });
+              famCount++;
+            }
             for (const b of ints) {
-              if (a === b || famCount >= 48) continue;
+              if (a === b || famCount >= 54) continue;
               const bv = parseSmtInt(b.rawVal ?? "0");
               if (av >= bv) {
                 pushCand({
@@ -1508,7 +1600,7 @@ async function verifySingleFlow(
                   postExpr: `(=> ${eqPost} (< ${a.postVar} ${b.postVar}))`,
                 });
                 famCount++;
-                if (av > bv && famCount < 48) {
+                if (av > bv && famCount < 54) {
                   pushCand({
                     label: `${e.label} !== ${JSON.stringify(sym)} || ${a.label} <= ${b.label}`,
                     preExpr: `(=> ${eqPre} (<= ${a.preVar} ${b.preVar}))`,
@@ -1538,7 +1630,7 @@ async function verifySingleFlow(
 
       if (cands.length === 0) {
         return {
-          proven: false, provenUserInvIdxs: [], lemmasByInv: new Map(), activePreExprs: [], suggestions: [],
+          proven: false, provenUserInvIdxs: [], lemmasByInv: new Map(), jointWithByInv: new Map(), activePreExprs: [], suggestions: [],
           stats: { candidatesTried: 0, surviving: 0, rounds: 0 },
         };
       }
@@ -1552,7 +1644,7 @@ async function verifySingleFlow(
       let active = cands.filter((_, idx) => baseChecks[idx].status === "unsat");
       if (active.length === 0) {
         return {
-          proven: false, provenUserInvIdxs: [], lemmasByInv: new Map(), activePreExprs: [], suggestions: [],
+          proven: false, provenUserInvIdxs: [], lemmasByInv: new Map(), jointWithByInv: new Map(), activePreExprs: [], suggestions: [],
           stats: { candidatesTried: cands.length, surviving: 0, rounds: 0 },
         };
       }
@@ -1602,7 +1694,7 @@ async function verifySingleFlow(
       if (!houdiniConverged || (active.length === 0 && activeUserInvs.length === 0)) {
         // Soundness: never suggest unverified base-only candidates that might be false in reachable states.
         return {
-          proven: false, provenUserInvIdxs: [], lemmasByInv: new Map(), activePreExprs: [], suggestions: [],
+          proven: false, provenUserInvIdxs: [], lemmasByInv: new Map(), jointWithByInv: new Map(), activePreExprs: [], suggestions: [],
           stats: { candidatesTried: cands.length, surviving: 0, rounds },
         };
       }
@@ -1610,9 +1702,11 @@ async function verifySingleFlow(
       // Every surviving member of (activeUserInvs ∪ active) is now soundly proven for all reachable states!
       const provenUserInvIdxs = activeUserInvs.map((u) => u.idx);
       const lemmasByInv = new Map<number, string[]>();
+      const jointWithByInv = new Map<number, string[]>();
       if (provenUserInvIdxs.length > 0) {
+        const knownInvPreExprs = knownProvenInvs.map((pi) => enc.invariantExpr(pi, pre, pNames));
         const baseInvPreExprs = [
-          ...knownProvenInvs.map((pi) => enc.invariantExpr(pi, pre, pNames)),
+          ...knownInvPreExprs,
           ...activeUserInvs.map((u) => u.preExpr),
         ];
         const poolMap = new Map<string, { label: string; preExpr: string }>();
@@ -1628,6 +1722,7 @@ async function verifySingleFlow(
           if (qa !== qb) return qa - qb;
           return a.label.length - b.label.length;
         });
+        const minimalByInv = new Map<number, Array<{ label: string; preExpr: string }>>();
         for (const u of activeUserInvs) {
           const minimal = [...sortedPool];
           for (let k = minimal.length - 1; k >= 0; k--) {
@@ -1638,7 +1733,23 @@ async function verifySingleFlow(
             }]);
             if (r.status === "unsat") minimal.splice(k, 1);
           }
+          minimalByInv.set(u.idx, minimal);
           lemmasByInv.set(u.idx, minimal.map((c) => c.label));
+        }
+        if (activeUserInvs.length > 1) {
+          const soloQueries = activeUserInvs.map((u) => {
+            const minPre = (minimalByInv.get(u.idx) ?? []).map((c) => c.preExpr);
+            return {
+              decls: allArgDecls,
+              assertions: [smtAnd([...knownInvPreExprs, u.preExpr, ...minPre]), smtOr(actionTransExprs), `(not ${u.postExpr})`],
+            };
+          });
+          const soloRes = await backend.runBatch(sharedPreamble, soloQueries);
+          activeUserInvs.forEach((u, idx) => {
+            if (soloRes[idx]?.status !== "unsat") {
+              jointWithByInv.set(u.idx, activeUserInvs.filter((o) => o.idx !== u.idx).map((o) => o.inv.name));
+            }
+          });
         }
       }
 
@@ -1649,6 +1760,7 @@ async function verifySingleFlow(
           proven: true,
           provenUserInvIdxs,
           lemmasByInv,
+          jointWithByInv,
           activePreExprs: active.map((c) => ({ label: c.label, preExpr: c.preExpr })),
           suggestions: [],
           stats: { candidatesTried: cands.length, surviving: active.length, rounds },
@@ -1664,6 +1776,7 @@ async function verifySingleFlow(
         proven: false,
         provenUserInvIdxs,
         lemmasByInv,
+        jointWithByInv,
         activePreExprs: active.map((c) => ({ label: c.label, preExpr: c.preExpr })),
         suggestions: novelSuggestions,
         stats: { candidatesTried: cands.length, surviving: active.length, rounds },
@@ -1806,9 +1919,11 @@ async function verifySingleFlow(
             const uInv = flow.invariants[uIdx];
             knownProvenInvs.push(uInv);
             const uLemmas = synth.lemmasByInv.get(uIdx) ?? [];
+            const uJoint = synth.jointWithByInv.get(uIdx) ?? [];
             resultByIdx.set(uIdx, {
               name: uInv.name, source: uInv.source, status: "proven", proofMethod: "houdini-synthesis",
               ...(uLemmas.length > 0 ? { autoLemmas: uLemmas } : {}),
+              ...(uJoint.length > 0 ? { provedJointlyWith: uJoint } : {}),
               durationMs: synthMs,
             });
             madeProgress = true;
@@ -1844,9 +1959,11 @@ async function verifySingleFlow(
             const uInv = flow.invariants[uIdx];
             knownProvenInvs.push(uInv);
             const uLemmas = synth.lemmasByInv.get(uIdx) ?? [];
+            const uJoint = synth.jointWithByInv.get(uIdx) ?? [];
             resultByIdx.set(uIdx, {
               name: uInv.name, source: uInv.source, status: "proven", proofMethod: "houdini-synthesis",
               ...(uLemmas.length > 0 ? { autoLemmas: uLemmas } : {}),
+              ...(uJoint.length > 0 ? { provedJointlyWith: uJoint } : {}),
               durationMs: fullMs,
             });
             madeProgress = true;

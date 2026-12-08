@@ -31,6 +31,7 @@ interface SmtEnv {
   collectionLocals?: Record<string, Record<string, string>[]>;
   scalarLocals?: Record<string, string>;
   helperDepth?: number;
+  helperName?: string;
 }
 
 const BIN_OPS: Partial<Record<ts.SyntaxKind, (l: string, r: string) => string>> = {
@@ -382,6 +383,18 @@ export function createSmtEncoder(flow: ParsedFlow) {
               callActorLocals[pName] = env.snap.s;
               continue;
             }
+            if (argExpr.text === env.bindings.p) {
+              callActorLocals[pName] = env.pNames;
+              continue;
+            }
+            if (argExpr.text === env.bindings.d && env.derivedNames) {
+              callActorLocals[pName] = env.derivedNames;
+              continue;
+            }
+            if (argExpr.text === env.bindings.args && env.argNames) {
+              callActorLocals[pName] = env.argNames;
+              continue;
+            }
             if (argExpr.text === env.bindings.record && env.currentRecord) {
               callActorLocals[pName] = env.currentRecord;
               continue;
@@ -412,6 +425,7 @@ export function createSmtEncoder(flow: ParsedFlow) {
           collectionLocals: callCollections,
           scalarLocals: callScalars,
           helperDepth: depth + 1,
+          helperName: fnName,
         };
         const bodySmt = wrapLocals(helper.fnBody.locals, helperEnv, (he) => compileExpr(helper.fnBody.returnExpr, he));
         return pairs.reduceRight((acc, [sym, v]) => `(let ((${sym} ${v})) ${acc})`, bodySmt);
@@ -439,6 +453,7 @@ export function createSmtEncoder(flow: ParsedFlow) {
         const cb = unwrap(e.arguments[0]) as ts.ArrowFunction;
         const accName = cb.parameters[0].name.getText();
         const itemName = cb.parameters[1].name.getText();
+        const idxName = cb.parameters[2]?.name.getText();
         const cbBody = parseCallbackBody(cb);
         const items = resolveCollection(e.expression.expression, env);
         let exprAcc = e.arguments[1] ? compileExpr(e.arguments[1], env) : "0";
@@ -446,7 +461,11 @@ export function createSmtEncoder(flow: ParsedFlow) {
           const sym = `__red_${accName}_${i}`;
           const itemEnv: SmtEnv = {
             ...env,
-            scalarLocals: { ...env.scalarLocals, [accName]: sym },
+            scalarLocals: {
+              ...env.scalarLocals,
+              [accName]: sym,
+              ...(idxName ? { [idxName]: smtInt(i) } : {}),
+            },
             actorLocals: { ...env.actorLocals, [itemName]: items[i] },
           };
           const step = wrapLocals(cbBody.locals, itemEnv, (le) => compileExpr(cbBody.returnExpr, le));
@@ -490,7 +509,11 @@ export function createSmtEncoder(flow: ParsedFlow) {
         if (typeof cv === "string") return smtInt(internSymbol(cv));
         return smtInt(cv);
       }
-      throw new Error(`Unknown identifier: "${e.text}"`);
+      throw new Error(
+        env.helperName
+          ? `Unknown identifier: "${e.text}" in helper "${env.helperName}"`
+          : `Unknown identifier: "${e.text}"`,
+      );
     }
 
     if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(unwrap(e.expression))) {
