@@ -2440,4 +2440,162 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("v0.5.23: anti-vacuity --assume + --exclude attribution & enum-FK / affine-actor / sentinel-lock Houdini templates", async () => {
+    // 1. 3-term affine conservation with actor-stage count + accurate --assume + partial --exclude attribution
+    const rateLimitSrc = `
+      import { defineFlow } from "invar-ts";
+      export const RateLimitAffineFlow = defineFlow({
+        name: "RateLimitAffineFlow",
+        states: ["active"] as const,
+        params: { fixEnabled: { type: "bool" }, quota: { type: "int", min: 1, max: 3 } },
+        actors: { req: { count: 2, initial: { stage: "idle" as "idle" | "verifying" } } },
+        initial: (p) => ({ tokens: p.quota, completed: 0 }),
+        invariants: {
+          withinQuota: ({ s, p }) => s.completed <= p.quota,
+        },
+        transitions: (t) => ({
+          enter: t.on({
+            from: "active",
+            actor: "req",
+            guard: ({ s, p, actor }) => actor.stage === "idle" && (p.fixEnabled ? s.tokens >= 1 : s.tokens >= 0),
+            apply: ({ s, p }) => ({ ...s, tokens: p.fixEnabled ? s.tokens - 1 : s.tokens }),
+            applyActor: ({ actor }) => ({ ...actor, stage: "verifying" }),
+          }),
+          finish: t.on({
+            from: "active",
+            actor: "req",
+            guard: ({ actor }) => actor.stage === "verifying",
+            apply: ({ s, p }) => ({ ...s, tokens: p.fixEnabled ? s.tokens : s.tokens - 1, completed: s.completed + 1 }),
+            applyActor: ({ actor }) => ({ ...actor, stage: "idle" }),
+          }),
+          fixOnly: t.on({
+            from: "active",
+            guard: ({ p }) => p.fixEnabled,
+          }),
+        }),
+      });
+    `;
+    const [repRateFix] = await verifyFlowSource(rateLimitSrc, "rate-limit-affine.flow.ts", {
+      replay: false,
+      kInduction: 1,
+      assume: { fixEnabled: true },
+    });
+    assert.equal(repRateFix.results[0].status, "proven");
+    assert.ok(
+      repRateFix.results[0].autoLemmas?.some((l) => l.includes("s.tokens + s.completed + actors.req.filter")),
+      `expected 3-term affine actor-count auto-lemma, got ${JSON.stringify(repRateFix.results[0].autoLemmas)}`,
+    );
+
+    const [repAttrib] = await verifyFlowSource(rateLimitSrc, "rate-limit-affine.flow.ts", {
+      replay: false,
+      kInduction: 1,
+      assume: { fixEnabled: false, quota: 1 },
+      excludeTransitions: ["enter[s.tokens=1]"],
+    });
+    const byName = new Map(repAttrib.reachability.map((r) => [r.transition, r]));
+    assert.equal(byName.get("enter")?.unreachableDueToExclude, true, "enter should be attributed to --exclude, not --assume");
+    assert.equal(byName.get("enter")?.disabledByAssume, undefined);
+    assert.equal(byName.get("finish")?.unreachableDueToExclude, true, "finish should be attributed to --exclude, not --assume");
+    assert.equal(byName.get("fixOnly")?.disabledByAssume, true, "fixOnly should still be attributed to --assume");
+
+    // 2. Enum-guarded cross-table FK liveness + optional apply
+    const enumFkSrc = `
+      import { defineFlow } from "invar-ts";
+      export const EnumFkSocketFlow = defineFlow({
+        name: "EnumFkSocketFlow",
+        states: ["active"] as const,
+        records: {
+          sessions: { count: 2, initial: () => ({ alive: true }) },
+          sockets: { count: 2, initial: () => ({ kind: "none" as "none" | "cookie", credId: -1 }) },
+        },
+        initial: () => ({ staleUse: false }),
+        invariants: { noStaleUse: ({ s }) => !s.staleUse },
+        transitions: (t) => ({
+          connect: t.on({
+            from: "active",
+            args: { sock: { type: "index", record: "sockets" }, sess: { type: "index", record: "sessions" } },
+            guard: ({ records, args }) => records.sockets[args.sock].kind === "none" && records.sessions[args.sess].alive,
+            applyRecords: {
+              sockets: { at: ({ args }) => args.sock, update: ({ args }) => ({ kind: "cookie" as "none" | "cookie", credId: args.sess }) },
+            },
+          }),
+          revoke: t.on({
+            from: "active",
+            args: { sess: { type: "index", record: "sessions" } },
+            guard: ({ records, args }) => records.sessions[args.sess].alive,
+            applyRecords: {
+              sessions: { at: ({ args }) => args.sess, update: () => ({ alive: false }) },
+              sockets: {
+                where: ({ record, args }) => record.kind === "cookie" && record.credId === args.sess,
+                update: () => ({ kind: "none" as "none" | "cookie", credId: -1 }),
+              },
+            },
+          }),
+          useSock: t.on({
+            from: "active",
+            args: { sock: { type: "index", record: "sockets" } },
+            guard: ({ records, args }) => records.sockets[args.sock].kind === "cookie",
+            apply: ({ s, records, args }) => ({
+              ...s,
+              staleUse: s.staleUse || !records.sessions[records.sockets[args.sock].credId].alive,
+            }),
+          }),
+        }),
+      });
+    `;
+    const [repFk] = await verifyFlowSource(enumFkSrc, "enum-fk-socket.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repFk.results[0].status, "proven");
+    assert.ok(
+      repFk.results[0].autoLemmas?.some((l) => l.includes('r.kind !== "cookie"') && l.includes("records.sessions[r.credId].alive")),
+      `expected enum-guarded cross-table FK auto-lemma, got ${JSON.stringify(repFk.results[0].autoLemmas)}`,
+    );
+
+    // 3. Sentinel-lock progress + per-symbol actor enum -> global bool
+    const sentinelSrc = `
+      import { defineFlow } from "invar-ts";
+      export const SentinelMigrationFlow = defineFlow({
+        name: "SentinelMigrationFlow",
+        states: ["active"] as const,
+        actors: { req: { count: 2, initial: { stage: "idle" as "idle" | "creating" | "ready" } } },
+        initial: () => ({ credExists: false, twofaReady: false, lockHolder: -1, bypassed: false }),
+        invariants: { noBypass: ({ s }) => !s.bypassed },
+        transitions: (t) => ({
+          enter: t.on({
+            from: "active",
+            actor: "req",
+            guard: ({ s, actor }) => actor.stage === "idle" && s.lockHolder === -1,
+            apply: ({ s, actorIndex }) => (s.credExists ? s : { ...s, lockHolder: actorIndex }),
+            applyActor: ({ s, actor }) => ({ ...actor, stage: s.credExists ? "ready" : "creating" }),
+          }),
+          createCred: t.on({
+            from: "active",
+            actor: "req",
+            guard: ({ s, actor, actorIndex }) => actor.stage === "creating" && !s.credExists && s.lockHolder === actorIndex,
+            apply: ({ s }) => ({ ...s, credExists: true }),
+          }),
+          finish2fa: t.on({
+            from: "active",
+            actor: "req",
+            guard: ({ s, actor, actorIndex }) => actor.stage === "creating" && s.credExists && s.lockHolder === actorIndex,
+            apply: ({ s }) => ({ ...s, twofaReady: true, lockHolder: -1 }),
+            applyActor: ({ actor }) => ({ ...actor, stage: "ready" }),
+          }),
+          signIn: t.on({
+            from: "active",
+            actor: "req",
+            guard: ({ s, actor }) => actor.stage === "ready" && s.credExists,
+            apply: ({ s }) => ({ ...s, bypassed: s.bypassed || !s.twofaReady }),
+            applyActor: ({ actor }) => ({ ...actor, stage: "idle" }),
+          }),
+        }),
+      });
+    `;
+    const [repSent] = await verifyFlowSource(sentinelSrc, "sentinel-migration.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repSent.results[0].status, "proven");
+    assert.ok(
+      repSent.results[0].autoLemmas?.some((l) => l.includes('a.stage !== "ready" || s.twofaReady')),
+      `expected per-symbol actor enum -> global bool auto-lemma, got ${JSON.stringify(repSent.results[0].autoLemmas)}`,
+    );
+  });
 });
