@@ -10,36 +10,159 @@ const outDir = path.join(__dirname, "dist");
 fs.rmSync(outDir, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
 
+const medusaRaceBuggyCode = `import { defineFlow } from "invar-ts";
+
+// Two concurrent capture requests read capturedAmount WITHOUT SELECT ... FOR UPDATE.
+// Both pass the remaining-balance check and commit — over-capturing the payment.
+export const ConcurrentCaptureBuggy = defineFlow({
+  name: "Concurrent Payment Capture (No Row Lock)",
+  states: ["open"] as const,
+  params: {
+    authorizedAmount: { min: 1 },
+  },
+  actors: {
+    request: {
+      count: 2,
+      initial: {
+        stage: "idle" as "idle" | "checked" | "committed",
+        plannedCapture: 0,
+      },
+    },
+  },
+  initial: () => ({
+    status: "open" as const,
+    capturedAmount: 0,
+  }),
+  invariants: {
+    capturedWithinAuthorized: ({ s, p }) => s.capturedAmount <= p.authorizedAmount,
+    nonNegativeCaptured: ({ s }) => s.capturedAmount >= 0,
+    plannedNonNegative: ({ actors }) => actors.request.every((r) => r.plannedCapture >= 0),
+  },
+  transitions: (t) => ({
+    checkRemainingBalance: t.on({
+      from: ["open"],
+      actor: "request",
+      args: { amount: "int" },
+      guard: ({ s, p, actor, args }) =>
+        actor.stage === "idle" &&
+        args.amount > 0 &&
+        s.capturedAmount + args.amount <= p.authorizedAmount,
+      applyActor: ({ args }) => ({
+        stage: "checked",
+        plannedCapture: args.amount,
+      }),
+    }),
+    commitCapture: t.on({
+      from: ["open"],
+      actor: "request",
+      guard: ({ actor }) => actor.stage === "checked",
+      apply: ({ s, actor }) => ({
+        ...s,
+        capturedAmount: s.capturedAmount + actor.plannedCapture,
+      }),
+      applyActor: ({ actor }) => ({ ...actor, stage: "committed" }),
+    }),
+  }),
+});
+`;
+
+const medusaRaceFixedCode = `import { defineFlow } from "invar-ts";
+
+// Fixed with SELECT ... FOR UPDATE: only one request holds the row lock at a time.
+// Z3 proves capturedAmount <= authorizedAmount for all amounts and unbounded steps.
+export const ConcurrentCaptureFixed = defineFlow({
+  name: "Concurrent Payment Capture (FOR UPDATE Lock)",
+  states: ["open"] as const,
+  params: {
+    authorizedAmount: { min: 1 },
+  },
+  actors: {
+    request: {
+      count: 2,
+      initial: {
+        stage: "idle" as "idle" | "locked" | "committed",
+        plannedCapture: 0,
+      },
+    },
+  },
+  initial: () => ({
+    status: "open" as const,
+    capturedAmount: 0,
+  }),
+  invariants: {
+    capturedWithinAuthorized: ({ s, p }) => s.capturedAmount <= p.authorizedAmount,
+    atMostOneLockHolder: ({ actors }) =>
+      actors.request.filter((r) => r.stage === "locked").length <= 1,
+    plannedWithinRemaining: ({ s, p, actors }) =>
+      actors.request.every(
+        (r) => r.stage !== "locked" || (r.plannedCapture > 0 && s.capturedAmount + r.plannedCapture <= p.authorizedAmount),
+      ),
+    nonNegativeCaptured: ({ s }) => s.capturedAmount >= 0,
+  },
+  transitions: (t) => ({
+    lockAndCheckBalance: t.on({
+      from: ["open"],
+      actor: "request",
+      args: { amount: "int" },
+      guard: ({ s, p, actor, others, args }) =>
+        actor.stage === "idle" &&
+        others.every((o) => o.stage !== "locked") &&
+        args.amount > 0 &&
+        s.capturedAmount + args.amount <= p.authorizedAmount,
+      applyActor: ({ args }) => ({
+        stage: "locked",
+        plannedCapture: args.amount,
+      }),
+    }),
+    commitAndUnlock: t.on({
+      from: ["open"],
+      actor: "request",
+      guard: ({ actor }) => actor.stage === "locked",
+      apply: ({ s, actor }) => ({
+        ...s,
+        capturedAmount: s.capturedAmount + actor.plannedCapture,
+      }),
+      applyActor: () => ({ stage: "committed", plannedCapture: 0 }),
+    }),
+  }),
+});
+`;
+
 const examples = [
   {
     id: "medusa-race-buggy",
-    label: "Medusa Race (Buggy)",
-    fileName: "medusa-concurrent-capture.buggy.flow.ts",
+    label: "Payment Race (Buggy)",
+    fileName: "concurrent-capture.buggy.flow.ts",
+    story: "Two concurrent capture requests both read capturedAmount = 0 before either writes, both pass the remaining-balance check, and together over-capture the payment.",
     fixId: "medusa-race-fixed",
-    code: fs.readFileSync(path.join(rootDir, "examples/medusa-concurrent-capture.buggy.flow.ts"), "utf8"),
+    code: medusaRaceBuggyCode,
   },
   {
     id: "medusa-race-fixed",
-    label: "Medusa Race (FOR UPDATE Fix)",
-    fileName: "medusa-concurrent-capture.fixed.flow.ts",
-    code: fs.readFileSync(path.join(rootDir, "examples/medusa-concurrent-capture.fixed.flow.ts"), "utf8"),
+    label: "Payment Race (FOR UPDATE Fix)",
+    fileName: "concurrent-capture.fixed.flow.ts",
+    story: "With a SELECT … FOR UPDATE row lock, only one request holds the capture lock at a time — Z3 proves over-capture is impossible for any authorized amount and any number of steps.",
+    code: medusaRaceFixedCode,
   },
   {
     id: "medusa-ledger",
-    label: "Medusa Payment Ledger",
+    label: "Payment Ledger",
     fileName: "medusa-payment-ledger.flow.ts",
+    story: "Models authorize, partial capture, refund, and cancel transitions — Z3 proves captured ≤ authorized and refunded ≤ captured across every possible sequence of amounts.",
     code: fs.readFileSync(path.join(rootDir, "examples/medusa-payment-ledger.flow.ts"), "utf8"),
   },
   {
     id: "bullmq-lease",
     label: "BullMQ Job Lease (3-ind)",
     fileName: "bullmq-job-lease.flow.ts",
+    story: "Two workers race to claim, stall, and complete a job with monotonic lock tokens — Z3 automatically proves via 3-induction that a stalled worker can never complete a re-claimed job.",
     code: fs.readFileSync(path.join(rootDir, "examples/bullmq-job-lease.flow.ts"), "utf8"),
   },
   {
     id: "auth-strategy-audit",
     label: "Auth Strategy (Enums + Records)",
     fileName: "auth-strategy-policy.flow.ts",
+    story: "A scoped API token reaches a profile update handler that only checks for an authenticated user instead of a session — Z3 produces the exact privilege escalation trace.",
     code: fs.readFileSync(path.join(rootDir, "skills/invar-audit/templates/auth-strategy-policy.flow.ts"), "utf8"),
   },
 ];

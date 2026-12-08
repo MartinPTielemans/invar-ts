@@ -7,6 +7,7 @@ interface PlaygroundExample {
   id: string;
   label: string;
   fileName: string;
+  story?: string;
   code: string;
   fixId?: string;
 }
@@ -16,9 +17,9 @@ declare const __PLAYGROUND_EXAMPLES__: PlaygroundExample[];
 const EXAMPLES: PlaygroundExample[] = __PLAYGROUND_EXAMPLES__;
 
 const PRESET_LABELS: Record<string, string> = {
-  "medusa-race-buggy": "Medusa Race · Buggy",
-  "medusa-race-fixed": "Medusa Race · Fixed",
-  "medusa-ledger": "Medusa Payment Ledger",
+  "medusa-race-buggy": "Payment Race · Buggy",
+  "medusa-race-fixed": "Payment Race · Fixed",
+  "medusa-ledger": "Payment Ledger",
   "bullmq-lease": "BullMQ Job Lease",
   "auth-strategy-audit": "Auth Strategy",
 };
@@ -541,6 +542,19 @@ function renderReport(report: FlowVerificationReport, showFix: boolean): string 
     `${report.totalDurationMs} ms`,
   ].join(" · ");
   const fix = showFix ? `<button class="btn sm danger js-load-fix" type="button">Load FOR UPDATE fix →</button>` : "";
+  const story =
+    currentExample && editor.value === currentExample.code && currentExample.story
+      ? `<p class="story-banner">${esc(currentExample.story)}</p>`
+      : "";
+  const boolSplit =
+    report.boolParamSplits?.length
+      ? `<div class="story-banner">${report.boolParamSplits
+          .map(
+            (sp) =>
+              `Param <code>${esc(sp.param)}</code>: <strong>${sp.violatedValue}</strong> → violated · <strong>${sp.oppositeValue}</strong> → ${sp.oppositeProven}/${sp.oppositeTotal} proven`,
+          )
+          .join(" · ")}</div>`
+      : "";
 
   const rest = report.results.filter((r) => r.status !== "violated");
   return `
@@ -552,6 +566,8 @@ function renderReport(report: FlowVerificationReport, showFix: boolean): string 
       </div>
       ${fix}
     </div>
+    ${story}
+    ${boolSplit}
     ${
       violated.length
         ? `<div class="section"><div class="section-label"><span>Counterexample</span><span>shortest path to violation</span></div>${violated.map(renderViolation).join("")}</div>`
