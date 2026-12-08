@@ -168,6 +168,34 @@ type StepOpts<T> = T extends TransitionDef<any, any, any, any, any, any, infer M
 }) : never;
 type NeedsOpts<T> = T extends TransitionDef<any, any, any, any, any, any, infer M, infer ActorKey> ? M extends ArgsSchema<any> ? true : ActorKey extends string ? true : false : false;
 type OptArgs<T> = NeedsOpts<T> extends true ? [StepOpts<T>] : [StepOpts<T>?];
+export type TryStepFailureReason = "unknown_transition" | "invalid_status" | "invalid_args" | "invalid_actor_index" | "guard_rejected" | "invalid_record_target" | "invariant_violated";
+export type TryStepResult<State, P extends ParamsSchema, A extends ActorsSchema, R extends RecordsSchema, D extends DerivedValues, InvKey extends string> = {
+    readonly ok: true;
+    readonly next: FlowInstanceState<State, P, A, R>;
+    readonly derived: ResolvedDerived<D>;
+} | {
+    readonly ok: false;
+    readonly reason: TryStepFailureReason;
+    readonly message: string;
+    readonly violated?: readonly InvKey[];
+};
+export type HydrateInput<State, P extends ParamsSchema, A extends ActorsSchema, R extends RecordsSchema = Record<never, never>> = {
+    s: State;
+    actors?: {
+        [K in keyof A]?: readonly WidenRec<ActorInitRow<A[K]["initial"]>>[];
+    };
+    records?: {
+        [K in keyof R]?: readonly WidenRec<R[K]>[];
+    };
+} & (keyof P extends never ? {
+    p?: ResolvedParams<P>;
+} : {
+    p: ResolvedParams<P>;
+});
+export interface HydrateOptions {
+    /** Verify all flow invariants against the hydrated state (default: true). */
+    verifyInvariants?: boolean;
+}
 export interface CompiledFlow<S extends string, State extends FlowStateBase<S>, P extends ParamsSchema, A extends ActorsSchema, R extends RecordsSchema, D extends DerivedValues, InvKey extends string, Transitions extends Record<string, TransitionDef<State, S, P, A, R, D, any, any>>> {
     readonly name: string;
     readonly source?: string;
@@ -178,9 +206,17 @@ export interface CompiledFlow<S extends string, State extends FlowStateBase<S>, 
     readonly transitions: Transitions;
     init(...args: keyof P extends never ? [] : [params: ResolvedParams<P>]): FlowInstanceState<State, P, A, R>;
     initUnchecked(...args: keyof P extends never ? [] : [params: ResolvedParams<P>]): FlowInstanceState<State, P, A, R>;
+    /** Reconstruct a typed flow instance from persisted/DB state so proven transitions can run directly in production handlers. */
+    hydrate(input: HydrateInput<State, P, A, R>, opts?: HydrateOptions): FlowInstanceState<State, P, A, R>;
     derive(inst: FlowInstanceState<State, P, A, R>): ResolvedDerived<D>;
     can<K extends keyof Transitions>(inst: FlowInstanceState<State, P, A, R>, action: K, ...opts: OptArgs<Transitions[K]>): boolean;
+    /** Return transition names currently allowed from `inst` (checks `from` and, for argless transitions, `guard`). */
+    allowedTransitions(inst: FlowInstanceState<State, P, A, R>, opts?: {
+        actorIndex?: number;
+    }): (keyof Transitions)[];
     step<K extends keyof Transitions>(inst: FlowInstanceState<State, P, A, R>, action: K, ...opts: OptArgs<Transitions[K]>): FlowInstanceState<State, P, A, R>;
+    /** Non-throwing production transition executor returning a discriminated result union. */
+    tryStep<K extends keyof Transitions>(inst: FlowInstanceState<State, P, A, R>, action: K, ...opts: OptArgs<Transitions[K]>): TryStepResult<State, P, A, R, D, InvKey>;
     stepUnchecked<K extends keyof Transitions>(inst: FlowInstanceState<State, P, A, R>, action: K, ...opts: OptArgs<Transitions[K]>): FlowInstanceState<State, P, A, R>;
     checkInvariants(inst: FlowInstanceState<State, P, A, R>): {
         ok: true;

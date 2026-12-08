@@ -16,7 +16,7 @@ export function defineFlow(config) {
             .map(([name]) => name);
         return violated.length === 0 ? { ok: true } : { ok: false, violated };
     }
-    function createInitial(p) {
+    function validateParams(p) {
         for (const [k, spec] of Object.entries(config.params ?? {})) {
             const val = p[k];
             if (spec.enum) {
@@ -35,6 +35,9 @@ export function defineFlow(config) {
         if (config.paramConstraints && !config.paramConstraints(p)) {
             throw new Error(`[${config.name}] Params violate paramConstraints`);
         }
+    }
+    function createInitial(p) {
+        validateParams(p);
         const rawS = typeof config.initial === "function" ? { ...config.initial(p) } : { ...config.initial };
         const s = (rawS.status === undefined && config.states.length === 1
             ? { status: config.states[0], ...rawS }
@@ -48,6 +51,48 @@ export function defineFlow(config) {
             Array.from({ length: def.count }, (_, idx) => typeof def.initial === "function" ? { ...def.initial(idx, p) } : { ...def.initial }),
         ]));
         return { s, p, actors, records };
+    }
+    function hydrate(input, opts) {
+        const p = (input.p ?? {});
+        validateParams(p);
+        const base = createInitial(p);
+        const rawS = { ...input.s };
+        const resolvedStatus = (rawS.status ?? (config.states.length === 1 ? config.states[0] : undefined));
+        if (resolvedStatus === undefined || !config.states.includes(resolvedStatus)) {
+            throw new Error(`[${config.name}] Invalid hydrated status ${JSON.stringify(rawS.status)} (expected one of: ${config.states.join(", ")})`);
+        }
+        const s = { ...rawS, status: resolvedStatus };
+        const actors = { ...base.actors };
+        if (input.actors) {
+            for (const [k, def] of Object.entries(config.actors ?? {})) {
+                const provided = input.actors[k];
+                if (provided !== undefined) {
+                    if (provided.length !== def.count) {
+                        throw new Error(`[${config.name}] Hydrated actor group "${k}" has length ${provided.length}, expected ${def.count}`);
+                    }
+                    actors[k] = provided.map((row) => ({ ...row }));
+                }
+            }
+        }
+        const records = { ...(base.records ?? {}) };
+        if (input.records) {
+            for (const [k, def] of Object.entries(config.records ?? {})) {
+                const provided = input.records[k];
+                if (provided !== undefined) {
+                    if (provided.length !== def.count) {
+                        throw new Error(`[${config.name}] Hydrated record table "${k}" has length ${provided.length}, expected ${def.count}`);
+                    }
+                    records[k] = provided.map((row) => ({ ...row }));
+                }
+            }
+        }
+        const inst = { s, p, actors, records };
+        if (opts?.verifyInvariants !== false) {
+            const inv = checkInvariants(inst);
+            if (!inv.ok)
+                throw new Error(`[${config.name}] Hydrated state violates: ${inv.violated.join(", ")}`);
+        }
+        return inst;
     }
     function validateArgs(inst, t, args) {
         if (!t.args)
@@ -148,19 +193,33 @@ export function defineFlow(config) {
             return false;
         return typeof from === "string" ? from === resolved : from.includes(resolved);
     };
-    function applyRaw(inst, action, opts) {
+    function tryApplyRaw(inst, action, opts) {
         const t = transitions[action];
-        if (!t || !fromMatches(t.from, inst.s.status))
-            throw new Error(`[${config.name}] Transition "${String(action)}" not allowed from "${inst.s.status}"`);
+        if (!t) {
+            return { ok: false, reason: "unknown_transition", message: `[${config.name}] Unknown transition "${String(action)}"` };
+        }
+        if (!fromMatches(t.from, inst.s.status)) {
+            return { ok: false, reason: "invalid_status", message: `[${config.name}] Transition "${String(action)}" not allowed from "${inst.s.status}"` };
+        }
+        if (t.actor) {
+            const list = inst.actors[t.actor];
+            const idx = opts?.actorIndex ?? 0;
+            if (!list || idx < 0 || idx >= list.length) {
+                return { ok: false, reason: "invalid_actor_index", message: `[${config.name}] Invalid actorIndex ${idx}` };
+            }
+        }
         const argErr = validateArgs(inst, t, opts?.args);
-        if (argErr)
-            throw new Error(`[${config.name}] ${argErr}`);
+        if (argErr) {
+            return { ok: false, reason: "invalid_args", message: `[${config.name}] ${argErr}` };
+        }
         const ctx = buildCtx(inst, t, opts);
-        if (t.guard && !t.guard(ctx))
-            throw new Error(`[${config.name}] Guard rejected "${String(action)}"`);
+        if (t.guard && !t.guard(ctx)) {
+            return { ok: false, reason: "guard_rejected", message: `[${config.name}] Guard rejected "${String(action)}"` };
+        }
         const recordTargets = resolveRecordTargets(inst, t, ctx);
-        if (typeof recordTargets === "string")
-            throw new Error(`[${config.name}] ${recordTargets}`);
+        if (typeof recordTargets === "string") {
+            return { ok: false, reason: "invalid_record_target", message: `[${config.name}] ${recordTargets}` };
+        }
         const applied = t.apply ? t.apply(ctx) : inst.s;
         const nextActors = { ...inst.actors };
         if (t.actor && t.applyActor) {
@@ -186,7 +245,14 @@ export function defineFlow(config) {
                 nextRecords[key] = recs[key].map((item, i) => (i === idx ? { ...updated } : item));
             }
         }
-        return { s: { ...applied, status: t.to ?? applied.status }, p: inst.p, actors: nextActors, records: nextRecords };
+        const next = { s: { ...applied, status: t.to ?? applied.status }, p: inst.p, actors: nextActors, records: nextRecords };
+        return { ok: true, next };
+    }
+    function applyRaw(inst, action, opts) {
+        const res = tryApplyRaw(inst, action, opts);
+        if (!res.ok)
+            throw new Error(res.message);
+        return res.next;
     }
     return {
         name: config.name,
@@ -204,11 +270,18 @@ export function defineFlow(config) {
                 throw new Error(`[${config.name}] Initial state violates: ${inv.violated.join(", ")}`);
             return inst;
         },
+        hydrate,
         derive,
         can(inst, action, ...opts) {
             const t = transitions[action];
             if (!t || !fromMatches(t.from, inst.s.status))
                 return false;
+            if (t.actor) {
+                const list = inst.actors[t.actor];
+                const idx = opts[0]?.actorIndex ?? 0;
+                if (!list || idx < 0 || idx >= list.length)
+                    return false;
+            }
             if (validateArgs(inst, t, opts[0]?.args))
                 return false;
             const ctx = buildCtx(inst, t, opts[0]);
@@ -218,6 +291,43 @@ export function defineFlow(config) {
                 return false;
             return true;
         },
+        allowedTransitions(inst, opts) {
+            const allowed = [];
+            for (const [k, t] of Object.entries(transitions)) {
+                if (!fromMatches(t.from, inst.s.status))
+                    continue;
+                // Parameterized transitions can't be guard-evaluated without args, so treat as status-eligible.
+                if (t.args && Object.keys(t.args).length > 0) {
+                    allowed.push(k);
+                    continue;
+                }
+                if (t.actor) {
+                    const list = inst.actors[t.actor];
+                    if (!list || list.length === 0)
+                        continue;
+                    const indices = opts?.actorIndex !== undefined ? [opts.actorIndex] : list.map((_, idx) => idx);
+                    const ok = indices.some((idx) => {
+                        if (idx < 0 || idx >= list.length)
+                            return false;
+                        const ctx = buildCtx(inst, t, { actorIndex: idx });
+                        if (t.guard && !t.guard(ctx))
+                            return false;
+                        return typeof resolveRecordTargets(inst, t, ctx) !== "string";
+                    });
+                    if (ok)
+                        allowed.push(k);
+                }
+                else {
+                    const ctx = buildCtx(inst, t);
+                    if (t.guard && !t.guard(ctx))
+                        continue;
+                    if (typeof resolveRecordTargets(inst, t, ctx) === "string")
+                        continue;
+                    allowed.push(k);
+                }
+            }
+            return allowed;
+        },
         stepUnchecked: (inst, action, ...opts) => applyRaw(inst, action, opts[0]),
         step(inst, action, ...opts) {
             const next = applyRaw(inst, action, opts[0]);
@@ -225,6 +335,21 @@ export function defineFlow(config) {
             if (!inv.ok)
                 throw new Error(`[${config.name}] Invariant violation after "${String(action)}": ${inv.violated.join(", ")}`);
             return next;
+        },
+        tryStep(inst, action, ...opts) {
+            const res = tryApplyRaw(inst, action, opts[0]);
+            if (!res.ok)
+                return res;
+            const inv = checkInvariants(res.next);
+            if (!inv.ok) {
+                return {
+                    ok: false,
+                    reason: "invariant_violated",
+                    message: `[${config.name}] Invariant violation after "${String(action)}": ${inv.violated.join(", ")}`,
+                    violated: inv.violated,
+                };
+            }
+            return { ok: true, next: res.next, derived: derive(res.next) };
         },
         checkInvariants,
     };

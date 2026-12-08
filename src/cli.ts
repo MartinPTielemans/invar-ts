@@ -2,9 +2,11 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { checkSourceAnchors, type AnchorCheckReport } from "./anchors.js";
+import { checkSourceAnchors, stampSourceAnchors, type AnchorCheckReport, type AnchorStampReport } from "./anchors.js";
 import { writeCounterexampleTests, type TestRunner } from "./codegen.js";
+import { runInit, STARTER_TEMPLATES } from "./init.js";
 import { discoverFlowFiles, runMcpServer } from "./mcp.js";
+import { formatVerifySarif } from "./sarif.js";
 import { formatSetupSummary, readBundledSkill, runSetup, type SetupTarget } from "./setup.js";
 import {
   diffFlowFiles,
@@ -198,19 +200,19 @@ function fmtSnapPlain(snap: DecodedSnapshot): string {
   return parts.join(" ");
 }
 
-function formatVerifyMarkdown(reports: FlowVerificationReport[]): string {
+function formatVerifyMarkdown(reports: FlowVerificationReport[], anchorReport?: AnchorCheckReport): string {
   const lines = ["### `invar-ts` Formal Verification Report", ""];
   for (const r of reports) {
     const relRaw = path.relative(process.cwd(), r.filePath);
   const rel = relRaw.startsWith("..") ? path.basename(r.filePath) : relRaw;
-    const dead = r.reachability.filter((x) => !x.reachable);
+    const dead = r.reachability.filter((x) => !x.reachable && !x.disabledByAssume && !x.disabledByExclude && !x.unreachableDueToExclude);
     const proven = r.results.filter((x) => x.status === "proven").length;
     const icon = proven === r.results.length && dead.length === 0 ? "✅" : "❌";
     lines.push(`#### ${icon} ${r.flowName} (\`${rel}\` · ${r.totalDurationMs}ms · ${r.solver})`);
     lines.push("| Invariant | Status | Details |", "|---|---|---|");
     for (const res of r.results) {
       const badge = res.status === "proven"
-        ? (res.proofMethod === "k-induction" ? `✅ Proven (${res.kInductionDepth}-ind)` : "✅ Proven")
+        ? (res.proofMethod === "k-induction" ? `✅ Proven (${res.kInductionDepth}-ind)` : res.proofMethod === "spacer-pdr" ? "✅ Proven (spacer)" : "✅ Proven")
         : res.status === "violated" ? "❌ Violated" : "⚠️ Not inductive";
       const detail = res.repairHint ? res.repairHint : `\`${res.source}\``;
       lines.push(`| \`${res.name}\` | ${badge} | ${detail} |`);
@@ -237,6 +239,17 @@ function formatVerifyMarkdown(reports: FlowVerificationReport[]): string {
       lines.push("</details>");
     }
     if (dead.length) lines.push("", `> ⚠️ Dead transitions: ${dead.map((d) => `\`${d.transition}\``).join(", ")}`);
+    lines.push("");
+  }
+  if (anchorReport && anchorReport.checked > 0) {
+    if (anchorReport.ok) {
+      lines.push(`✅ **Source Anchors:** All ${anchorReport.checked} anchor(s) verified clean.`);
+    } else {
+      lines.push(`❌ **Source Anchors:** ${anchorReport.failed}/${anchorReport.checked} anchor(s) drifted:`);
+      for (const item of anchorReport.items.filter((x) => x.status !== "ok")) {
+        lines.push(`- **${item.flowName}** (\`${item.owner}\`): ${item.message}`);
+      }
+    }
     lines.push("");
   }
   return lines.join("\n");
@@ -310,18 +323,31 @@ async function runWatch(files: string[], opts: { maxDepth?: number; kInduction: 
 
 async function main() {
   const raw = process.argv.slice(2);
+  const pkgPath = path.resolve(import.meta.dirname, "../package.json");
+  const pkgVersion = (() => {
+    try {
+      return (JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string }).version ?? "0.7.0";
+    } catch {
+      return "0.7.0";
+    }
+  })();
+
   if (raw.includes("--version") || raw.includes("-v")) {
-    const pkgPath = path.resolve(import.meta.dirname, "../package.json");
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
-    console.log(pkg.version ?? "0.0.0");
+    console.log(pkgVersion);
     process.exit(0);
   }
   if (!raw.length || raw.includes("--help") || raw.includes("-h")) {
-    console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--no-spacer] [--spacer-timeout MS] [--check-anchors] [--cwd <dir>] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--expect-violated] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar check-anchors [files...] [--cwd <dir>] [--json]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
+    console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar init [template] [--list] [--dir <dir>] [--ci] [--agent [claude|cursor|codex|t3|all]] [--force] [--json]\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--no-spacer] [--spacer-timeout MS] [--check-anchors] [--cwd <dir>] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--expect-violated] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--sarif [file]] [--json|--markdown]\n  invar check-anchors [files...] [--stamp|--update] [--hash-length N] [--cwd <dir>] [--json]\n  invar stamp-anchors [files...] [--hash-length N] [--cwd <dir>] [--json]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
     process.exit(0);
   }
 
-  let json = false, markdown = false, quiet = false, checkReachability = true, replay = true, spacer = true, checkAnchorsFlag = false, writeSetup = false, printSkill = false, expectViolated = false, kInduction = 3;
+  let json = false, markdown = false, quiet = false, checkReachability = true, replay = true, spacer = true, checkAnchorsFlag = false, stampAnchorsFlag = false, writeSetup = false, printSkill = false, expectViolated = false, kInduction = 3;
+  let initList = false, initCi = false, initForce = false;
+  let initDir: string | undefined;
+  let initAgent: SetupTarget | undefined;
+  let hashLength: number | undefined;
+  let sarifEnabled = false;
+  let sarifFile: string | undefined;
   let maxDepth: number | undefined;
   let spacerTimeoutMs: number | undefined;
   let anchorCwd: string | undefined;
@@ -356,10 +382,49 @@ async function main() {
     else if (a === "--no-spacer") spacer = false;
     else if (a === "--spacer-timeout") spacerTimeoutMs = Number(raw[++i]);
     else if (a === "--check-anchors") checkAnchorsFlag = true;
+    else if (a === "--stamp" || a === "--update") stampAnchorsFlag = true;
+    else if (a === "--hash-length") hashLength = Number(raw[++i]);
     else if (a === "--cwd") anchorCwd = path.resolve(process.cwd(), raw[++i]);
     else if (a === "--expect-violated") expectViolated = true;
     else if (a === "--write") writeSetup = true;
     else if (a === "--skill") printSkill = true;
+    else if (a === "--list") initList = true;
+    else if (a === "--ci") initCi = true;
+    else if (a === "--force") initForce = true;
+    else if (a === "--dir") initDir = raw[++i];
+    else if (a.startsWith("--dir=")) initDir = a.slice("--dir=".length);
+    else if (a === "--agent") {
+      const next = raw[i + 1];
+      if (next && ["claude", "cursor", "codex", "t3", "all"].includes(next)) {
+        initAgent = next as SetupTarget;
+        i++;
+      } else {
+        initAgent = "all";
+      }
+    }
+    else if (a.startsWith("--agent=")) {
+      const val = a.slice("--agent=".length);
+      if (!["claude", "cursor", "codex", "t3", "all"].includes(val)) {
+        console.error(`Invalid --agent "${val}". Expected claude, cursor, codex, t3, or all.`);
+        process.exit(1);
+      }
+      initAgent = val as SetupTarget;
+    }
+    else if (a === "--sarif") {
+      sarifEnabled = true;
+      const next = raw[i + 1];
+      if (next && !next.startsWith("-") && !next.endsWith(".flow.ts")) {
+        sarifFile = path.resolve(process.cwd(), next);
+        i++;
+      } else if (next === "-") {
+        i++;
+      }
+    }
+    else if (a.startsWith("--sarif=")) {
+      sarifEnabled = true;
+      const val = a.slice("--sarif=".length);
+      if (val && val !== "-") sarifFile = path.resolve(process.cwd(), val);
+    }
     else if (a === "--assume") parseAssumePairs(raw[++i] ?? "");
     else if (a.startsWith("--assume=")) parseAssumePairs(a.slice("--assume=".length));
     else if (a === "--exclude") parseExcludeList(raw[++i] ?? "");
@@ -388,6 +453,47 @@ async function main() {
   const [cmd, ...rest] = pos;
   if (cmd === "mcp") {
     await runMcpServer();
+    return;
+  }
+
+  if (cmd === "init") {
+    if (initList) {
+      if (json) {
+        console.log(JSON.stringify(STARTER_TEMPLATES.map(({ id, fileName, title, summary }) => ({ id, fileName, title, summary })), null, 2));
+      } else {
+        console.log(`\n${c.b}invar-ts starter templates${c.r}\n`);
+        for (const t of STARTER_TEMPLATES) {
+          console.log(`  ${c.cy}${t.id.padEnd(16)}${c.r} ${c.b}${t.title}${c.r}`);
+          console.log(`                   ${c.d}${t.summary}${c.r}`);
+        }
+        console.log(`\n  Usage: npx invar-ts init <template> [--dir flows] [--ci] [--agent all]\n`);
+      }
+      return;
+    }
+    const targetCwd = anchorCwd ?? process.cwd();
+    const res = runInit({
+      cwd: targetCwd,
+      template: rest[0],
+      dir: initDir,
+      ci: initCi,
+      agent: initAgent,
+      force: initForce,
+    });
+    if (json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`\n${c.b}${c.g}✓ invar-ts initialized${c.r} ${c.d}(template: ${res.template})${c.r}\n`);
+      for (const f of res.files) {
+        const rel = path.relative(targetCwd, f.path) || f.path;
+        const badge = f.status === "skipped" ? `${c.y}[skipped]${c.r}` : `${c.g}[${f.status}]${c.r}`;
+        console.log(`  ${badge} ${rel}`);
+      }
+      if (res.setup) {
+        console.log("");
+        console.log(formatSetupSummary(res.setup, targetCwd, true));
+      }
+      console.log(`\n  Next: ${c.cy}npx invar-ts verify${c.r}\n`);
+    }
     return;
   }
 
@@ -448,9 +554,31 @@ async function main() {
     }
   };
 
-  if (cmd === "check-anchors") {
+  const printStampReport = (sr: AnchorStampReport) => {
+    if (sr.changes.length === 0) {
+      console.log(`  ${c.d}No source anchors declared in inspected flow file(s).${c.r}`);
+      return;
+    }
+    console.log(`  ${sr.ok ? c.g + "✓ STAMPED" : c.red + "✗ STAMPED"}${c.r}  ${sr.stamped} updated, ${sr.unchanged} unchanged, ${sr.errors} error(s) across ${sr.filesModified} file(s)`);
+    for (const ch of sr.changes) {
+      const rel = path.relative(process.cwd(), ch.flowFile) || ch.flowFile;
+      if (ch.status === "stamped") {
+        console.log(`    ${c.cy}•${c.r} ${rel}:${ch.line}  ${c.d}${ch.previous}${c.r} → ${c.g}${ch.next}${c.r}`);
+      } else if (ch.status === "error") {
+        console.log(`    ${c.red}•${c.r} ${rel}:${ch.line}  ${ch.message}`);
+      }
+    }
+  };
+
+  if (cmd === "check-anchors" || cmd === "stamp-anchors") {
     const files = rest.length ? rest.map((p) => path.resolve(p)) : discoverFlowFiles(process.cwd());
     if (!files.length) { console.error("No *.flow.ts files found."); process.exit(1); }
+    if (cmd === "stamp-anchors" || stampAnchorsFlag) {
+      const sr = stampSourceAnchors(files, { cwd: anchorCwd ?? process.cwd(), write: true, hashLength });
+      if (json) console.log(JSON.stringify(sr, null, 2));
+      else { console.log(""); printStampReport(sr); console.log(""); }
+      process.exit(sr.ok ? 0 : 1);
+    }
     const ar = checkSourceAnchors(files, { cwd: anchorCwd ?? process.cwd() });
     if (json) console.log(JSON.stringify(ar, null, 2));
     else { console.log(""); printAnchorReport(ar); console.log(""); }
@@ -469,11 +597,24 @@ async function main() {
   const reports = await verifyFlowFiles(files, { maxDepth, kInduction, checkReachability, replay, emitSmtDir, assume: assumeOpt, excludeTransitions: excludeOpt, spacer, spacerTimeoutMs });
   const anchorReport = checkAnchorsFlag ? checkSourceAnchors(files, { cwd: anchorCwd ?? process.cwd() }) : undefined;
   const emittedTests = emitTestsDir ? writeCounterexampleTests(reports, emitTestsDir, { runner: testRunner }) : [];
+  if (sarifEnabled) {
+    const sarifDoc = formatVerifySarif(reports, anchorReport, { cwd: anchorCwd ?? process.cwd(), version: pkgVersion });
+    const sarifJson = `${JSON.stringify(sarifDoc, null, 2)}\n`;
+    if (sarifFile) {
+      fs.mkdirSync(path.dirname(sarifFile), { recursive: true });
+      fs.writeFileSync(sarifFile, sarifJson, "utf8");
+    } else if (!json && !markdown) {
+      console.log(sarifJson);
+    }
+  }
   if (json) console.log(JSON.stringify(emitTestsDir || anchorReport ? { reports, ...(emittedTests.length ? { emittedTests } : {}), ...(anchorReport ? { anchors: anchorReport } : {}) } : reports, null, 2));
-  else if (markdown) console.log(formatVerifyMarkdown(reports));
-  else {
+  else if (markdown) console.log(formatVerifyMarkdown(reports, anchorReport));
+  else if (!sarifEnabled || sarifFile) {
     reports.forEach((r) => printReport(r, quiet, maxDepth, kInduction));
     if (anchorReport) { console.log(""); printAnchorReport(anchorReport); }
+    if (sarifFile) {
+      console.log(`  ${c.cy}⎙ SARIF${c.r}  Wrote SARIF 2.1.0 report to ${c.d}${path.relative(process.cwd(), sarifFile) || sarifFile}${c.r}`);
+    }
     if (emittedTests.length > 0) {
       console.log(`\n  ${c.cy}⎙ TESTS${c.r}  Generated ${emittedTests.length} counterexample test file(s):`);
       emittedTests.forEach((f) => console.log(`    ${c.d}${path.relative(process.cwd(), f)}${c.r}`));

@@ -219,6 +219,51 @@ type NeedsOpts<T> = T extends TransitionDef<any, any, any, any, any, any, infer 
   : false;
 type OptArgs<T> = NeedsOpts<T> extends true ? [StepOpts<T>] : [StepOpts<T>?];
 
+export type TryStepFailureReason =
+  | "unknown_transition"
+  | "invalid_status"
+  | "invalid_args"
+  | "invalid_actor_index"
+  | "guard_rejected"
+  | "invalid_record_target"
+  | "invariant_violated";
+
+export type TryStepResult<
+  State,
+  P extends ParamsSchema,
+  A extends ActorsSchema,
+  R extends RecordsSchema,
+  D extends DerivedValues,
+  InvKey extends string,
+> =
+  | {
+      readonly ok: true;
+      readonly next: FlowInstanceState<State, P, A, R>;
+      readonly derived: ResolvedDerived<D>;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: TryStepFailureReason;
+      readonly message: string;
+      readonly violated?: readonly InvKey[];
+    };
+
+export type HydrateInput<
+  State,
+  P extends ParamsSchema,
+  A extends ActorsSchema,
+  R extends RecordsSchema = Record<never, never>,
+> = {
+  s: State;
+  actors?: { [K in keyof A]?: readonly WidenRec<ActorInitRow<A[K]["initial"]>>[] };
+  records?: { [K in keyof R]?: readonly WidenRec<R[K]>[] };
+} & (keyof P extends never ? { p?: ResolvedParams<P> } : { p: ResolvedParams<P> });
+
+export interface HydrateOptions {
+  /** Verify all flow invariants against the hydrated state (default: true). */
+  verifyInvariants?: boolean;
+}
+
 export interface CompiledFlow<
   S extends string,
   State extends FlowStateBase<S>,
@@ -238,9 +283,19 @@ export interface CompiledFlow<
   readonly transitions: Transitions;
   init(...args: keyof P extends never ? [] : [params: ResolvedParams<P>]): FlowInstanceState<State, P, A, R>;
   initUnchecked(...args: keyof P extends never ? [] : [params: ResolvedParams<P>]): FlowInstanceState<State, P, A, R>;
+  /** Reconstruct a typed flow instance from persisted/DB state so proven transitions can run directly in production handlers. */
+  hydrate(input: HydrateInput<State, P, A, R>, opts?: HydrateOptions): FlowInstanceState<State, P, A, R>;
   derive(inst: FlowInstanceState<State, P, A, R>): ResolvedDerived<D>;
   can<K extends keyof Transitions>(inst: FlowInstanceState<State, P, A, R>, action: K, ...opts: OptArgs<Transitions[K]>): boolean;
+  /** Return transition names currently allowed from `inst` (checks `from` and, for argless transitions, `guard`). */
+  allowedTransitions(inst: FlowInstanceState<State, P, A, R>, opts?: { actorIndex?: number }): (keyof Transitions)[];
   step<K extends keyof Transitions>(inst: FlowInstanceState<State, P, A, R>, action: K, ...opts: OptArgs<Transitions[K]>): FlowInstanceState<State, P, A, R>;
+  /** Non-throwing production transition executor returning a discriminated result union. */
+  tryStep<K extends keyof Transitions>(
+    inst: FlowInstanceState<State, P, A, R>,
+    action: K,
+    ...opts: OptArgs<Transitions[K]>
+  ): TryStepResult<State, P, A, R, D, InvKey>;
   stepUnchecked<K extends keyof Transitions>(inst: FlowInstanceState<State, P, A, R>, action: K, ...opts: OptArgs<Transitions[K]>): FlowInstanceState<State, P, A, R>;
   checkInvariants(inst: FlowInstanceState<State, P, A, R>): { ok: true } | { ok: false; violated: InvKey[] };
 }
@@ -274,7 +329,7 @@ export function defineFlow<
     return violated.length === 0 ? { ok: true as const } : { ok: false as const, violated };
   }
 
-  function createInitial(p: ResolvedParams<P>): FlowInstanceState<State, P, A, R> {
+  function validateParams(p: ResolvedParams<P>) {
     for (const [k, spec] of Object.entries(config.params ?? {})) {
       const val = (p as Record<string, PrimitiveValue>)[k];
       if (spec.enum) {
@@ -290,6 +345,10 @@ export function defineFlow<
     if (config.paramConstraints && !config.paramConstraints(p)) {
       throw new Error(`[${config.name}] Params violate paramConstraints`);
     }
+  }
+
+  function createInitial(p: ResolvedParams<P>): FlowInstanceState<State, P, A, R> {
+    validateParams(p);
     const rawS = typeof config.initial === "function" ? { ...(config.initial as (p: ResolvedParams<P>) => State)(p) } : { ...config.initial };
     const s = (rawS.status === undefined && config.states.length === 1
       ? { status: config.states[0], ...rawS }
@@ -311,6 +370,51 @@ export function defineFlow<
       ]),
     );
     return { s, p, actors, records } as unknown as FlowInstanceState<State, P, A, R>;
+  }
+
+  function hydrate(input: HydrateInput<State, P, A, R>, opts?: HydrateOptions): FlowInstanceState<State, P, A, R> {
+    const p = ((input as any).p ?? {}) as ResolvedParams<P>;
+    validateParams(p);
+    const base = createInitial(p);
+    const rawS = { ...(input.s as Record<string, PrimitiveValue | undefined>) };
+    const resolvedStatus = (rawS.status ?? (config.states.length === 1 ? config.states[0] : undefined)) as S | undefined;
+    if (resolvedStatus === undefined || !config.states.includes(resolvedStatus)) {
+      throw new Error(`[${config.name}] Invalid hydrated status ${JSON.stringify(rawS.status)} (expected one of: ${config.states.join(", ")})`);
+    }
+    const s = { ...rawS, status: resolvedStatus } as State;
+
+    const actors: Record<string, any[]> = { ...(base.actors as Record<string, any[]>) };
+    if (input.actors) {
+      for (const [k, def] of Object.entries(config.actors ?? {})) {
+        const provided = (input.actors as Record<string, readonly any[] | undefined>)[k];
+        if (provided !== undefined) {
+          if (provided.length !== def.count) {
+            throw new Error(`[${config.name}] Hydrated actor group "${k}" has length ${provided.length}, expected ${def.count}`);
+          }
+          actors[k] = provided.map((row) => ({ ...row }));
+        }
+      }
+    }
+
+    const records: Record<string, any[]> = { ...((base.records ?? {}) as Record<string, any[]>) };
+    if (input.records) {
+      for (const [k, def] of Object.entries(config.records ?? {})) {
+        const provided = (input.records as Record<string, readonly any[] | undefined>)[k];
+        if (provided !== undefined) {
+          if (provided.length !== def.count) {
+            throw new Error(`[${config.name}] Hydrated record table "${k}" has length ${provided.length}, expected ${def.count}`);
+          }
+          records[k] = provided.map((row) => ({ ...row }));
+        }
+      }
+    }
+
+    const inst = { s, p, actors, records } as unknown as FlowInstanceState<State, P, A, R>;
+    if (opts?.verifyInvariants !== false) {
+      const inv = checkInvariants(inst);
+      if (!inv.ok) throw new Error(`[${config.name}] Hydrated state violates: ${inv.violated.join(", ")}`);
+    }
+    return inst;
   }
 
   function validateArgs(
@@ -406,15 +510,39 @@ export function defineFlow<
     return typeof from === "string" ? from === resolved : from.includes(resolved);
   };
 
-  function applyRaw<K extends keyof Transitions>(inst: FlowInstanceState<State, P, A, R>, action: K, opts?: { args?: any; actorIndex?: number }) {
+  function tryApplyRaw<K extends keyof Transitions>(
+    inst: FlowInstanceState<State, P, A, R>,
+    action: K,
+    opts?: { args?: any; actorIndex?: number },
+  ):
+    | { ok: true; next: FlowInstanceState<State, P, A, R> }
+    | { ok: false; reason: Exclude<TryStepFailureReason, "invariant_violated">; message: string } {
     const t = transitions[action];
-    if (!t || !fromMatches(t.from, inst.s.status)) throw new Error(`[${config.name}] Transition "${String(action)}" not allowed from "${inst.s.status}"`);
+    if (!t) {
+      return { ok: false, reason: "unknown_transition", message: `[${config.name}] Unknown transition "${String(action)}"` };
+    }
+    if (!fromMatches(t.from, inst.s.status)) {
+      return { ok: false, reason: "invalid_status", message: `[${config.name}] Transition "${String(action)}" not allowed from "${inst.s.status}"` };
+    }
+    if (t.actor) {
+      const list = inst.actors[t.actor as keyof A];
+      const idx = opts?.actorIndex ?? 0;
+      if (!list || idx < 0 || idx >= list.length) {
+        return { ok: false, reason: "invalid_actor_index", message: `[${config.name}] Invalid actorIndex ${idx}` };
+      }
+    }
     const argErr = validateArgs(inst, t, opts?.args);
-    if (argErr) throw new Error(`[${config.name}] ${argErr}`);
+    if (argErr) {
+      return { ok: false, reason: "invalid_args", message: `[${config.name}] ${argErr}` };
+    }
     const ctx = buildCtx(inst, t, opts);
-    if (t.guard && !t.guard(ctx)) throw new Error(`[${config.name}] Guard rejected "${String(action)}"`);
+    if (t.guard && !t.guard(ctx)) {
+      return { ok: false, reason: "guard_rejected", message: `[${config.name}] Guard rejected "${String(action)}"` };
+    }
     const recordTargets = resolveRecordTargets(inst, t, ctx);
-    if (typeof recordTargets === "string") throw new Error(`[${config.name}] ${recordTargets}`);
+    if (typeof recordTargets === "string") {
+      return { ok: false, reason: "invalid_record_target", message: `[${config.name}] ${recordTargets}` };
+    }
 
     const applied = t.apply ? t.apply(ctx) : inst.s;
     const nextActors = { ...inst.actors };
@@ -441,7 +569,14 @@ export function defineFlow<
         nextRecords[key] = recs[key].map((item, i) => (i === idx ? { ...updated } : item));
       }
     }
-    return { s: { ...applied, status: t.to ?? applied.status }, p: inst.p, actors: nextActors, records: nextRecords } as unknown as FlowInstanceState<State, P, A, R>;
+    const next = { s: { ...applied, status: t.to ?? applied.status }, p: inst.p, actors: nextActors, records: nextRecords } as unknown as FlowInstanceState<State, P, A, R>;
+    return { ok: true, next };
+  }
+
+  function applyRaw<K extends keyof Transitions>(inst: FlowInstanceState<State, P, A, R>, action: K, opts?: { args?: any; actorIndex?: number }) {
+    const res = tryApplyRaw(inst, action, opts);
+    if (!res.ok) throw new Error(res.message);
+    return res.next;
   }
 
   return {
@@ -459,15 +594,50 @@ export function defineFlow<
       if (!inv.ok) throw new Error(`[${config.name}] Initial state violates: ${inv.violated.join(", ")}`);
       return inst;
     },
+    hydrate,
     derive,
     can(inst, action, ...opts) {
       const t = transitions[action];
       if (!t || !fromMatches(t.from, inst.s.status)) return false;
+      if (t.actor) {
+        const list = inst.actors[t.actor as keyof A];
+        const idx = (opts[0] as any)?.actorIndex ?? 0;
+        if (!list || idx < 0 || idx >= list.length) return false;
+      }
       if (validateArgs(inst, t, (opts[0] as any)?.args)) return false;
       const ctx = buildCtx(inst, t, opts[0] as any);
       if (t.guard && !t.guard(ctx)) return false;
       if (typeof resolveRecordTargets(inst, t, ctx) === "string") return false;
       return true;
+    },
+    allowedTransitions(inst, opts) {
+      const allowed: (keyof Transitions)[] = [];
+      for (const [k, t] of Object.entries(transitions) as [keyof Transitions, TransitionDef<State, S, P, A, R, D, any, any>][]) {
+        if (!fromMatches(t.from, inst.s.status)) continue;
+        // Parameterized transitions can't be guard-evaluated without args, so treat as status-eligible.
+        if (t.args && Object.keys(t.args).length > 0) {
+          allowed.push(k);
+          continue;
+        }
+        if (t.actor) {
+          const list = inst.actors[t.actor as keyof A];
+          if (!list || list.length === 0) continue;
+          const indices = opts?.actorIndex !== undefined ? [opts.actorIndex] : list.map((_, idx) => idx);
+          const ok = indices.some((idx) => {
+            if (idx < 0 || idx >= list.length) return false;
+            const ctx = buildCtx(inst, t, { actorIndex: idx });
+            if (t.guard && !t.guard(ctx)) return false;
+            return typeof resolveRecordTargets(inst, t, ctx) !== "string";
+          });
+          if (ok) allowed.push(k);
+        } else {
+          const ctx = buildCtx(inst, t);
+          if (t.guard && !t.guard(ctx)) continue;
+          if (typeof resolveRecordTargets(inst, t, ctx) === "string") continue;
+          allowed.push(k);
+        }
+      }
+      return allowed;
     },
     stepUnchecked: (inst, action, ...opts) => applyRaw(inst, action, opts[0] as any),
     step(inst, action, ...opts) {
@@ -475,6 +645,20 @@ export function defineFlow<
       const inv = checkInvariants(next);
       if (!inv.ok) throw new Error(`[${config.name}] Invariant violation after "${String(action)}": ${inv.violated.join(", ")}`);
       return next;
+    },
+    tryStep(inst, action, ...opts) {
+      const res = tryApplyRaw(inst, action, opts[0] as any);
+      if (!res.ok) return res;
+      const inv = checkInvariants(res.next);
+      if (!inv.ok) {
+        return {
+          ok: false,
+          reason: "invariant_violated",
+          message: `[${config.name}] Invariant violation after "${String(action)}": ${inv.violated.join(", ")}`,
+          violated: inv.violated,
+        };
+      }
+      return { ok: true, next: res.next, derived: derive(res.next) };
     },
     checkInvariants,
   };

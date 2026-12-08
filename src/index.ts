@@ -14,6 +14,8 @@ export {
   type FlowConfig,
   type FlowInstanceState,
   type FlowStateBase,
+  type HydrateInput,
+  type HydrateOptions,
   type IndexArgSpec,
   type InvariantCtx,
   type ParamSpec,
@@ -31,6 +33,8 @@ export {
   type TransitionBuilder,
   type TransitionCtx,
   type TransitionDef,
+  type TryStepFailureReason,
+  type TryStepResult,
 } from "./flow.js";
 export {
   assertTraceConforms,
@@ -62,7 +66,22 @@ export {
   checkSourceAnchors,
   computeAnchorHash,
   parseAnchorSpec,
+  resolveSymbolSpan,
+  stampSourceAnchors,
   type AnchorCheckItem,
   type AnchorCheckReport,
+  type AnchorStampChange,
+  type AnchorStampReport,
   type ParsedAnchorSpec,
+  type ResolvedSymbolSpan,
 } from "./anchors.js";
+export {
+  getStarterTemplate,
+  runInit,
+  STARTER_TEMPLATES,
+  type FlowStarterTemplate,
+  type InitFileAction,
+  type InitOptions,
+  type InitResult,
+} from "./init.js";
+export { formatVerifySarif, type SarifOptions } from "./sarif.js";

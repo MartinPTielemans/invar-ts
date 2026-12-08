@@ -76,16 +76,28 @@ export const MedusaPaymentLedger = defineFlow({
 });
 ```
 
-Run it directly in production:
+Run it directly in production (either from `init` or hydrated from a persisted DB row with non-throwing `tryStep`):
 
 ```ts
+// Fresh instance:
 let inst = MedusaPaymentLedger.init({ authorizedAmount: 49900 });
 inst = MedusaPaymentLedger.step(inst, "capturePayment", { args: { amount: 49900 } });
+
+// Hydrate from persisted DB row + non-throwing guard/invariant enforcement:
+const current = MedusaPaymentLedger.hydrate({
+  p: { authorizedAmount: row.authorizedAmount },
+  s: { status: row.status, capturedAmount: row.capturedAmount, refundedAmount: row.refundedAmount },
+});
+const res = MedusaPaymentLedger.tryStep(current, "capturePayment", { args: { amount: 12000 } });
+if (!res.ok) return { error: res.reason, message: res.message }; // "guard_rejected" | "invalid_status" | ...
+await db.save(res.next.s);
 ```
 
-Prove it in CI or live on save:
+Scaffold a proven starter flow, GitHub Action, and coding-agent MCP setup in seconds:
 
 ```bash
+npx invar-ts init payment-ledger --ci --agent all
+npx invar-ts init --list     # payment-ledger, org-membership, rbac-ceiling, checkout-lock, oauth-state, job-lease, invite-flow
 npx invar-ts verify          # or: npx invar check
 npx invar-ts watch           # live ~2ms re-verification on every file save
 ```
@@ -168,7 +180,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - uses: MartinPTielemans/invar-ts@v0.6.0
+      - uses: MartinPTielemans/invar-ts@v0.7.0
+        with:
+          check-anchors: "true"
+          sarif-file: "invar.sarif" # optional: upload to GitHub Code Scanning
 ```
 
 PR comments automatically include full collapsible Z3 counterexample traces (params, actor interleavings, replay confirmation, and regression test commands) whenever an invariant fails or weakens.
@@ -216,11 +231,12 @@ await replayAgainstImpl(MedusaPaymentLedger, trace, adapter);
 await fuzzAgainstImpl(MedusaPaymentLedger, adapter, { seed: 42, steps: 200 });
 ```
 
-Attach `source:` anchors to your flow or transitions (`source: "src/billing/payment.ts#L40-L85"` or `#capturePayment@sha256:...`) and check for code drift in CI:
+Attach AST-resolved `source:` anchors to your flow or transitions (`source: "src/billing/payment.ts#PaymentService.capture"` or `#L40-L85`), stamp their SHA-256 hashes automatically, and detect code drift in CI without breaking on unrelated edits elsewhere in the file:
 
 ```bash
-npx invar-ts check-anchors
-npx invar-ts verify --check-anchors
+npx invar-ts check-anchors --stamp       # auto-stamp @sha256:<12-hex> onto symbol/line anchors
+npx invar-ts verify --check-anchors      # verify invariants + AST symbol/hash drift together
+npx invar-ts verify --sarif invar.sarif  # emit SARIF 2.1.0 for GitHub Code Scanning
 npx invar-ts verify examples/medusa-concurrent-capture.buggy.flow.ts --emit-tests ./tests
 ```
 
@@ -267,20 +283,24 @@ Tools exposed:
 ## CLI Reference
 
 ```bash
+# Scaffold a Z3-proven starter flow (+ optional CI workflow & agent MCP setup)
+npx invar-ts init [template] [--list] [--dir flows] [--ci] [--agent all]
+
 # Auto-discover and verify all **/*.flow.ts files
 npx invar-ts verify                # alias: npx invar check
 
 # Live ~2ms verification on every file save
 npx invar-ts watch
 
-# Export runnable regression tests from Z3 counterexamples
+# Export runnable regression tests from Z3 counterexamples or SARIF 2.1.0 for Code Scanning
 npx invar-ts verify --emit-tests ./tests [--test-runner vitest|node]
+npx invar-ts verify --check-anchors --sarif invar.sarif
 
-# Verify with symbolic parameter assumptions, transition exclusions, and source-anchor checks
+# Verify with symbolic parameter assumptions, transition exclusions, and AST source-anchor checks
 npx invar-ts verify auth.flow.ts --assume fixEnabled=false --expect-violated
 npx invar-ts verify auth.flow.ts --assume fixEnabled=true --check-anchors
 npx invar-ts verify auth.flow.ts --exclude 'login[role=admin]'
-npx invar-ts check-anchors
+npx invar-ts check-anchors [--stamp]
 
 # Machine-readable JSON or Markdown output, custom k-induction / Spacer timeout, or SMT-LIB2 export
 npx invar-ts verify src/billing/payment.flow.ts --json
