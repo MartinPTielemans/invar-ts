@@ -28,6 +28,7 @@ interface SmtEnv {
   currentRecordIndex?: number;
   actorLocals?: Record<string, Record<string, string>>;
   rowLocals?: Record<string, { list: Record<string, string>[]; idxSmt: string | number }>;
+  collectionLocals?: Record<string, Record<string, string>[]>;
   scalarLocals?: Record<string, string>;
   helperDepth?: number;
 }
@@ -253,6 +254,9 @@ export function createSmtEncoder(flow: ParsedFlow) {
 
   function resolveCollection(target: ts.Expression, env: SmtEnv): Record<string, string>[] {
     const t = unwrap(target);
+    if (ts.isIdentifier(t) && env.collectionLocals?.[t.text]) {
+      return env.collectionLocals[t.text];
+    }
     if (ts.isIdentifier(t) && env.bindings.others === t.text) {
       return env.snap.actors[env.actorGroup!].filter((_, i) => i !== env.actorIndex);
     }
@@ -346,15 +350,62 @@ export function createSmtEncoder(flow: ParsedFlow) {
         }
         const pairs: Array<[string, string]> = [];
         const callScalars: Record<string, string> = {};
+        const callCollections: Record<string, Record<string, string>[]> = {};
+        const callActorLocals: Record<string, Record<string, string>> = {};
+        const callRowLocals: Record<string, { list: Record<string, string>[]; idxSmt: string | number }> = {};
         for (let i = 0; i < helper.params.length; i++) {
+          const pName = helper.params[i];
+          const argExpr = unwrap(e.arguments[i]);
+          let coll: Record<string, string>[] | undefined;
+          try { coll = resolveCollection(argExpr, env); } catch { coll = undefined; }
+          if (coll) {
+            callCollections[pName] = coll;
+            continue;
+          }
+          if (ts.isElementAccessExpression(argExpr)) {
+            let list: Record<string, string>[] | undefined;
+            try { list = resolveCollection(argExpr.expression, env); } catch { list = undefined; }
+            if (list) {
+              const idxExpr = unwrap(argExpr.argumentExpression);
+              if (ts.isNumericLiteral(idxExpr)) {
+                callRowLocals[pName] = { list, idxSmt: Number(idxExpr.text) };
+              } else {
+                const sym = `__hp_idx_${fnName}_${depth}_${i}`;
+                pairs.push([sym, compileExpr(idxExpr, env)]);
+                callRowLocals[pName] = { list, idxSmt: sym };
+              }
+              continue;
+            }
+          }
+          if (ts.isIdentifier(argExpr)) {
+            if (argExpr.text === env.bindings.record && env.currentRecord) {
+              callActorLocals[pName] = env.currentRecord;
+              continue;
+            }
+            if (argExpr.text === env.bindings.actor && env.actorGroup !== undefined && env.actorIndex !== undefined) {
+              callActorLocals[pName] = env.snap.actors[env.actorGroup][env.actorIndex];
+              continue;
+            }
+            if (env.actorLocals?.[argExpr.text]) {
+              callActorLocals[pName] = env.actorLocals[argExpr.text];
+              continue;
+            }
+            if (env.rowLocals?.[argExpr.text]) {
+              callRowLocals[pName] = env.rowLocals[argExpr.text];
+              continue;
+            }
+          }
           const sym = `__hp_${fnName}_${depth}_${i}`;
-          pairs.push([sym, compileExpr(e.arguments[i], env)]);
-          callScalars[helper.params[i]] = sym;
+          pairs.push([sym, compileExpr(argExpr, env)]);
+          callScalars[pName] = sym;
         }
         const helperEnv: SmtEnv = {
           bindings: {},
           snap: env.snap,
           pNames: env.pNames,
+          actorLocals: callActorLocals,
+          rowLocals: callRowLocals,
+          collectionLocals: callCollections,
           scalarLocals: callScalars,
           helperDepth: depth + 1,
         };

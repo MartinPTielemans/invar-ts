@@ -59,12 +59,21 @@ const fmtSnap = (snap: DecodedSnapshot, prev?: DecodedSnapshot) => {
 const fmtCall = (action: string, actor?: string, args?: Record<string, string | number | boolean>) =>
   `${actor ? `[${actor}] ` : ""}${action}(${args ? Object.entries(args).map(([k, v]) => `${k}=${typeof v === "string" ? JSON.stringify(v) : v}`).join(",") : ""})`;
 
-function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
+function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6, kInduction = 3) {
   const relRaw = path.relative(process.cwd(), r.filePath);
   const rel = relRaw.startsWith("..") ? path.basename(r.filePath) : relRaw;
+  const assumedCount = Object.keys(r.assumedParams ?? {}).length;
+  const freeParamCount = Math.max(0, r.paramCount - assumedCount);
+  const paramMeta = r.paramCount === 0
+    ? []
+    : assumedCount === 0
+      ? [`${r.paramCount} symbolic ${r.paramCount === 1 ? "param" : "params"}`]
+      : freeParamCount === 0
+        ? [`${assumedCount} assumed ${assumedCount === 1 ? "param" : "params"}`]
+        : [`${freeParamCount} symbolic, ${assumedCount} assumed params`];
   const meta = [
     `${r.stateCount} ${r.stateCount === 1 ? "state" : "states"}`, `${r.transitionCount} ${r.transitionCount === 1 ? "transition" : "transitions"}`,
-    ...(r.paramCount ? [`${r.paramCount} symbolic params`] : []),
+    ...paramMeta,
     ...(r.derivedCount ? [`${r.derivedCount} derived`] : []),
     ...(r.actorSummary.length ? [`actors: ${r.actorSummary.join(", ")}`] : []),
     ...(r.recordSummary?.length ? [`records: ${r.recordSummary.join(", ")}`] : []),
@@ -120,6 +129,7 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
       if (res.suggestedLemmas?.length) {
         console.log(`    ${c.cy}suggested helper(s):${c.r} ${res.suggestedLemmas.join(", ")}`);
       }
+      console.log(`    ${c.d}no counterexample within --max-depth ${maxDepth} (k-induction tried up to k=${Math.min(kInduction, maxDepth)}; spurious state may be reachable deeper — try raising --max-depth)${c.r}`);
       if (res.houdiniStats) {
         console.log(`    ${c.d}synthesis: tried ${res.houdiniStats.candidatesTried} candidate(s), ${res.houdiniStats.surviving} inductive (${res.houdiniStats.rounds} round(s)), still not sufficient${c.r}`);
       }
@@ -253,7 +263,7 @@ async function runWatch(files: string[], opts: { maxDepth: number; kInduction: n
     if (trigger) console.log(`\n${c.d}[${new Date().toLocaleTimeString()}] Changed ${path.relative(process.cwd(), trigger)} — re-verifying...${c.r}`);
     try {
       const reports = await verifyFlowFiles(files, opts);
-      reports.forEach((r) => printReport(r, opts.quiet, opts.maxDepth));
+      reports.forEach((r) => printReport(r, opts.quiet, opts.maxDepth, opts.kInduction));
       console.log(`${c.d}Watching ${files.length} flow file(s) (${Math.round(performance.now() - t0)}ms) · Ctrl+C to exit${c.r}`);
     } catch (err) {
       console.error(`${c.red}Parse/verify error:${c.r} ${err instanceof Error ? err.message : String(err)}`);
@@ -404,7 +414,7 @@ async function main() {
   if (json) console.log(JSON.stringify(emitTestsDir ? { reports, emittedTests } : reports, null, 2));
   else if (markdown) console.log(formatVerifyMarkdown(reports));
   else {
-    reports.forEach((r) => printReport(r, quiet, maxDepth));
+    reports.forEach((r) => printReport(r, quiet, maxDepth, kInduction));
     if (emittedTests.length > 0) {
       console.log(`\n  ${c.cy}⎙ TESTS${c.r}  Generated ${emittedTests.length} counterexample test file(s):`);
       emittedTests.forEach((f) => console.log(`    ${c.d}${path.relative(process.cwd(), f)}${c.r}`));

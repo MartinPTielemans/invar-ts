@@ -805,6 +805,7 @@ async function verifySingleFlow(
       const bools = scalars.filter((x) => x.kind === "bool").slice(0, 12);
       const enums = scalars.filter((x) => x.kind === "enum").slice(0, 10);
       const intParams = flow.params.filter((p) => p.kind === "int");
+      const boolParams = flow.params.filter((p) => p.kind === "bool");
 
       // Family M: Mined domain predicates from transition guards & apply updates (e.g. enum !== "live" || canAssign(...))
       let famCount = 0;
@@ -999,11 +1000,20 @@ async function verifySingleFlow(
           }
         }
         for (const fl of fBools) {
-          for (const x of fInts) {
+          for (const bp of boolParams) {
             if (scalarFullCount >= 180) break;
+            pushCand({ label: `!${fl.label} || p.${bp.name}`, preExpr: `(=> ${fl.preVar} ${pNames[bp.name]})`, postExpr: `(=> ${fl.postVar} ${pNames[bp.name]})` });
+            pushCand({ label: `!${fl.label} || !p.${bp.name}`, preExpr: `(=> ${fl.preVar} (not ${pNames[bp.name]}))`, postExpr: `(=> ${fl.postVar} (not ${pNames[bp.name]}))` });
+            pushCand({ label: `${fl.label} || p.${bp.name}`, preExpr: `(=> (not ${fl.preVar}) ${pNames[bp.name]})`, postExpr: `(=> (not ${fl.postVar}) ${pNames[bp.name]})` });
+            scalarFullCount += 3;
+          }
+          for (const x of fInts) {
+            if (scalarFullCount >= 196) break;
             pushCand({ label: `${fl.label} || ${x.label} === 0`, preExpr: `(=> (not ${fl.preVar}) (= ${x.preVar} 0))`, postExpr: `(=> (not ${fl.postVar}) (= ${x.postVar} 0))` });
             pushCand({ label: `!${fl.label} || ${x.label} === 0`, preExpr: `(=> ${fl.preVar} (= ${x.preVar} 0))`, postExpr: `(=> ${fl.postVar} (= ${x.postVar} 0))` });
-            scalarFullCount += 2;
+            pushCand({ label: `${fl.label} || ${x.label} >= 1`, preExpr: `(=> (not ${fl.preVar}) (>= ${x.preVar} 1))`, postExpr: `(=> (not ${fl.postVar}) (>= ${x.postVar} 1))` });
+            pushCand({ label: `!${fl.label} || ${x.label} >= 1`, preExpr: `(=> ${fl.preVar} (>= ${x.preVar} 1))`, postExpr: `(=> ${fl.postVar} (>= ${x.postVar} 1))` });
+            scalarFullCount += 4;
           }
         }
       } else {
@@ -1069,6 +1079,10 @@ async function verifySingleFlow(
               if (hasFNz) addQ(`${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> (not ${row[b1.name]}) (= ${row[x.name]} 0))`, (row) => `(=> (not ${row[b1.name]}) (= ${row[x.name]} 0))`);
               const hasTNz = rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && parseSmtInt(witnessVals.get(row[x.name]) ?? "0") !== 0);
               if (hasTNz) addQ(`!${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`);
+              const hasFLe0 = rowsPre.some((row) => witnessVals.get(row[b1.name]) === "false" && parseSmtInt(witnessVals.get(row[x.name]) ?? "0") < 1);
+              if (hasFLe0) addQ(`${v}.${b1.name} || ${v}.${x.name} >= 1`, (row) => `(=> (not ${row[b1.name]}) (>= ${row[x.name]} 1))`, (row) => `(=> (not ${row[b1.name]}) (>= ${row[x.name]} 1))`);
+              const hasTLe0 = rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && parseSmtInt(witnessVals.get(row[x.name]) ?? "0") < 1);
+              if (hasTLe0) addQ(`!${v}.${b1.name} || ${v}.${x.name} >= 1`, (row) => `(=> ${row[b1.name]} (>= ${row[x.name]} 1))`, (row) => `(=> ${row[b1.name]} (>= ${row[x.name]} 1))`);
               for (const y of qInts) {
                 if (x.name >= y.name) continue;
                 const hasTNeq = rowsPre.some(
@@ -1192,8 +1206,9 @@ async function verifySingleFlow(
                       fkWitnessCount++;
                     }
                   }
+                  const aEnums = rA.fields.filter((f) => f.kind === "enum");
                   for (const e2 of bEnums) {
-                    if (fkWitnessCount >= 32) break;
+                    if (fkWitnessCount >= 44) break;
                     const eIdx = parseSmtInt(witnessVals.get(rowsPreB[j][e2.name]) ?? "-1");
                     const sym = eIdx >= 0 ? enc.symbolTable[eIdx] : undefined;
                     if (sym !== undefined) {
@@ -1203,6 +1218,20 @@ async function verifySingleFlow(
                         postExpr: smtAnd(rowsPostA.map((rw) => `(=> ${rw[b1.name]} (not (= ${fkLookupW(rw[fk.name], rowsPostB, e2.name)} ${smtInt(eIdx)})))`)),
                       });
                       fkWitnessCount++;
+                      // 3-literal cross-table FK enum guard: !r.b1 || r.e1 !== sym1 || records.B[r.fk].e2 !== sym2
+                      for (const e1 of aEnums) {
+                        if (fkWitnessCount >= 44) break;
+                        const e1Idx = parseSmtInt(witnessVals.get(row[e1.name]) ?? "-1");
+                        const sym1 = e1Idx >= 0 ? enc.symbolTable[e1Idx] : undefined;
+                        if (sym1 !== undefined) {
+                          pushCand({
+                            label: `records.${rA.name}.every((r) => !r.${b1.name} || r.${e1.name} !== ${JSON.stringify(sym1)} || records.${rB.name}[r.${fk.name}].${e2.name} !== ${JSON.stringify(sym)})`,
+                            preExpr: smtAnd(rowsPreA.map((rw) => `(=> (and ${rw[b1.name]} (= ${rw[e1.name]} ${smtInt(e1Idx)})) (not (= ${fkLookupW(rw[fk.name], rowsPreB, e2.name)} ${smtInt(eIdx)})))`)),
+                            postExpr: smtAnd(rowsPostA.map((rw) => `(=> (and ${rw[b1.name]} (= ${rw[e1.name]} ${smtInt(e1Idx)})) (not (= ${fkLookupW(rw[fk.name], rowsPostB, e2.name)} ${smtInt(eIdx)})))`)),
+                          });
+                          fkWitnessCount++;
+                        }
+                      }
                     }
                   }
                 }
@@ -1326,16 +1355,39 @@ async function verifySingleFlow(
         }
         famCount = 0;
         for (const fl of bools) {
-          for (const x of ints) {
+          for (const bp of boolParams) {
             if (famCount >= 16) break;
+            const bpv = witnessVals.get(pNames[bp.name]);
+            if (fl.rawVal === "true" && bpv === "false") {
+              pushCand({ label: `!${fl.label} || p.${bp.name}`, preExpr: `(=> ${fl.preVar} ${pNames[bp.name]})`, postExpr: `(=> ${fl.postVar} ${pNames[bp.name]})` });
+              famCount++;
+            } else if (fl.rawVal === "true" && bpv === "true") {
+              pushCand({ label: `!${fl.label} || !p.${bp.name}`, preExpr: `(=> ${fl.preVar} (not ${pNames[bp.name]}))`, postExpr: `(=> ${fl.postVar} (not ${pNames[bp.name]}))` });
+              famCount++;
+            } else if (fl.rawVal === "false" && bpv === "false") {
+              pushCand({ label: `${fl.label} || p.${bp.name}`, preExpr: `(=> (not ${fl.preVar}) ${pNames[bp.name]})`, postExpr: `(=> (not ${fl.postVar}) ${pNames[bp.name]})` });
+              famCount++;
+            }
+          }
+          for (const x of ints) {
+            if (famCount >= 28) break;
             const xv = parseSmtInt(x.rawVal ?? "0");
-            if (xv === 0) continue;
-            if (fl.rawVal === "false") {
-              pushCand({ label: `${fl.label} || ${x.label} === 0`, preExpr: `(=> (not ${fl.preVar}) (= ${x.preVar} 0))`, postExpr: `(=> (not ${fl.postVar}) (= ${x.postVar} 0))` });
-              famCount++;
-            } else if (fl.rawVal === "true") {
-              pushCand({ label: `!${fl.label} || ${x.label} === 0`, preExpr: `(=> ${fl.preVar} (= ${x.preVar} 0))`, postExpr: `(=> ${fl.postVar} (= ${x.postVar} 0))` });
-              famCount++;
+            if (xv !== 0) {
+              if (fl.rawVal === "false") {
+                pushCand({ label: `${fl.label} || ${x.label} === 0`, preExpr: `(=> (not ${fl.preVar}) (= ${x.preVar} 0))`, postExpr: `(=> (not ${fl.postVar}) (= ${x.postVar} 0))` });
+                famCount++;
+              } else if (fl.rawVal === "true") {
+                pushCand({ label: `!${fl.label} || ${x.label} === 0`, preExpr: `(=> ${fl.preVar} (= ${x.preVar} 0))`, postExpr: `(=> ${fl.postVar} (= ${x.postVar} 0))` });
+                famCount++;
+              }
+            } else {
+              if (fl.rawVal === "false") {
+                pushCand({ label: `${fl.label} || ${x.label} >= 1`, preExpr: `(=> (not ${fl.preVar}) (>= ${x.preVar} 1))`, postExpr: `(=> (not ${fl.postVar}) (>= ${x.postVar} 1))` });
+                famCount++;
+              } else if (fl.rawVal === "true") {
+                pushCand({ label: `!${fl.label} || ${x.label} >= 1`, preExpr: `(=> ${fl.preVar} (>= ${x.preVar} 1))`, postExpr: `(=> ${fl.postVar} (>= ${x.postVar} 1))` });
+                famCount++;
+              }
             }
           }
         }
@@ -1850,19 +1902,40 @@ async function verifySingleFlow(
         else stillUnreached.push(tIdx);
       });
 
-      // When --assume pins params, distinguish genuinely dead transitions from ones legitimately gated off by the assumption.
-      if (assume && Object.keys(assume).length > 0 && stillUnreached.length > 0) {
+      // When --assume pins params or --exclude removes transitions, distinguish genuinely dead transitions
+      // from ones made unreachable solely by the assumption or exclusion.
+      let remainingUnreached = stillUnreached;
+      if (assume && Object.keys(assume).length > 0 && remainingUnreached.length > 0) {
         const uUnassumed = buildUnrolledSystem(enc, maxDepth, "ru", true, true, undefined, excludeSet);
         const uPreamble = [...uUnassumed.decls, ...uUnassumed.asserts.map((a) => `(assert ${a})`)];
-        const uQueries = stillUnreached.map((tIdx) => {
+        const uQueries = remainingUnreached.map((tIdx) => {
           const name = flow.transitions[tIdx].name;
           const idxs = enc.actionInstances.map((inst, i) => (inst.t.name === name ? i : -1)).filter((i) => i >= 0);
           return { assertions: [smtOr(uUnassumed.actNames.flatMap((av) => idxs.map((idx) => `(= ${av} ${idx})`)))] };
         });
         const uRes = await backend.runBatch(uPreamble, uQueries);
-        stillUnreached.forEach((tIdx, i) => {
+        const nextRemaining: number[] = [];
+        remainingUnreached.forEach((tIdx, i) => {
           if (uRes[i].status === "sat") {
             reachability[tIdx] = { transition: flow.transitions[tIdx].name, reachable: false, disabledByAssume: true };
+          } else {
+            nextRemaining.push(tIdx);
+          }
+        });
+        remainingUnreached = nextRemaining;
+      }
+      if (excludeSet.size > 0 && remainingUnreached.length > 0) {
+        const uUnexcl = buildUnrolledSystem(enc, maxDepth, "re", true, true, assume);
+        const uPreamble = [...uUnexcl.decls, ...uUnexcl.asserts.map((a) => `(assert ${a})`)];
+        const uQueries = remainingUnreached.map((tIdx) => {
+          const name = flow.transitions[tIdx].name;
+          const idxs = enc.actionInstances.map((inst, i) => (inst.t.name === name ? i : -1)).filter((i) => i >= 0);
+          return { assertions: [smtOr(uUnexcl.actNames.flatMap((av) => idxs.map((idx) => `(= ${av} ${idx})`)))] };
+        });
+        const uRes = await backend.runBatch(uPreamble, uQueries);
+        remainingUnreached.forEach((tIdx, i) => {
+          if (uRes[i].status === "sat") {
+            reachability[tIdx] = { transition: flow.transitions[tIdx].name, reachable: false, disabledByExclude: true };
           }
         });
       }

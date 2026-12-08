@@ -891,4 +891,107 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
     assert.deepEqual(exclRep.excludedTransitions, ["demote"]);
     assert.equal(exclRep.reachability.find((r) => r.transition === "demote")?.disabledByExclude, true);
   });
+
+  test("v0.5.9: helpers taking record tables/rows, bool-param & 3-lit FK enum synthesis, and transitive disabledByExclude", async () => {
+    // 1. Pure helper taking record table & record row + bool-param Houdini synthesis
+    const helperAndBoolParamSrc = `
+      import { defineFlow } from "invar-ts";
+      const countMembers = (rows: ReadonlyArray<{ isMember: boolean }>) => rows.filter((r) => r.isMember).length;
+      const isTrusted = (row: { isMember: boolean }) => row.isMember;
+      export const HelperTableAndBoolParamFlow = defineFlow({
+        name: "HelperTableAndBoolParamFlow",
+        states: ["active"] as const,
+        params: { controlsDomain: { type: "bool" } },
+        records: {
+          users: { count: 3, initial: (i) => ({ isMember: i === 0 }) },
+        },
+        initial: () => ({ status: "active" as const, verified: false, claimed: false }),
+        invariants: {
+          claimedRequiresControl: ({ s, p }) => !s.claimed || p.controlsDomain,
+          atLeastOneMember: ({ records }) => countMembers(records.users) >= 1,
+        },
+        transitions: (t) => ({
+          verify: t.on({
+            from: ["active"],
+            guard: ({ p }) => p.controlsDomain,
+            apply: ({ s }) => ({ ...s, verified: true }),
+          }),
+          claim: t.on({
+            from: ["active"],
+            guard: ({ s, records }) => s.verified && isTrusted(records.users[0]),
+            apply: ({ s }) => ({ ...s, claimed: true }),
+          }),
+        }),
+      });
+    `;
+    const [rep1] = await verifyFlowSource(helperAndBoolParamSrc, "helper-boolparam.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(rep1.results[0].status, "proven");
+    assert.equal(rep1.results[0].proofMethod, "houdini-synthesis");
+    assert.ok(
+      rep1.results[0].autoLemmas?.some((l) => l.includes("p.controlsDomain")),
+      `expected bool-param auto-lemma, got ${JSON.stringify(rep1.results[0].autoLemmas)}`,
+    );
+    assert.equal(rep1.results[1].status, "proven");
+
+    // Transitive disabledByExclude: excluding verify makes claim unreachable -> disabledByExclude: true (not dead)
+    const [repExcl] = await verifyFlowSource(helperAndBoolParamSrc, "helper-boolparam.flow.ts", {
+      replay: false, excludeTransitions: ["verify"],
+    });
+    assert.equal(repExcl.reachability.find((r) => r.transition === "verify")?.disabledByExclude, true);
+    assert.equal(repExcl.reachability.find((r) => r.transition === "claim")?.disabledByExclude, true);
+
+    // 2. 3-literal cross-table FK enum-pair synthesis: !r.live || r.role !== "admin" || records.users[r.inviter].role !== "member"
+    const fkEnumSrc = `
+      import { defineFlow } from "invar-ts";
+      type Role = "none" | "member" | "admin";
+      export const FkEnumRankFlow = defineFlow({
+        name: "FkEnumRankFlow",
+        states: ["active"] as const,
+        records: {
+          users: { count: 2, initial: (i) => ({ role: (i === 0 ? "admin" : "member") as Role }) },
+          invites: { count: 2, initial: () => ({ live: false, inviter: 0, role: "member" as Role }) },
+        },
+        initial: () => ({ status: "active" as const, badAccept: false }),
+        invariants: {
+          noEscalation: ({ s }) => !s.badAccept,
+        },
+        transitions: (t) => ({
+          createInvite: t.on({
+            from: ["active"],
+            args: { u: { type: "index", record: "users" }, slot: { type: "index", record: "invites" }, role: ["member", "admin"] as const },
+            guard: ({ records, args }) =>
+              !records.invites[args.slot].live &&
+              (records.users[args.u].role === "admin" || (records.users[args.u].role === "member" && args.role === "member")),
+            apply: ({ s }) => ({ ...s }),
+            applyRecords: { invites: { at: ({ args }) => args.slot, update: ({ args }) => ({ live: true, inviter: args.u, role: args.role as Role }) } },
+          }),
+          demote: t.on({
+            from: ["active"],
+            args: { u: { type: "index", record: "users" } },
+            guard: ({ records, args }) => records.users[args.u].role === "admin",
+            apply: ({ s }) => ({ ...s }),
+            applyRecords: {
+              users: { at: ({ args }) => args.u, update: () => ({ role: "member" as Role }) },
+              invites: { where: ({ record, args }) => record.inviter === args.u && record.role === "admin", update: ({ record }) => ({ ...record, live: false }) },
+            },
+          }),
+          accept: t.on({
+            from: ["active"],
+            args: { slot: { type: "index", record: "invites" } },
+            guard: ({ records, args }) => records.invites[args.slot].live,
+            apply: ({ s, records, args }) => {
+              const inv = records.invites[args.slot];
+              const inviterRole = records.users[inv.inviter].role;
+              const ok = inviterRole === "admin" || (inviterRole === "member" && inv.role === "member");
+              return { ...s, badAccept: s.badAccept || !ok };
+            },
+            applyRecords: { invites: { at: ({ args }) => args.slot, update: ({ record }) => ({ ...record, live: false }) } },
+          }),
+        }),
+      });
+    `;
+    const [fkRep] = await verifyFlowSource(fkEnumSrc, "fk-enum-rank.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(fkRep.results[0].status, "proven");
+    assert.equal(fkRep.results[0].proofMethod, "houdini-synthesis");
+  });
 });
