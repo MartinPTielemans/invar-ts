@@ -1,9 +1,10 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as ts from "typescript";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { findFastReachableTransitions } from "./fast-reach.js";
-import { parseFlowsFromFile, parseFlowsFromSource, type ParsedFlow, type ParsedInvariant } from "./parser.js";
+import { parseFlowsFromFile, parseFlowsFromSource, unwrap, type CtxBindings, type ParsedFlow, type ParsedInvariant } from "./parser.js";
 import { createSmtEncoder, parseSmtInt, smtAnd, smtInt, smtLit, smtOr, type SmtSnapshotNames } from "./smt.js";
 import { getSolverBackend, shutdownSolver, type BatchQuery, type SmtSolverBackend } from "./solver.js";
 
@@ -36,6 +37,8 @@ export interface InvariantResult {
   kInductionDepth?: number;
   autoLemmas?: string[];
   suggestedLemmas?: string[];
+  vacuousByAssume?: boolean;
+  houdiniStats?: { candidatesTried: number; surviving: number; rounds: number };
   durationMs: number;
   trace?: { params: Record<string, string | number | boolean>; initial: DecodedSnapshot; steps: TraceStep[] };
   replay?: ReplayResult;
@@ -104,6 +107,131 @@ export interface StepEvalResult {
 export const shutdownZ3 = () => shutdownSolver();
 
 const slug = (s: string) => s.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").toLowerCase() || "flow";
+
+interface MinedPredicate {
+  label: string;
+  expr: ts.Expression;
+  bindings: CtxBindings;
+  referencedStateFields: Set<string>;
+}
+
+function mineStatePredicates(flow: ParsedFlow): MinedPredicate[] {
+  const helperMap = new Map(Object.entries(flow.helpers));
+  const constNames = new Set(Object.keys(flow.consts));
+  const boolFieldNames = new Set(flow.fields.filter((f) => f.kind === "bool").map((f) => f.name));
+  const boolParamNames = new Set(flow.params.filter((p) => p.kind === "bool").map((p) => p.name));
+
+  const isBoolAst = (node: ts.Expression, b: CtxBindings, depth = 0): boolean => {
+    if (depth > 4) return false;
+    const e = unwrap(node);
+    if (e.kind === ts.SyntaxKind.TrueKeyword || e.kind === ts.SyntaxKind.FalseKeyword) return true;
+    if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) return true;
+    if (ts.isBinaryExpression(e)) {
+      return [
+        ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken,
+        ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken,
+        ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken,
+        ts.SyntaxKind.LessThanToken, ts.SyntaxKind.LessThanEqualsToken,
+        ts.SyntaxKind.GreaterThanToken, ts.SyntaxKind.GreaterThanEqualsToken,
+      ].includes(e.operatorToken.kind);
+    }
+    if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression)) {
+      if (e.expression.text === b.s && boolFieldNames.has(e.name.text)) return true;
+      if (e.expression.text === b.p && boolParamNames.has(e.name.text)) return true;
+    }
+    if (ts.isCallExpression(e) && ts.isIdentifier(e.expression)) {
+      const h = helperMap.get(e.expression.text);
+      if (h) return isBoolAst(h.fnBody.returnExpr, {}, depth + 1);
+    }
+    return false;
+  };
+
+  const inspectExprScope = (node: ts.Expression, b: CtxBindings, localNames: Set<string>): { ok: boolean; stateFields: Set<string> } => {
+    let ok = true;
+    const stateFields = new Set<string>();
+    const allowedRoots = new Set<string>([
+      ...(b.s ? [b.s] : []),
+      ...(b.p ? [b.p] : []),
+      ...helperMap.keys(),
+      ...constNames,
+    ]);
+    const walk = (n: ts.Node) => {
+      if (!ok) return;
+      if (ts.isPropertyAccessExpression(n)) {
+        if (ts.isIdentifier(n.expression) && b.s && n.expression.text === b.s) {
+          stateFields.add(n.name.text);
+          return;
+        }
+        if (ts.isIdentifier(n.expression) && b.p && n.expression.text === b.p) return;
+        ok = false;
+        return;
+      }
+      if (ts.isElementAccessExpression(n) || ts.isArrowFunction(n)) {
+        ok = false;
+        return;
+      }
+      if (ts.isIdentifier(n)) {
+        if (localNames.has(n.text) || !allowedRoots.has(n.text)) {
+          ok = false;
+          return;
+        }
+        return;
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(node);
+    return { ok, stateFields };
+  };
+
+  const helperPreds: MinedPredicate[] = [];
+  const compoundPreds: MinedPredicate[] = [];
+  const seen = new Set<string>();
+  const maybeAdd = (raw: ts.Expression, bindings: CtxBindings, localNames: Set<string>) => {
+    let e = unwrap(raw);
+    if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+      e = unwrap(e.operand);
+    }
+    const isHelperCall = ts.isCallExpression(e) && ts.isIdentifier(e.expression) && helperMap.has(e.expression.text);
+    const isCompoundDisj = ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.BarBarToken;
+    if (!isHelperCall && !isCompoundDisj) return;
+    if (!isBoolAst(e, bindings)) return;
+    const scope = inspectExprScope(e, bindings, localNames);
+    if (!scope.ok || scope.stateFields.size < 2) return;
+    const label = e.getText().trim().replace(/\s+/g, " ");
+    const key = label.replace(/\s+/g, "");
+    if (seen.has(key) || label.length > 140) return;
+    seen.add(key);
+    const entry: MinedPredicate = { label, expr: e, bindings, referencedStateFields: scope.stateFields };
+    if (isHelperCall) helperPreds.push(entry);
+    else compoundPreds.push(entry);
+  };
+
+  const visitExpr = (node: ts.Expression, bindings: CtxBindings, localNames: Set<string>) => {
+    const e = unwrap(node);
+    maybeAdd(e, bindings, localNames);
+    if (ts.isPrefixUnaryExpression(e)) {
+      visitExpr(e.operand, bindings, localNames);
+    } else if (ts.isBinaryExpression(e)) {
+      visitExpr(e.left, bindings, localNames);
+      visitExpr(e.right, bindings, localNames);
+    } else if (ts.isConditionalExpression(e)) {
+      visitExpr(e.condition, bindings, localNames);
+      visitExpr(e.whenTrue, bindings, localNames);
+      visitExpr(e.whenFalse, bindings, localNames);
+    }
+  };
+
+  for (const t of flow.transitions) {
+    if (t.guard) {
+      const locals = new Set(t.guard.fnBody.locals.map((l) => l.name));
+      visitExpr(t.guard.fnBody.returnExpr, t.guard.bindings, locals);
+    }
+    const applyLocals = new Set(t.apply.locals.map((l) => l.name));
+    for (const loc of t.apply.locals) visitExpr(loc.init, t.apply.bindings, applyLocals);
+    for (const valExpr of Object.values(t.apply.updates)) visitExpr(valExpr, t.apply.bindings, applyLocals);
+  }
+  return [...helperPreds, ...compoundPreds].slice(0, 10);
+}
 
 function snapshotsEqual(a: DecodedSnapshot, b: DecodedSnapshot): string | null {
   for (const [k, v] of Object.entries(b.s)) {
@@ -523,11 +651,27 @@ async function verifySingleFlow(
       return null;
     };
 
+    const minedPreds = mineStatePredicates(flow);
+
     const tryHoudiniSynthesis = async (
       inv: ParsedInvariant,
-      beforeVals?: Map<string, string>,
-    ): Promise<{ proven: boolean; lemmas: string[]; activePreExprs: Array<{ label: string; preExpr: string }>; suggestions: string[] }> => {
-      if (!beforeVals) return { proven: false, lemmas: [], activePreExprs: [], suggestions: [] };
+      beforeVals: Map<string, string> | undefined,
+      unprovenIdxs: number[],
+      mode: "witness" | "full" = "witness",
+    ): Promise<{
+      proven: boolean;
+      provenUserInvIdxs: number[];
+      lemmasByInv: Map<number, string[]>;
+      activePreExprs: Array<{ label: string; preExpr: string }>;
+      suggestions: string[];
+      stats: { candidatesTried: number; surviving: number; rounds: number };
+    }> => {
+      if (mode === "witness" && !beforeVals) {
+        return {
+          proven: false, provenUserInvIdxs: [], lemmasByInv: new Map(), activePreExprs: [], suggestions: [],
+          stats: { candidatesTried: 0, surviving: 0, rounds: 0 },
+        };
+      }
 
       const writtenState = new Set<string>(flow.transitions.flatMap((t) => Object.keys(t.apply.updates)));
       const writtenActor = new Map<string, Set<string>>();
@@ -543,19 +687,31 @@ async function verifySingleFlow(
         }
       }
 
-      type ScalarEntry = { label: string; owner: string; kind: "int" | "bool" | "enum"; preVar: string; postVar: string; rawVal: string | undefined; initEnumVal?: string };
+      type ScalarEntry = {
+        label: string;
+        fieldName: string;
+        owner: string;
+        kind: "int" | "bool" | "enum";
+        preVar: string;
+        postVar: string;
+        rawVal: string | undefined;
+        initEnumVal?: string;
+        enumValues?: string[];
+      };
       const scalars: ScalarEntry[] = [];
       for (const f of flow.fields) {
         if (!writtenState.has(f.name)) continue;
         if (f.kind === "int" || f.kind === "bool" || f.kind === "enum" || (f.kind === "state" && flow.states.length > 1)) {
           scalars.push({
             label: `s.${f.name}`,
+            fieldName: f.name,
             owner: "s",
             kind: f.kind === "state" ? "enum" : f.kind,
             preVar: pre.s[f.name],
             postVar: post.s[f.name],
-            rawVal: beforeVals.get(pre.s[f.name]),
+            rawVal: beforeVals?.get(pre.s[f.name]),
             ...(typeof f.initialLiteral === "string" ? { initEnumVal: f.initialLiteral } : {}),
+            ...(f.kind === "state" ? { enumValues: flow.states } : f.enumValues ? { enumValues: f.enumValues } : {}),
           });
         }
       }
@@ -569,12 +725,14 @@ async function verifySingleFlow(
               const preVar = pre.actors[g.name][i][f.name];
               scalars.push({
                 label: `actors.${g.name}[${i}].${f.name}`,
+                fieldName: f.name,
                 owner: `a:${g.name}:${i}`,
                 kind: f.kind,
                 preVar,
                 postVar: post.actors[g.name][i][f.name],
-                rawVal: beforeVals.get(preVar),
+                rawVal: beforeVals?.get(preVar),
                 ...(typeof f.initialLiteral === "string" ? { initEnumVal: f.initialLiteral } : {}),
+                ...(f.enumValues ? { enumValues: f.enumValues } : {}),
               });
             }
           }
@@ -590,12 +748,14 @@ async function verifySingleFlow(
               const preVar = pre.records[r.name][i][f.name];
               scalars.push({
                 label: `records.${r.name}[${i}].${f.name}`,
+                fieldName: f.name,
                 owner: `r:${r.name}:${i}`,
                 kind: f.kind,
                 preVar,
                 postVar: post.records[r.name][i][f.name],
-                rawVal: beforeVals.get(preVar),
+                rawVal: beforeVals?.get(preVar),
                 ...(typeof f.initialLiteral === "string" ? { initEnumVal: f.initialLiteral } : {}),
+                ...(f.enumValues ? { enumValues: f.enumValues } : {}),
               });
             }
           }
@@ -615,372 +775,540 @@ async function verifySingleFlow(
       const enums = scalars.filter((x) => x.kind === "enum").slice(0, 10);
       const intParams = flow.params.filter((p) => p.kind === "int");
 
-      // Family 0: Universally quantified per-table / per-actor templates (records.T.every(...) / actors.G.every(...))
+      // Family M: Mined domain predicates from transition guards & apply updates (e.g. enum !== "live" || canAssign(...))
       let famCount = 0;
-      const emitQuantifiedForGroup = (
-        prefix: "records" | "actors",
-        name: string,
-        fields: ParsedFlow["fields"],
-        rowsPre: Record<string, string>[],
-        rowsPost: Record<string, string>[],
-        writtenSet: Set<string> | undefined,
-      ) => {
-        if (!writtenSet || rowsPre.length === 0) return;
-        const v = prefix === "records" ? "r" : "a";
-        const qBools = fields.filter((f) => f.kind === "bool");
-        const qInts = fields.filter((f) => f.kind === "int");
-        const qEnums = fields.filter((f) => f.kind === "enum");
-        const addQ = (bodyLabel: string, rowPreFn: (row: Record<string, string>) => string, rowPostFn: (row: Record<string, string>) => string) => {
-          if (famCount >= 64) return;
+      const stateEnums = enums.filter((e) => e.owner === "s");
+      const stateBools = bools.filter((b) => b.owner === "s");
+      for (const mp of minedPreds) {
+        if (famCount >= 48) break;
+        let mpPre: string;
+        let mpPost: string;
+        try {
+          const fakeInv: ParsedInvariant = {
+            name: "_mined",
+            bindings: mp.bindings,
+            fnBody: { locals: [], returnExpr: mp.expr },
+            source: mp.label,
+          };
+          mpPre = enc.invariantExpr(fakeInv, pre, pNames);
+          mpPost = enc.invariantExpr(fakeInv, post, pNames);
+        } catch {
+          continue;
+        }
+        pushCand({ label: mp.label, preExpr: mpPre, postExpr: mpPost });
+        famCount++;
+        for (const e of stateEnums) {
+          if (famCount >= 48 || mp.referencedStateFields.has(e.fieldName)) continue;
+          const syms = e.enumValues && e.enumValues.length <= 6
+            ? e.enumValues
+            : (() => {
+                const idx = parseSmtInt(e.rawVal ?? "-1");
+                const s0 = idx >= 0 ? enc.symbolTable[idx] : undefined;
+                return s0 !== undefined ? [s0] : [];
+              })();
+          for (const sym of syms) {
+            if (famCount >= 48) break;
+            const sIdx = enc.symbolIndex.get(sym);
+            if (sIdx === undefined) continue;
+            pushCand({
+              label: `${e.label} !== ${JSON.stringify(sym)} || ${mp.label}`,
+              preExpr: `(=> (= ${e.preVar} ${smtInt(sIdx)}) ${mpPre})`,
+              postExpr: `(=> (= ${e.postVar} ${smtInt(sIdx)}) ${mpPost})`,
+            });
+            famCount++;
+          }
+        }
+        for (const fl of stateBools) {
+          if (famCount >= 48 || mp.referencedStateFields.has(fl.fieldName)) continue;
           pushCand({
-            label: `${prefix}.${name}.every((${v}) => ${bodyLabel})`,
-            preExpr: smtAnd(rowsPre.map(rowPreFn)),
-            postExpr: smtAnd(rowsPost.map(rowPostFn)),
+            label: `!${fl.label} || ${mp.label}`,
+            preExpr: `(=> ${fl.preVar} ${mpPre})`,
+            postExpr: `(=> ${fl.postVar} ${mpPost})`,
           });
           famCount++;
-        };
-        for (const b1 of qBools) {
-          for (const b2 of qBools) {
-            if (b1 === b2 || (!writtenSet.has(b1.name) && !writtenSet.has(b2.name))) continue;
-            const hasTF = rowsPre.some((row) => beforeVals.get(row[b1.name]) === "true" && beforeVals.get(row[b2.name]) === "false");
-            if (hasTF) {
+          if (famCount < 48) {
+            pushCand({
+              label: `${fl.label} || ${mp.label}`,
+              preExpr: `(=> (not ${fl.preVar}) ${mpPre})`,
+              postExpr: `(=> (not ${fl.postVar}) ${mpPost})`,
+            });
+            famCount++;
+          }
+        }
+      }
+
+      if (mode === "full") {
+        // Full-grammar fallback: compact monotone Houdini over written booleans, bool-enum, bool-zero, and quantified table clauses
+        famCount = 0;
+        const emitFullQuantified = (
+          prefix: "records" | "actors",
+          name: string,
+          fields: ParsedFlow["fields"],
+          rowsPre: Record<string, string>[],
+          rowsPost: Record<string, string>[],
+          writtenSet: Set<string> | undefined,
+        ) => {
+          if (!writtenSet || rowsPre.length === 0) return;
+          const v = prefix === "records" ? "r" : "a";
+          const qBools = fields.filter((f) => f.kind === "bool").slice(0, 6);
+          const qInts = fields.filter((f) => f.kind === "int").slice(0, 4);
+          const qEnums = fields.filter((f) => f.kind === "enum").slice(0, 4);
+          const addQ = (bodyLabel: string, rowPreFn: (row: Record<string, string>) => string, rowPostFn: (row: Record<string, string>) => string) => {
+            if (famCount >= 72) return;
+            pushCand({
+              label: `${prefix}.${name}.every((${v}) => ${bodyLabel})`,
+              preExpr: smtAnd(rowsPre.map(rowPreFn)),
+              postExpr: smtAnd(rowsPost.map(rowPostFn)),
+            });
+            famCount++;
+          };
+          for (const b1 of qBools) {
+            for (const b2 of qBools) {
+              if (b1 === b2 || (!writtenSet.has(b1.name) && !writtenSet.has(b2.name))) continue;
               addQ(`!${v}.${b1.name} || ${v}.${b2.name}`, (row) => `(=> ${row[b1.name]} ${row[b2.name]})`, (row) => `(=> ${row[b1.name]} ${row[b2.name]})`);
-              for (const e of qEnums) {
-                const syms = new Set<number>();
-                for (const row of rowsPre) {
-                  if (beforeVals.get(row[b1.name]) === "true" && beforeVals.get(row[b2.name]) === "false") {
-                    const eIdx = parseSmtInt(beforeVals.get(row[e.name]) ?? "-1");
-                    if (eIdx >= 0) syms.add(eIdx);
-                  }
-                }
-                for (const eIdx of syms) {
-                  const sym = enc.symbolTable[eIdx];
-                  if (sym !== undefined) {
-                    addQ(
-                      `${v}.${e.name} !== ${JSON.stringify(sym)} || !${v}.${b1.name} || ${v}.${b2.name}`,
-                      (row) => `(=> (and (= ${row[e.name]} ${smtInt(eIdx)}) ${row[b1.name]}) ${row[b2.name]})`,
-                      (row) => `(=> (and (= ${row[e.name]} ${smtInt(eIdx)}) ${row[b1.name]}) ${row[b2.name]})`,
-                    );
-                  }
-                }
+              if (b1.name < b2.name) {
+                addQ(`!${v}.${b1.name} || !${v}.${b2.name}`, (row) => `(=> ${row[b1.name]} (not ${row[b2.name]}))`, (row) => `(=> ${row[b1.name]} (not ${row[b2.name]}))`);
+                addQ(`${v}.${b1.name} || ${v}.${b2.name}`, (row) => `(or ${row[b1.name]} ${row[b2.name]})`, (row) => `(or ${row[b1.name]} ${row[b2.name]})`);
               }
             }
-            if (b1.name < b2.name) {
-              const hasTT = rowsPre.some((row) => beforeVals.get(row[b1.name]) === "true" && beforeVals.get(row[b2.name]) === "true");
-              if (hasTT) addQ(`!${v}.${b1.name} || !${v}.${b2.name}`, (row) => `(=> ${row[b1.name]} (not ${row[b2.name]}))`, (row) => `(=> ${row[b1.name]} (not ${row[b2.name]}))`);
-            }
-          }
-          for (const x of qInts) {
-            if (!writtenSet.has(b1.name) && !writtenSet.has(x.name)) continue;
-            const hasFNz = rowsPre.some((row) => beforeVals.get(row[b1.name]) === "false" && parseSmtInt(beforeVals.get(row[x.name]) ?? "0") !== 0);
-            if (hasFNz) addQ(`${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> (not ${row[b1.name]}) (= ${row[x.name]} 0))`, (row) => `(=> (not ${row[b1.name]}) (= ${row[x.name]} 0))`);
-            const hasTNz = rowsPre.some((row) => beforeVals.get(row[b1.name]) === "true" && parseSmtInt(beforeVals.get(row[x.name]) ?? "0") !== 0);
-            if (hasTNz) addQ(`!${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`);
-            for (const y of qInts) {
-              if (x.name >= y.name) continue;
-              const hasTNeq = rowsPre.some(
-                (row) => beforeVals.get(row[b1.name]) === "true" && parseSmtInt(beforeVals.get(row[x.name]) ?? "0") !== parseSmtInt(beforeVals.get(row[y.name]) ?? "0"),
-              );
-              if (hasTNeq) {
-                addQ(`!${v}.${b1.name} || ${v}.${x.name} === ${v}.${y.name}`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} ${row[y.name]}))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} ${row[y.name]}))`);
-              }
-            }
-          }
-          for (const e of qEnums) {
-            if (!writtenSet.has(b1.name) && !writtenSet.has(e.name)) continue;
-            const seenTrueSyms = new Set<number>();
-            const seenFalseSyms = new Set<number>();
-            for (const row of rowsPre) {
-              const bv = beforeVals.get(row[b1.name]);
-              const eIdx = parseSmtInt(beforeVals.get(row[e.name]) ?? "-1");
-              if (bv === "true" && eIdx >= 0) seenTrueSyms.add(eIdx);
-              if (bv === "false" && eIdx >= 0) seenFalseSyms.add(eIdx);
-            }
-            for (const eIdx of seenTrueSyms) {
-              const sym = enc.symbolTable[eIdx];
-              if (sym !== undefined) {
+            for (const e of qEnums) {
+              if (!writtenSet.has(b1.name) && !writtenSet.has(e.name)) continue;
+              for (const sym of (e.enumValues ?? []).slice(0, 5)) {
+                const eIdx = enc.symbolIndex.get(sym);
+                if (eIdx === undefined) continue;
                 addQ(`!${v}.${b1.name} || ${v}.${e.name} !== ${JSON.stringify(sym)}`, (row) => `(=> ${row[b1.name]} (not (= ${row[e.name]} ${smtInt(eIdx)})))`, (row) => `(=> ${row[b1.name]} (not (= ${row[e.name]} ${smtInt(eIdx)})))`);
-                for (const e2 of qEnums) {
-                  if (e2.name <= e.name) continue;
-                  const seenPairs = new Set<number>();
+                addQ(`${v}.${e.name} !== ${JSON.stringify(sym)} || ${v}.${b1.name}`, (row) => `(=> (= ${row[e.name]} ${smtInt(eIdx)}) ${row[b1.name]})`, (row) => `(=> (= ${row[e.name]} ${smtInt(eIdx)}) ${row[b1.name]})`);
+              }
+            }
+            for (const x of qInts) {
+              if (!writtenSet.has(b1.name) && !writtenSet.has(x.name)) continue;
+              addQ(`${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> (not ${row[b1.name]}) (= ${row[x.name]} 0))`, (row) => `(=> (not ${row[b1.name]}) (= ${row[x.name]} 0))`);
+              addQ(`!${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`);
+            }
+          }
+        };
+        for (const r of flow.records) emitFullQuantified("records", r.name, r.fields, pre.records[r.name], post.records[r.name], writtenRec.get(r.name));
+        for (const g of flow.actors) emitFullQuantified("actors", g.name, g.fields, pre.actors[g.name], post.actors[g.name], writtenActor.get(g.name));
+
+        let scalarFullCount = 0;
+        const fBools = bools.slice(0, 10);
+        const fEnums = enums.slice(0, 6);
+        const fInts = ints.slice(0, 6);
+        for (const a of fBools) {
+          if (scalarFullCount >= 140) break;
+          pushCand({ label: `!${a.label}`, preExpr: `(not ${a.preVar})`, postExpr: `(not ${a.postVar})` });
+          pushCand({ label: a.label, preExpr: a.preVar, postExpr: a.postVar });
+          scalarFullCount += 2;
+          const orderedB = [...fBools.filter((b) => b.owner === a.owner), ...fBools.filter((b) => b.owner !== a.owner)];
+          for (const b of orderedB) {
+            if (a === b || scalarFullCount >= 110) continue;
+            pushCand({ label: `!${a.label} || ${b.label}`, preExpr: `(=> ${a.preVar} ${b.preVar})`, postExpr: `(=> ${a.postVar} ${b.postVar})` });
+            scalarFullCount++;
+            if (a.label < b.label && scalarFullCount < 110) {
+              pushCand({ label: `!${a.label} || !${b.label}`, preExpr: `(=> ${a.preVar} (not ${b.preVar}))`, postExpr: `(=> ${a.postVar} (not ${b.postVar}))` });
+              pushCand({ label: `${a.label} || ${b.label}`, preExpr: `(or ${a.preVar} ${b.preVar})`, postExpr: `(or ${a.postVar} ${b.postVar})` });
+              scalarFullCount += 2;
+            }
+          }
+        }
+        for (const e of fEnums) {
+          const orderedB = [...fBools.filter((fl) => fl.owner === e.owner), ...fBools.filter((fl) => fl.owner !== e.owner)];
+          for (const sym of (e.enumValues ?? []).slice(0, 5)) {
+            const sIdx = enc.symbolIndex.get(sym);
+            if (sIdx === undefined) continue;
+            const eqPre = `(= ${e.preVar} ${smtInt(sIdx)})`;
+            const eqPost = `(= ${e.postVar} ${smtInt(sIdx)})`;
+            for (const fl of orderedB) {
+              if (scalarFullCount >= 165) break;
+              pushCand({ label: `!${fl.label} || ${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(=> ${fl.preVar} (not ${eqPre}))`, postExpr: `(=> ${fl.postVar} (not ${eqPost}))` });
+              pushCand({ label: `${fl.label} || ${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(=> (not ${fl.preVar}) (not ${eqPre}))`, postExpr: `(=> (not ${fl.postVar}) (not ${eqPost}))` });
+              pushCand({ label: `${e.label} !== ${JSON.stringify(sym)} || ${fl.label}`, preExpr: `(=> ${eqPre} ${fl.preVar})`, postExpr: `(=> ${eqPost} ${fl.postVar})` });
+              scalarFullCount += 3;
+            }
+          }
+        }
+        for (const fl of fBools) {
+          for (const x of fInts) {
+            if (scalarFullCount >= 180) break;
+            pushCand({ label: `${fl.label} || ${x.label} === 0`, preExpr: `(=> (not ${fl.preVar}) (= ${x.preVar} 0))`, postExpr: `(=> (not ${fl.postVar}) (= ${x.postVar} 0))` });
+            pushCand({ label: `!${fl.label} || ${x.label} === 0`, preExpr: `(=> ${fl.preVar} (= ${x.preVar} 0))`, postExpr: `(=> ${fl.postVar} (= ${x.postVar} 0))` });
+            scalarFullCount += 2;
+          }
+        }
+      } else {
+        const witnessVals = beforeVals!;
+        // Family 0: Universally quantified per-table / per-actor templates (records.T.every(...) / actors.G.every(...))
+        famCount = 0;
+        const emitQuantifiedForGroup = (
+          prefix: "records" | "actors",
+          name: string,
+          fields: ParsedFlow["fields"],
+          rowsPre: Record<string, string>[],
+          rowsPost: Record<string, string>[],
+          writtenSet: Set<string> | undefined,
+        ) => {
+          if (!writtenSet || rowsPre.length === 0) return;
+          const v = prefix === "records" ? "r" : "a";
+          const qBools = fields.filter((f) => f.kind === "bool");
+          const qInts = fields.filter((f) => f.kind === "int");
+          const qEnums = fields.filter((f) => f.kind === "enum");
+          const addQ = (bodyLabel: string, rowPreFn: (row: Record<string, string>) => string, rowPostFn: (row: Record<string, string>) => string) => {
+            if (famCount >= 64) return;
+            pushCand({
+              label: `${prefix}.${name}.every((${v}) => ${bodyLabel})`,
+              preExpr: smtAnd(rowsPre.map(rowPreFn)),
+              postExpr: smtAnd(rowsPost.map(rowPostFn)),
+            });
+            famCount++;
+          };
+          for (const b1 of qBools) {
+            for (const b2 of qBools) {
+              if (b1 === b2 || (!writtenSet.has(b1.name) && !writtenSet.has(b2.name))) continue;
+              const hasTF = rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && witnessVals.get(row[b2.name]) === "false");
+              if (hasTF) {
+                addQ(`!${v}.${b1.name} || ${v}.${b2.name}`, (row) => `(=> ${row[b1.name]} ${row[b2.name]})`, (row) => `(=> ${row[b1.name]} ${row[b2.name]})`);
+                for (const e of qEnums) {
+                  const syms = new Set<number>();
                   for (const row of rowsPre) {
-                    if (beforeVals.get(row[b1.name]) === "true" && parseSmtInt(beforeVals.get(row[e.name]) ?? "-1") === eIdx) {
-                      const e2Idx = parseSmtInt(beforeVals.get(row[e2.name]) ?? "-1");
-                      if (e2Idx >= 0) seenPairs.add(e2Idx);
+                    if (witnessVals.get(row[b1.name]) === "true" && witnessVals.get(row[b2.name]) === "false") {
+                      const eIdx = parseSmtInt(witnessVals.get(row[e.name]) ?? "-1");
+                      if (eIdx >= 0) syms.add(eIdx);
                     }
                   }
-                  for (const e2Idx of seenPairs) {
-                    const sym2 = enc.symbolTable[e2Idx];
-                    if (sym2 !== undefined) {
+                  for (const eIdx of syms) {
+                    const sym = enc.symbolTable[eIdx];
+                    if (sym !== undefined) {
                       addQ(
-                        `!${v}.${b1.name} || ${v}.${e.name} !== ${JSON.stringify(sym)} || ${v}.${e2.name} !== ${JSON.stringify(sym2)}`,
-                        (row) => `(=> (and ${row[b1.name]} (= ${row[e.name]} ${smtInt(eIdx)})) (not (= ${row[e2.name]} ${smtInt(e2Idx)})))`,
-                        (row) => `(=> (and ${row[b1.name]} (= ${row[e.name]} ${smtInt(eIdx)})) (not (= ${row[e2.name]} ${smtInt(e2Idx)})))`,
+                        `${v}.${e.name} !== ${JSON.stringify(sym)} || !${v}.${b1.name} || ${v}.${b2.name}`,
+                        (row) => `(=> (and (= ${row[e.name]} ${smtInt(eIdx)}) ${row[b1.name]}) ${row[b2.name]})`,
+                        (row) => `(=> (and (= ${row[e.name]} ${smtInt(eIdx)}) ${row[b1.name]}) ${row[b2.name]})`,
                       );
                     }
                   }
                 }
               }
+              if (b1.name < b2.name) {
+                const hasTT = rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && witnessVals.get(row[b2.name]) === "true");
+                if (hasTT) addQ(`!${v}.${b1.name} || !${v}.${b2.name}`, (row) => `(=> ${row[b1.name]} (not ${row[b2.name]}))`, (row) => `(=> ${row[b1.name]} (not ${row[b2.name]}))`);
+              }
             }
-            for (const eIdx of seenFalseSyms) {
-              const sym = enc.symbolTable[eIdx];
-              if (sym !== undefined) {
-                addQ(`${v}.${e.name} !== ${JSON.stringify(sym)} || ${v}.${b1.name}`, (row) => `(=> (= ${row[e.name]} ${smtInt(eIdx)}) ${row[b1.name]})`, (row) => `(=> (= ${row[e.name]} ${smtInt(eIdx)}) ${row[b1.name]})`);
+            for (const x of qInts) {
+              if (!writtenSet.has(b1.name) && !writtenSet.has(x.name)) continue;
+              const hasFNz = rowsPre.some((row) => witnessVals.get(row[b1.name]) === "false" && parseSmtInt(witnessVals.get(row[x.name]) ?? "0") !== 0);
+              if (hasFNz) addQ(`${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> (not ${row[b1.name]}) (= ${row[x.name]} 0))`, (row) => `(=> (not ${row[b1.name]}) (= ${row[x.name]} 0))`);
+              const hasTNz = rowsPre.some((row) => witnessVals.get(row[b1.name]) === "true" && parseSmtInt(witnessVals.get(row[x.name]) ?? "0") !== 0);
+              if (hasTNz) addQ(`!${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`);
+              for (const y of qInts) {
+                if (x.name >= y.name) continue;
+                const hasTNeq = rowsPre.some(
+                  (row) => witnessVals.get(row[b1.name]) === "true" && parseSmtInt(witnessVals.get(row[x.name]) ?? "0") !== parseSmtInt(witnessVals.get(row[y.name]) ?? "0"),
+                );
+                if (hasTNeq) {
+                  addQ(`!${v}.${b1.name} || ${v}.${x.name} === ${v}.${y.name}`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} ${row[y.name]}))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} ${row[y.name]}))`);
+                }
+              }
+            }
+            for (const e of qEnums) {
+              if (!writtenSet.has(b1.name) && !writtenSet.has(e.name)) continue;
+              const seenTrueSyms = new Set<number>();
+              const seenFalseSyms = new Set<number>();
+              for (const row of rowsPre) {
+                const bv = witnessVals.get(row[b1.name]);
+                const eIdx = parseSmtInt(witnessVals.get(row[e.name]) ?? "-1");
+                if (bv === "true" && eIdx >= 0) seenTrueSyms.add(eIdx);
+                if (bv === "false" && eIdx >= 0) seenFalseSyms.add(eIdx);
+              }
+              for (const eIdx of seenTrueSyms) {
+                const sym = enc.symbolTable[eIdx];
+                if (sym !== undefined) {
+                  addQ(`!${v}.${b1.name} || ${v}.${e.name} !== ${JSON.stringify(sym)}`, (row) => `(=> ${row[b1.name]} (not (= ${row[e.name]} ${smtInt(eIdx)})))`, (row) => `(=> ${row[b1.name]} (not (= ${row[e.name]} ${smtInt(eIdx)})))`);
+                  for (const e2 of qEnums) {
+                    if (e2.name <= e.name) continue;
+                    const seenPairs = new Set<number>();
+                    for (const row of rowsPre) {
+                      if (witnessVals.get(row[b1.name]) === "true" && parseSmtInt(witnessVals.get(row[e.name]) ?? "-1") === eIdx) {
+                        const e2Idx = parseSmtInt(witnessVals.get(row[e2.name]) ?? "-1");
+                        if (e2Idx >= 0) seenPairs.add(e2Idx);
+                      }
+                    }
+                    for (const e2Idx of seenPairs) {
+                      const sym2 = enc.symbolTable[e2Idx];
+                      if (sym2 !== undefined) {
+                        addQ(
+                          `!${v}.${b1.name} || ${v}.${e.name} !== ${JSON.stringify(sym)} || ${v}.${e2.name} !== ${JSON.stringify(sym2)}`,
+                          (row) => `(=> (and ${row[b1.name]} (= ${row[e.name]} ${smtInt(eIdx)})) (not (= ${row[e2.name]} ${smtInt(e2Idx)})))`,
+                          (row) => `(=> (and ${row[b1.name]} (= ${row[e.name]} ${smtInt(eIdx)})) (not (= ${row[e2.name]} ${smtInt(e2Idx)})))`,
+                        );
+                      }
+                    }
+                  }
+                }
+              }
+              for (const eIdx of seenFalseSyms) {
+                const sym = enc.symbolTable[eIdx];
+                if (sym !== undefined) {
+                  addQ(`${v}.${e.name} !== ${JSON.stringify(sym)} || ${v}.${b1.name}`, (row) => `(=> (= ${row[e.name]} ${smtInt(eIdx)}) ${row[b1.name]})`, (row) => `(=> (= ${row[e.name]} ${smtInt(eIdx)}) ${row[b1.name]})`);
+                }
               }
             }
           }
-        }
-        for (const x of qInts) {
-          for (const y of qInts) {
-            if (x === y || (!writtenSet.has(x.name) && !writtenSet.has(y.name))) continue;
-            if (rowsPre.some((row) => parseSmtInt(beforeVals.get(row[x.name]) ?? "0") > parseSmtInt(beforeVals.get(row[y.name]) ?? "0"))) {
-              addQ(`${v}.${x.name} <= ${v}.${y.name}`, (row) => `(<= ${row[x.name]} ${row[y.name]})`, (row) => `(<= ${row[x.name]} ${row[y.name]})`);
+          for (const x of qInts) {
+            for (const y of qInts) {
+              if (x === y || (!writtenSet.has(x.name) && !writtenSet.has(y.name))) continue;
+              if (rowsPre.some((row) => parseSmtInt(witnessVals.get(row[x.name]) ?? "0") > parseSmtInt(witnessVals.get(row[y.name]) ?? "0"))) {
+                addQ(`${v}.${x.name} <= ${v}.${y.name}`, (row) => `(<= ${row[x.name]} ${row[y.name]})`, (row) => `(<= ${row[x.name]} ${row[y.name]})`);
+              }
+            }
+            for (const sf of flow.fields) {
+              if (sf.kind !== "int" || (!writtenSet.has(x.name) && !writtenState.has(sf.name))) continue;
+              const sv = parseSmtInt(witnessVals.get(pre.s[sf.name]) ?? "0");
+              if (rowsPre.some((row) => parseSmtInt(witnessVals.get(row[x.name]) ?? "0") > sv)) {
+                addQ(`${v}.${x.name} <= s.${sf.name}`, (row) => `(<= ${row[x.name]} ${pre.s[sf.name]})`, (row) => `(<= ${row[x.name]} ${post.s[sf.name]})`);
+              }
             }
           }
-          for (const sf of flow.fields) {
-            if (sf.kind !== "int" || (!writtenSet.has(x.name) && !writtenState.has(sf.name))) continue;
-            const sv = parseSmtInt(beforeVals.get(pre.s[sf.name]) ?? "0");
-            if (rowsPre.some((row) => parseSmtInt(beforeVals.get(row[x.name]) ?? "0") > sv)) {
-              addQ(`${v}.${x.name} <= s.${sf.name}`, (row) => `(<= ${row[x.name]} ${pre.s[sf.name]})`, (row) => `(<= ${row[x.name]} ${post.s[sf.name]})`);
-            }
-          }
+        };
+        for (const r of flow.records) {
+          emitQuantifiedForGroup("records", r.name, r.fields, pre.records[r.name], post.records[r.name], writtenRec.get(r.name));
         }
-      };
-      for (const r of flow.records) {
-        emitQuantifiedForGroup("records", r.name, r.fields, pre.records[r.name], post.records[r.name], writtenRec.get(r.name));
-      }
-      for (const g of flow.actors) {
-        emitQuantifiedForGroup("actors", g.name, g.fields, pre.actors[g.name], post.actors[g.name], writtenActor.get(g.name));
-      }
+        for (const g of flow.actors) {
+          emitQuantifiedForGroup("actors", g.name, g.fields, pre.actors[g.name], post.actors[g.name], writtenActor.get(g.name));
+        }
 
-      // Family 1: Non-negativity / positivity bounds
-      famCount = 0;
-      for (const a of ints) {
-        const av = parseSmtInt(a.rawVal ?? "0");
-        if (av < 0 && famCount < 16) {
-          pushCand({ label: `${a.label} >= 0`, preExpr: `(>= ${a.preVar} 0)`, postExpr: `(>= ${a.postVar} 0)` });
-          famCount++;
+        // Family 1: Non-negativity / positivity bounds
+        famCount = 0;
+        for (const a of ints) {
+          const av = parseSmtInt(a.rawVal ?? "0");
+          if (av < 0 && famCount < 16) {
+            pushCand({ label: `${a.label} >= 0`, preExpr: `(>= ${a.preVar} 0)`, postExpr: `(>= ${a.postVar} 0)` });
+            famCount++;
+          }
+          if (av < 1 && famCount < 16) {
+            pushCand({ label: `${a.label} >= 1`, preExpr: `(>= ${a.preVar} 1)`, postExpr: `(>= ${a.postVar} 1)` });
+            famCount++;
+          }
         }
-        if (av < 1 && famCount < 16) {
-          pushCand({ label: `${a.label} >= 1`, preExpr: `(>= ${a.preVar} 1)`, postExpr: `(>= ${a.postVar} 1)` });
-          famCount++;
-        }
-      }
 
-      // Family 2: Pairwise integer comparisons (a <= b, a < b)
-      famCount = 0;
-      for (const a of ints) {
-        const av = parseSmtInt(a.rawVal ?? "0");
-        for (const b of ints) {
-          if (a === b || famCount >= 36) continue;
-          const bv = parseSmtInt(b.rawVal ?? "0");
-          if (av >= bv) {
-            pushCand({ label: `${a.label} <= ${b.label}`, preExpr: `(<= ${a.preVar} ${b.preVar})`, postExpr: `(<= ${a.postVar} ${b.postVar})` });
-            famCount++;
-            if (famCount < 36) {
-              pushCand({ label: `${a.label} < ${b.label}`, preExpr: `(< ${a.preVar} ${b.preVar})`, postExpr: `(< ${a.postVar} ${b.postVar})` });
-              famCount++;
-            }
-          }
-        }
-      }
-
-      // Family 3: Param comparisons (a <= p.k, a < p.k)
-      famCount = 0;
-      for (const a of ints) {
-        const av = parseSmtInt(a.rawVal ?? "0");
-        for (const p of intParams) {
-          if (famCount >= 24) break;
-          const pv = parseSmtInt(beforeVals.get(pNames[p.name]) ?? "0");
-          if (av >= pv) {
-            pushCand({ label: `${a.label} <= p.${p.name}`, preExpr: `(<= ${a.preVar} ${pNames[p.name]})`, postExpr: `(<= ${a.postVar} ${pNames[p.name]})` });
-            famCount++;
-            pushCand({ label: `${a.label} < p.${p.name}`, preExpr: `(< ${a.preVar} ${pNames[p.name]})`, postExpr: `(< ${a.postVar} ${pNames[p.name]})` });
-            famCount++;
-          }
-        }
-      }
-
-      // Family 4: Pairwise sum bounds (a + b <= p.k, a + b <= c)
-      famCount = 0;
-      const sumInts = ints.slice(0, 8);
-      for (let ii = 0; ii < sumInts.length && famCount < 24; ii++) {
-        const a = sumInts[ii];
-        const av = parseSmtInt(a.rawVal ?? "0");
-        for (let jj = ii + 1; jj < sumInts.length && famCount < 24; jj++) {
-          const b = sumInts[jj];
-          const bv = parseSmtInt(b.rawVal ?? "0");
-          for (const p of intParams) {
-            if (famCount >= 24) break;
-            const pv = parseSmtInt(beforeVals.get(pNames[p.name]) ?? "0");
-            if (av + bv > pv) {
-              pushCand({
-                label: `${a.label} + ${b.label} <= p.${p.name}`,
-                preExpr: `(<= (+ ${a.preVar} ${b.preVar}) ${pNames[p.name]})`,
-                postExpr: `(<= (+ ${a.postVar} ${b.postVar}) ${pNames[p.name]})`,
-              });
-              famCount++;
-            }
-          }
-          for (const cc of sumInts) {
-            if (cc === a || cc === b || famCount >= 32) continue;
-            const cv = parseSmtInt(cc.rawVal ?? "0");
-            if (av + bv > cv) {
-              pushCand({
-                label: `${a.label} + ${b.label} <= ${cc.label}`,
-                preExpr: `(<= (+ ${a.preVar} ${b.preVar}) ${cc.preVar})`,
-                postExpr: `(<= (+ ${a.postVar} ${b.postVar}) ${cc.postVar})`,
-              });
-              famCount++;
-            }
-            if (cv > av + bv && famCount < 32) {
-              pushCand({
-                label: `${cc.label} <= ${a.label} + ${b.label}`,
-                preExpr: `(<= ${cc.preVar} (+ ${a.preVar} ${b.preVar}))`,
-                postExpr: `(<= ${cc.postVar} (+ ${a.postVar} ${b.postVar}))`,
-              });
-              famCount++;
-            }
-          }
-        }
-      }
-
-      // Family 5: Unary booleans (!b, b), boolean implications (!b1 || b2, !b1 || !b2), and bool-implies-zero (b || x === 0, !b || x === 0)
-      famCount = 0;
-      for (const a of bools) {
-        if (a.rawVal === "true") {
-          pushCand({ label: `!${a.label}`, preExpr: `(not ${a.preVar})`, postExpr: `(not ${a.postVar})` });
-        } else if (a.rawVal === "false") {
-          pushCand({ label: a.label, preExpr: a.preVar, postExpr: a.postVar });
-        }
-        if (a.rawVal !== "true") continue;
-        // Same-owner bool pairs first so per-row invariants aren't crowded out
-        const orderedBools = [...bools.filter((b) => b.owner === a.owner), ...bools.filter((b) => b.owner !== a.owner)];
-        for (const b of orderedBools) {
-          if (a === b || famCount >= 28) continue;
-          if (b.rawVal === "false") {
-            pushCand({ label: `!${a.label} || ${b.label}`, preExpr: `(=> ${a.preVar} ${b.preVar})`, postExpr: `(=> ${a.postVar} ${b.postVar})` });
-            famCount++;
-          } else if (b.rawVal === "true" && a.label < b.label) {
-            pushCand({ label: `!${a.label} || !${b.label}`, preExpr: `(=> ${a.preVar} (not ${b.preVar}))`, postExpr: `(=> ${a.postVar} (not ${b.postVar}))` });
-            famCount++;
-          }
-        }
-      }
-      famCount = 0;
-      for (const fl of bools) {
-        for (const x of ints) {
-          if (famCount >= 16) break;
-          const xv = parseSmtInt(x.rawVal ?? "0");
-          if (xv === 0) continue;
-          if (fl.rawVal === "false") {
-            pushCand({ label: `${fl.label} || ${x.label} === 0`, preExpr: `(=> (not ${fl.preVar}) (= ${x.preVar} 0))`, postExpr: `(=> (not ${fl.postVar}) (= ${x.postVar} 0))` });
-            famCount++;
-          } else if (fl.rawVal === "true") {
-            pushCand({ label: `!${fl.label} || ${x.label} === 0`, preExpr: `(=> ${fl.preVar} (= ${x.preVar} 0))`, postExpr: `(=> ${fl.postVar} (= ${x.postVar} 0))` });
-            famCount++;
-          }
-        }
-      }
-
-      // Family 6: Bool-guarded integer comparisons (!fl || a < b, !fl || a <= b, fl || a < b)
-      famCount = 0;
-      for (const fl of bools) {
+        // Family 2: Pairwise integer comparisons (a <= b, a < b)
+        famCount = 0;
         for (const a of ints) {
           const av = parseSmtInt(a.rawVal ?? "0");
           for (const b of ints) {
-            if (a === b || famCount >= 32) continue;
-            const bv = parseSmtInt(b.rawVal ?? "0");
-            if (fl.rawVal === "true") {
-              if (av >= bv) {
-                pushCand({ label: `!${fl.label} || ${a.label} < ${b.label}`, preExpr: `(=> ${fl.preVar} (< ${a.preVar} ${b.preVar}))`, postExpr: `(=> ${fl.postVar} (< ${a.postVar} ${b.postVar}))` });
-                famCount++;
-              }
-              if (av > bv && famCount < 32) {
-                pushCand({ label: `!${fl.label} || ${a.label} <= ${b.label}`, preExpr: `(=> ${fl.preVar} (<= ${a.preVar} ${b.preVar}))`, postExpr: `(=> ${fl.postVar} (<= ${a.postVar} ${b.postVar}))` });
-                famCount++;
-              }
-            } else if (fl.rawVal === "false" && av >= bv) {
-              pushCand({ label: `${fl.label} || ${a.label} < ${b.label}`, preExpr: `(=> (not ${fl.preVar}) (< ${a.preVar} ${b.preVar}))`, postExpr: `(=> (not ${fl.postVar}) (< ${a.postVar} ${b.postVar}))` });
-              famCount++;
-            }
-          }
-        }
-      }
-
-      // Family 7: Enum & state-guarded templates (e !== val, e === initVal, !b || e !== val, b || e !== val, e !== val || a < b, e !== val || b)
-      famCount = 0;
-      for (const e of enums) {
-        const idx = parseSmtInt(e.rawVal ?? "0");
-        const sym = enc.symbolTable[idx];
-        if (sym === undefined) continue;
-        const eqPre = `(= ${e.preVar} ${smtInt(idx)})`;
-        const eqPost = `(= ${e.postVar} ${smtInt(idx)})`;
-        pushCand({ label: `${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(not ${eqPre})`, postExpr: `(not ${eqPost})` });
-        if (e.initEnumVal !== undefined && e.initEnumVal !== sym) {
-          const initIdx = enc.symbolTable.indexOf(e.initEnumVal);
-          if (initIdx >= 0) {
-            pushCand({
-              label: `${e.label} === ${JSON.stringify(e.initEnumVal)}`,
-              preExpr: `(= ${e.preVar} ${smtInt(initIdx)})`,
-              postExpr: `(= ${e.postVar} ${smtInt(initIdx)})`,
-            });
-          }
-        }
-        const orderedBoolsForEnum = [...bools.filter((fl) => fl.owner === e.owner), ...bools.filter((fl) => fl.owner !== e.owner)];
-        for (const fl of orderedBoolsForEnum) {
-          if (famCount >= 40) break;
-          if (fl.rawVal === "true") {
-            pushCand({ label: `!${fl.label} || ${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(=> ${fl.preVar} (not ${eqPre}))`, postExpr: `(=> ${fl.postVar} (not ${eqPost}))` });
-            famCount++;
-          } else if (fl.rawVal === "false") {
-            pushCand({ label: `${e.label} !== ${JSON.stringify(sym)} || ${fl.label}`, preExpr: `(=> ${eqPre} ${fl.preVar})`, postExpr: `(=> ${eqPost} ${fl.postVar})` });
-            famCount++;
-            if (famCount < 40) {
-              pushCand({ label: `${fl.label} || ${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(=> (not ${fl.preVar}) (not ${eqPre}))`, postExpr: `(=> (not ${fl.postVar}) (not ${eqPost}))` });
-              famCount++;
-            }
-          }
-        }
-        for (const a of ints) {
-          const av = parseSmtInt(a.rawVal ?? "0");
-          for (const b of ints) {
-            if (a === b || famCount >= 48) continue;
+            if (a === b || famCount >= 36) continue;
             const bv = parseSmtInt(b.rawVal ?? "0");
             if (av >= bv) {
-              pushCand({
-                label: `${e.label} !== ${JSON.stringify(sym)} || ${a.label} < ${b.label}`,
-                preExpr: `(=> ${eqPre} (< ${a.preVar} ${b.preVar}))`,
-                postExpr: `(=> ${eqPost} (< ${a.postVar} ${b.postVar}))`,
-              });
+              pushCand({ label: `${a.label} <= ${b.label}`, preExpr: `(<= ${a.preVar} ${b.preVar})`, postExpr: `(<= ${a.postVar} ${b.postVar})` });
               famCount++;
-              if (av > bv && famCount < 48) {
+              if (famCount < 36) {
+                pushCand({ label: `${a.label} < ${b.label}`, preExpr: `(< ${a.preVar} ${b.preVar})`, postExpr: `(< ${a.postVar} ${b.postVar})` });
+                famCount++;
+              }
+            }
+          }
+        }
+
+        // Family 3: Param comparisons (a <= p.k, a < p.k)
+        famCount = 0;
+        for (const a of ints) {
+          const av = parseSmtInt(a.rawVal ?? "0");
+          for (const p of intParams) {
+            if (famCount >= 24) break;
+            const pv = parseSmtInt(witnessVals.get(pNames[p.name]) ?? "0");
+            if (av >= pv) {
+              pushCand({ label: `${a.label} <= p.${p.name}`, preExpr: `(<= ${a.preVar} ${pNames[p.name]})`, postExpr: `(<= ${a.postVar} ${pNames[p.name]})` });
+              famCount++;
+              pushCand({ label: `${a.label} < p.${p.name}`, preExpr: `(< ${a.preVar} ${pNames[p.name]})`, postExpr: `(< ${a.postVar} ${pNames[p.name]})` });
+              famCount++;
+            }
+          }
+        }
+
+        // Family 4: Pairwise sum bounds (a + b <= p.k, a + b <= c)
+        famCount = 0;
+        const sumInts = ints.slice(0, 8);
+        for (let ii = 0; ii < sumInts.length && famCount < 24; ii++) {
+          const a = sumInts[ii];
+          const av = parseSmtInt(a.rawVal ?? "0");
+          for (let jj = ii + 1; jj < sumInts.length && famCount < 24; jj++) {
+            const b = sumInts[jj];
+            const bv = parseSmtInt(b.rawVal ?? "0");
+            for (const p of intParams) {
+              if (famCount >= 24) break;
+              const pv = parseSmtInt(witnessVals.get(pNames[p.name]) ?? "0");
+              if (av + bv > pv) {
                 pushCand({
-                  label: `${e.label} !== ${JSON.stringify(sym)} || ${a.label} <= ${b.label}`,
-                  preExpr: `(=> ${eqPre} (<= ${a.preVar} ${b.preVar}))`,
-                  postExpr: `(=> ${eqPost} (<= ${a.postVar} ${b.postVar}))`,
+                  label: `${a.label} + ${b.label} <= p.${p.name}`,
+                  preExpr: `(<= (+ ${a.preVar} ${b.preVar}) ${pNames[p.name]})`,
+                  postExpr: `(<= (+ ${a.postVar} ${b.postVar}) ${pNames[p.name]})`,
+                });
+                famCount++;
+              }
+            }
+            for (const cc of sumInts) {
+              if (cc === a || cc === b || famCount >= 32) continue;
+              const cv = parseSmtInt(cc.rawVal ?? "0");
+              if (av + bv > cv) {
+                pushCand({
+                  label: `${a.label} + ${b.label} <= ${cc.label}`,
+                  preExpr: `(<= (+ ${a.preVar} ${b.preVar}) ${cc.preVar})`,
+                  postExpr: `(<= (+ ${a.postVar} ${b.postVar}) ${cc.postVar})`,
+                });
+                famCount++;
+              }
+              if (cv > av + bv && famCount < 32) {
+                pushCand({
+                  label: `${cc.label} <= ${a.label} + ${b.label}`,
+                  preExpr: `(<= ${cc.preVar} (+ ${a.preVar} ${b.preVar}))`,
+                  postExpr: `(<= ${cc.postVar} (+ ${a.postVar} ${b.postVar}))`,
                 });
                 famCount++;
               }
             }
           }
         }
-        for (const e2 of enums) {
-          if (e2 === e || famCount >= 56) continue;
-          const idx2 = parseSmtInt(e2.rawVal ?? "0");
-          if (idx === idx2) continue;
-          for (const fl of bools) {
-            if (fl.rawVal !== "true" || famCount >= 56) continue;
-            pushCand({
-              label: `!${fl.label} || ${e.label} === ${e2.label}`,
-              preExpr: `(=> ${fl.preVar} (= ${e.preVar} ${e2.preVar}))`,
-              postExpr: `(=> ${fl.postVar} (= ${e.postVar} ${e2.postVar}))`,
-            });
-            famCount++;
+
+        // Family 5: Unary booleans (!b, b), boolean implications (!b1 || b2, !b1 || !b2), and bool-implies-zero (b || x === 0, !b || x === 0)
+        famCount = 0;
+        for (const a of bools) {
+          if (a.rawVal === "true") {
+            pushCand({ label: `!${a.label}`, preExpr: `(not ${a.preVar})`, postExpr: `(not ${a.postVar})` });
+          } else if (a.rawVal === "false") {
+            pushCand({ label: a.label, preExpr: a.preVar, postExpr: a.postVar });
+          }
+          if (a.rawVal !== "true") continue;
+          const orderedBools = [...bools.filter((b) => b.owner === a.owner), ...bools.filter((b) => b.owner !== a.owner)];
+          for (const b of orderedBools) {
+            if (a === b || famCount >= 28) continue;
+            if (b.rawVal === "false") {
+              pushCand({ label: `!${a.label} || ${b.label}`, preExpr: `(=> ${a.preVar} ${b.preVar})`, postExpr: `(=> ${a.postVar} ${b.postVar})` });
+              famCount++;
+            } else if (b.rawVal === "true" && a.label < b.label) {
+              pushCand({ label: `!${a.label} || !${b.label}`, preExpr: `(=> ${a.preVar} (not ${b.preVar}))`, postExpr: `(=> ${a.postVar} (not ${b.postVar}))` });
+              famCount++;
+            }
+          }
+        }
+        famCount = 0;
+        for (const fl of bools) {
+          for (const x of ints) {
+            if (famCount >= 16) break;
+            const xv = parseSmtInt(x.rawVal ?? "0");
+            if (xv === 0) continue;
+            if (fl.rawVal === "false") {
+              pushCand({ label: `${fl.label} || ${x.label} === 0`, preExpr: `(=> (not ${fl.preVar}) (= ${x.preVar} 0))`, postExpr: `(=> (not ${fl.postVar}) (= ${x.postVar} 0))` });
+              famCount++;
+            } else if (fl.rawVal === "true") {
+              pushCand({ label: `!${fl.label} || ${x.label} === 0`, preExpr: `(=> ${fl.preVar} (= ${x.preVar} 0))`, postExpr: `(=> ${fl.postVar} (= ${x.postVar} 0))` });
+              famCount++;
+            }
+          }
+        }
+
+        // Family 6: Bool-guarded integer comparisons (!fl || a < b, !fl || a <= b, fl || a < b)
+        famCount = 0;
+        for (const fl of bools) {
+          for (const a of ints) {
+            const av = parseSmtInt(a.rawVal ?? "0");
+            for (const b of ints) {
+              if (a === b || famCount >= 32) continue;
+              const bv = parseSmtInt(b.rawVal ?? "0");
+              if (fl.rawVal === "true") {
+                if (av >= bv) {
+                  pushCand({ label: `!${fl.label} || ${a.label} < ${b.label}`, preExpr: `(=> ${fl.preVar} (< ${a.preVar} ${b.preVar}))`, postExpr: `(=> ${fl.postVar} (< ${a.postVar} ${b.postVar}))` });
+                  famCount++;
+                }
+                if (av > bv && famCount < 32) {
+                  pushCand({ label: `!${fl.label} || ${a.label} <= ${b.label}`, preExpr: `(=> ${fl.preVar} (<= ${a.preVar} ${b.preVar}))`, postExpr: `(=> ${fl.postVar} (<= ${a.postVar} ${b.postVar}))` });
+                  famCount++;
+                }
+              } else if (fl.rawVal === "false" && av >= bv) {
+                pushCand({ label: `${fl.label} || ${a.label} < ${b.label}`, preExpr: `(=> (not ${fl.preVar}) (< ${a.preVar} ${b.preVar}))`, postExpr: `(=> (not ${fl.postVar}) (< ${a.postVar} ${b.postVar}))` });
+                famCount++;
+              }
+            }
+          }
+        }
+
+        // Family 7: Enum & state-guarded templates (e !== val, e === initVal, !b || e !== val, b || e !== val, e !== val || a < b, e !== val || b)
+        famCount = 0;
+        for (const e of enums) {
+          const idx = parseSmtInt(e.rawVal ?? "0");
+          const sym = enc.symbolTable[idx];
+          if (sym === undefined) continue;
+          const eqPre = `(= ${e.preVar} ${smtInt(idx)})`;
+          const eqPost = `(= ${e.postVar} ${smtInt(idx)})`;
+          pushCand({ label: `${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(not ${eqPre})`, postExpr: `(not ${eqPost})` });
+          if (e.initEnumVal !== undefined && e.initEnumVal !== sym) {
+            const initIdx = enc.symbolTable.indexOf(e.initEnumVal);
+            if (initIdx >= 0) {
+              pushCand({
+                label: `${e.label} === ${JSON.stringify(e.initEnumVal)}`,
+                preExpr: `(= ${e.preVar} ${smtInt(initIdx)})`,
+                postExpr: `(= ${e.postVar} ${smtInt(initIdx)})`,
+              });
+            }
+          }
+          const orderedBoolsForEnum = [...bools.filter((fl) => fl.owner === e.owner), ...bools.filter((fl) => fl.owner !== e.owner)];
+          for (const fl of orderedBoolsForEnum) {
+            if (famCount >= 40) break;
+            if (fl.rawVal === "true") {
+              pushCand({ label: `!${fl.label} || ${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(=> ${fl.preVar} (not ${eqPre}))`, postExpr: `(=> ${fl.postVar} (not ${eqPost}))` });
+              famCount++;
+            } else if (fl.rawVal === "false") {
+              pushCand({ label: `${e.label} !== ${JSON.stringify(sym)} || ${fl.label}`, preExpr: `(=> ${eqPre} ${fl.preVar})`, postExpr: `(=> ${eqPost} ${fl.postVar})` });
+              famCount++;
+              if (famCount < 40) {
+                pushCand({ label: `${fl.label} || ${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(=> (not ${fl.preVar}) (not ${eqPre}))`, postExpr: `(=> (not ${fl.postVar}) (not ${eqPost}))` });
+                famCount++;
+              }
+            }
+          }
+          for (const a of ints) {
+            const av = parseSmtInt(a.rawVal ?? "0");
+            for (const b of ints) {
+              if (a === b || famCount >= 48) continue;
+              const bv = parseSmtInt(b.rawVal ?? "0");
+              if (av >= bv) {
+                pushCand({
+                  label: `${e.label} !== ${JSON.stringify(sym)} || ${a.label} < ${b.label}`,
+                  preExpr: `(=> ${eqPre} (< ${a.preVar} ${b.preVar}))`,
+                  postExpr: `(=> ${eqPost} (< ${a.postVar} ${b.postVar}))`,
+                });
+                famCount++;
+                if (av > bv && famCount < 48) {
+                  pushCand({
+                    label: `${e.label} !== ${JSON.stringify(sym)} || ${a.label} <= ${b.label}`,
+                    preExpr: `(=> ${eqPre} (<= ${a.preVar} ${b.preVar}))`,
+                    postExpr: `(=> ${eqPost} (<= ${a.postVar} ${b.postVar}))`,
+                  });
+                  famCount++;
+                }
+              }
+            }
+          }
+          for (const e2 of enums) {
+            if (e2 === e || famCount >= 56) continue;
+            const idx2 = parseSmtInt(e2.rawVal ?? "0");
+            if (idx === idx2) continue;
+            for (const fl of bools) {
+              if (fl.rawVal !== "true" || famCount >= 56) continue;
+              pushCand({
+                label: `!${fl.label} || ${e.label} === ${e2.label}`,
+                preExpr: `(=> ${fl.preVar} (= ${e.preVar} ${e2.preVar}))`,
+                postExpr: `(=> ${fl.postVar} (= ${e.postVar} ${e2.postVar}))`,
+              });
+              famCount++;
+            }
           }
         }
       }
-      if (cands.length === 0) return { proven: false, lemmas: [], activePreExprs: [], suggestions: [] };
+
+      if (cands.length === 0) {
+        return {
+          proven: false, provenUserInvIdxs: [], lemmasByInv: new Map(), activePreExprs: [], suggestions: [],
+          stats: { candidatesTried: 0, surviving: 0, rounds: 0 },
+        };
+      }
 
       const synthStart = performance.now();
       // Step 1: filter to candidates that hold at init
@@ -989,66 +1317,102 @@ async function verifySingleFlow(
         cands.map((c) => ({ assertions: [...initAsserts, `(not ${c.preExpr})`] })),
       );
       let active = cands.filter((_, idx) => baseChecks[idx].status === "unsat");
-      if (active.length === 0) return { proven: false, lemmas: [], activePreExprs: [], suggestions: [] };
+      if (active.length === 0) {
+        return {
+          proven: false, provenUserInvIdxs: [], lemmasByInv: new Map(), activePreExprs: [], suggestions: [],
+          stats: { candidatesTried: cands.length, surviving: 0, rounds: 0 },
+        };
+      }
 
-      // Step 2: Houdini fixed-point 1-induction over (knownProven ∪ active), time-bounded to avoid perf cliffs
+      // Step 2: Mutual-induction Houdini fixed-point over (knownProven ∪ activeUserInvs ∪ active)
+      // Including base-passing unproven user invariants allows mutually inductive (inv, helper) pairs to converge together.
       const provenPreExprs = allKnownPreExprs();
+      let activeUserInvs = unprovenIdxs.map((idx) => ({
+        idx,
+        inv: flow.invariants[idx],
+        preExpr: enc.invariantExpr(flow.invariants[idx], pre, pNames),
+        postExpr: enc.invariantExpr(flow.invariants[idx], post, pNames),
+      }));
       let houdiniConverged = false;
-      const maxRounds = Math.min(active.length + 1, 8);
-      for (let round = 0; round < maxRounds && active.length > 0; round++) {
+      let rounds = 0;
+      const maxRounds = Math.min(active.length + activeUserInvs.length + 1, 10);
+      for (let round = 0; round < maxRounds && (active.length > 0 || activeUserInvs.length > 0); round++) {
         if (performance.now() - synthStart > 2500) break;
-        const hypPre = smtAnd([...provenPreExprs, ...active.map((c) => c.preExpr)]);
-        const stepChecks = await backend.runBatch(
-          sharedPreamble,
-          active.map((c) => ({
+        rounds++;
+        const hypPre = smtAnd([
+          ...provenPreExprs,
+          ...activeUserInvs.map((u) => u.preExpr),
+          ...active.map((c) => c.preExpr),
+        ]);
+        const stepQueries: BatchQuery[] = [
+          ...activeUserInvs.map((u) => ({
+            decls: allArgDecls,
+            assertions: [hypPre, smtOr(actionTransExprs), `(not ${u.postExpr})`],
+          })),
+          ...active.map((c) => ({
             decls: allArgDecls,
             assertions: [hypPre, smtOr(actionTransExprs), `(not ${c.postExpr})`],
           })),
-        );
-        const next = active.filter((_, idx) => stepChecks[idx].status === "unsat");
-        if (next.length === active.length) {
+        ];
+        const stepChecks = await backend.runBatch(sharedPreamble, stepQueries);
+        const uLen = activeUserInvs.length;
+        const nextUserInvs = activeUserInvs.filter((_, idx) => stepChecks[idx].status === "unsat");
+        const nextActive = active.filter((_, idx) => stepChecks[uLen + idx].status === "unsat");
+        if (nextUserInvs.length === activeUserInvs.length && nextActive.length === active.length) {
           houdiniConverged = true;
           break;
         }
-        active = next;
+        activeUserInvs = nextUserInvs;
+        active = nextActive;
       }
 
-      if (!houdiniConverged || active.length === 0) {
+      if (!houdiniConverged || (active.length === 0 && activeUserInvs.length === 0)) {
         // Soundness: never suggest unverified base-only candidates that might be false in reachable states.
-        return { proven: false, lemmas: [], activePreExprs: [], suggestions: [] };
+        return {
+          proven: false, provenUserInvIdxs: [], lemmasByInv: new Map(), activePreExprs: [], suggestions: [],
+          stats: { candidatesTried: cands.length, surviving: 0, rounds },
+        };
       }
 
-      // Step 3: check if (knownProven ∪ active ∪ inv) now proves inv inductively!
-      const invPre = enc.invariantExpr(inv, pre, pNames);
-      const invPost = enc.invariantExpr(inv, post, pNames);
-      const [checkTarget] = await backend.runBatch(sharedPreamble, [{
-        decls: allArgDecls,
-        assertions: [smtAnd([...provenPreExprs, ...active.map((c) => c.preExpr), invPre]), smtOr(actionTransExprs), `(not ${invPost})`],
-      }]);
-      if (checkTarget.status === "unsat") {
-        // Greedily minimize across ALL synthesized lemmas (prior CEGAR rounds + current active),
-        // dropping longest/most-complex clauses first so simpler 2-literal lemmas beat 3-literal ones.
-        const baseInvPreExprs = knownProvenInvs.map((pi) => enc.invariantExpr(pi, pre, pNames));
+      // Every surviving member of (activeUserInvs ∪ active) is now soundly proven for all reachable states!
+      const provenUserInvIdxs = activeUserInvs.map((u) => u.idx);
+      const lemmasByInv = new Map<number, string[]>();
+      if (provenUserInvIdxs.length > 0) {
+        const baseInvPreExprs = [
+          ...knownProvenInvs.map((pi) => enc.invariantExpr(pi, pre, pNames)),
+          ...activeUserInvs.map((u) => u.preExpr),
+        ];
         const poolMap = new Map<string, { label: string; preExpr: string }>();
         for (const pe of synthPreExprs) {
           const lbl = synthLabelMap.get(pe);
           if (lbl) poolMap.set(pe, { label: lbl, preExpr: pe });
         }
         for (const c of active) poolMap.set(c.preExpr, { label: c.label, preExpr: c.preExpr });
-        const minimal = Array.from(poolMap.values()).sort((a, b) => a.label.length - b.label.length);
-        for (let k = minimal.length - 1; k >= 0; k--) {
-          const without = minimal.filter((_, j) => j !== k);
-          const [r] = await backend.runBatch(sharedPreamble, [{
-            decls: allArgDecls,
-            assertions: [smtAnd([...baseInvPreExprs, ...without.map((c) => c.preExpr), invPre]), smtOr(actionTransExprs), `(not ${invPost})`],
-          }]);
-          if (r.status === "unsat") minimal.splice(k, 1);
+        const sortedPool = Array.from(poolMap.values()).sort((a, b) => a.label.length - b.label.length);
+        for (const u of activeUserInvs) {
+          const minimal = [...sortedPool];
+          for (let k = minimal.length - 1; k >= 0; k--) {
+            const without = minimal.filter((_, j) => j !== k);
+            const [r] = await backend.runBatch(sharedPreamble, [{
+              decls: allArgDecls,
+              assertions: [smtAnd([...baseInvPreExprs, ...without.map((c) => c.preExpr)]), smtOr(actionTransExprs), `(not ${u.postExpr})`],
+            }]);
+            if (r.status === "unsat") minimal.splice(k, 1);
+          }
+          lemmasByInv.set(u.idx, minimal.map((c) => c.label));
         }
+      }
+
+      const invIdxInFlow = flow.invariants.indexOf(inv);
+      const targetProven = provenUserInvIdxs.includes(invIdxInFlow);
+      if (targetProven) {
         return {
           proven: true,
-          lemmas: minimal.map((c) => c.label),
+          provenUserInvIdxs,
+          lemmasByInv,
           activePreExprs: active.map((c) => ({ label: c.label, preExpr: c.preExpr })),
           suggestions: [],
+          stats: { candidatesTried: cands.length, surviving: active.length, rounds },
         };
       }
 
@@ -1059,9 +1423,11 @@ async function verifySingleFlow(
         .map((c) => c.label);
       return {
         proven: false,
-        lemmas: [],
+        provenUserInvIdxs,
+        lemmasByInv,
         activePreExprs: active.map((c) => ({ label: c.label, preExpr: c.preExpr })),
         suggestions: novelSuggestions,
+        stats: { candidatesTried: cands.length, surviving: active.length, rounds },
       };
     };
 
@@ -1099,13 +1465,16 @@ async function verifySingleFlow(
     // Outer fixpoint over unresolved invariants: newly proven k-induction / Houdini invariants
     // and converged auto-lemmas are shared with sibling invariants regardless of declaration order.
     const latestSug = new Map<number, string[]>();
+    const latestStats = new Map<number, { candidatesTried: number; surviving: number; rounds: number }>();
     const elapsedByIdx = new Map<number, number>();
     let pending = [...unresolved];
-    const maxOuter = Math.max(3, unresolved.length + 2);
+    let triedFullGrammar = false;
+    const maxOuter = Math.max(3, unresolved.length + 3);
     for (let outer = 0; outer < maxOuter && pending.length > 0; outer++) {
       let madeProgress = false;
       const nextPending: number[] = [];
       for (const i of pending) {
+        if (resultByIdx.has(i)) continue;
         const inv = flow.invariants[i];
         const t0 = performance.now();
 
@@ -1173,7 +1542,8 @@ async function verifySingleFlow(
         }
 
         const f = indFail.get(i);
-        const synth = await tryHoudiniSynthesis(inv, f?.vals);
+        const activePendingIdxs = pending.filter((idx) => !resultByIdx.has(idx));
+        const synth = await tryHoudiniSynthesis(inv, f?.vals, activePendingIdxs, "witness");
         let addedSynthLemma = false;
         for (const item of synth.activePreExprs) {
           if (!synthPreSet.has(item.preExpr)) {
@@ -1183,21 +1553,66 @@ async function verifySingleFlow(
             addedSynthLemma = true;
           }
         }
-        if (synth.proven) {
-          knownProvenInvs.push(inv);
-          resultByIdx.set(i, {
-            name: inv.name, source: inv.source, status: "proven", proofMethod: "houdini-synthesis",
-            autoLemmas: synth.lemmas, durationMs: Math.round(performance.now() - t0),
-          });
-          madeProgress = true;
-        } else {
-          elapsedByIdx.set(i, (elapsedByIdx.get(i) ?? 0) + Math.round(performance.now() - t0));
+        const synthMs = Math.round(performance.now() - t0);
+        for (const uIdx of synth.provenUserInvIdxs) {
+          if (!resultByIdx.has(uIdx)) {
+            const uInv = flow.invariants[uIdx];
+            knownProvenInvs.push(uInv);
+            const uLemmas = synth.lemmasByInv.get(uIdx) ?? [];
+            resultByIdx.set(uIdx, {
+              name: uInv.name, source: uInv.source, status: "proven", proofMethod: "houdini-synthesis",
+              ...(uLemmas.length > 0 ? { autoLemmas: uLemmas } : {}),
+              durationMs: synthMs,
+            });
+            madeProgress = true;
+          }
+        }
+        if (!resultByIdx.has(i)) {
+          elapsedByIdx.set(i, (elapsedByIdx.get(i) ?? 0) + synthMs);
           if (addedSynthLemma) madeProgress = true;
           if (synth.suggestions.length > 0) latestSug.set(i, synth.suggestions);
+          latestStats.set(i, synth.stats);
           nextPending.push(i);
         }
       }
-      pending = nextPending;
+      pending = nextPending.filter((idx) => !resultByIdx.has(idx));
+      // If witness-directed CEGAR stalled with unresolved invariants, run ONE compact full-grammar mutual-induction Houdini pass.
+      if (!madeProgress && pending.length > 0 && !triedFullGrammar) {
+        triedFullGrammar = true;
+        const tFull = performance.now();
+        const leadIdx = pending[0];
+        const synth = await tryHoudiniSynthesis(flow.invariants[leadIdx], indFail.get(leadIdx)?.vals, pending, "full");
+        const fullMs = Math.round(performance.now() - tFull);
+        let addedSynth = false;
+        for (const item of synth.activePreExprs) {
+          if (!synthPreSet.has(item.preExpr)) {
+            synthPreSet.add(item.preExpr);
+            synthPreExprs.push(item.preExpr);
+            synthLabelMap.set(item.preExpr, item.label);
+            addedSynth = true;
+          }
+        }
+        for (const uIdx of synth.provenUserInvIdxs) {
+          if (!resultByIdx.has(uIdx)) {
+            const uInv = flow.invariants[uIdx];
+            knownProvenInvs.push(uInv);
+            const uLemmas = synth.lemmasByInv.get(uIdx) ?? [];
+            resultByIdx.set(uIdx, {
+              name: uInv.name, source: uInv.source, status: "proven", proofMethod: "houdini-synthesis",
+              ...(uLemmas.length > 0 ? { autoLemmas: uLemmas } : {}),
+              durationMs: fullMs,
+            });
+            madeProgress = true;
+          }
+        }
+        pending = pending.filter((idx) => !resultByIdx.has(idx));
+        for (const idx of pending) {
+          elapsedByIdx.set(idx, (elapsedByIdx.get(idx) ?? 0) + fullMs);
+          if (synth.suggestions.length > 0) latestSug.set(idx, synth.suggestions);
+          latestStats.set(idx, synth.stats);
+        }
+        if (addedSynth) madeProgress = true;
+      }
       if (!madeProgress) break;
     }
 
@@ -1206,10 +1621,12 @@ async function verifySingleFlow(
       const f = indFail.get(i);
       const inst = f ? enc.actionInstances[f.aIdx] : undefined;
       const suggestions = latestSug.get(i) ?? [];
+      const hStats = latestStats.get(i);
       const sugTxt = suggestions.length > 0 ? ` Candidate helper(s): ${suggestions.join(", ")}.` : "";
       resultByIdx.set(i, {
         name: inv.name, source: inv.source, status: "not_inductive", durationMs: elapsedByIdx.get(i) ?? 0,
         ...(suggestions.length > 0 ? { suggestedLemmas: suggestions } : {}),
+        ...(hStats && hStats.candidatesTried > 0 ? { houdiniStats: hStats } : {}),
         ...(f && inst
           ? {
               inductiveWitness: {
@@ -1228,6 +1645,31 @@ async function verifySingleFlow(
     }
 
     results = flow.invariants.map((_, i) => resultByIdx.get(i)!);
+  }
+
+  // Flag invariants made vacuously true solely by --assume (e.g. `!p.withHelper || ...` with `--assume withHelper=false`).
+  if (assume && Object.keys(assume).length > 0) {
+    const provenIdxs = results.map((r, i) => (r.status === "proven" ? i : -1)).filter((i) => i >= 0);
+    if (provenIdxs.length > 0) {
+      const baseDomainPreamble = [
+        ...enc.paramDecls(pNames),
+        ...enc.snapshotDecls(pre),
+        ...[...enc.paramAssertions(pNames), ...enc.domainAssertions(pre)].map((a) => `(assert ${a})`),
+      ];
+      const withAssumeQueries = provenIdxs.map((idx) => ({
+        assertions: [...assumeAsserts, `(not ${enc.invariantExpr(flow.invariants[idx], pre, pNames)})`],
+      }));
+      const withoutAssumeQueries = provenIdxs.map((idx) => ({
+        assertions: [`(not ${enc.invariantExpr(flow.invariants[idx], pre, pNames)})`],
+      }));
+      const vacRes = await backend.runBatch(baseDomainPreamble, [...withAssumeQueries, ...withoutAssumeQueries]);
+      const half = provenIdxs.length;
+      provenIdxs.forEach((invIdx, j) => {
+        if (vacRes[j].status === "unsat" && vacRes[half + j].status === "sat") {
+          results[invIdx].vacuousByAssume = true;
+        }
+      });
+    }
   }
 
   // Two-tier anti-vacuity reachability: ~0.08ms BFS first, Z3 stutter fallback only for unreached

@@ -696,4 +696,135 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       `expected quantified int-eq auto-lemma, got ${JSON.stringify(rep.results[0].autoLemmas)}`,
     );
   });
+
+  test("v0.5.7: mutual-induction Houdini, mined helper predicates, full-grammar fallback, and vacuousByAssume", async () => {
+    // 1. Mutual-induction quantified Houdini: removedStaysOut <-> !removed || !knowsCode
+    const mutualSrc = `
+      import { defineFlow } from "invar-ts";
+      export const MutualRejoinFlow = defineFlow({
+        name: "MutualRejoinFlow",
+        states: ["active"] as const,
+        records: {
+          users: {
+            count: 3,
+            initial: () => ({ member: false, knowsCode: false, removed: false }),
+          },
+        },
+        initial: () => ({ status: "active" as const }),
+        invariants: {
+          removedStaysOut: ({ records }) => records.users.every((u) => !u.removed || !u.member),
+        },
+        transitions: (t) => ({
+          invite: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "users" } },
+            guard: ({ records, args }) => !records.users[args.id].member,
+            apply: ({ s }) => ({ ...s }),
+            applyRecords: { users: { at: ({ args }) => args.id, update: ({ record }) => ({ ...record, knowsCode: true, removed: false }) } },
+          }),
+          readCode: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "users" } },
+            guard: ({ records, args }) => records.users[args.id].member,
+            apply: ({ s }) => ({ ...s }),
+            applyRecords: { users: { at: ({ args }) => args.id, update: ({ record }) => ({ ...record, knowsCode: true }) } },
+          }),
+          join: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "users" } },
+            guard: ({ records, args }) => !records.users[args.id].member && records.users[args.id].knowsCode,
+            apply: ({ s }) => ({ ...s }),
+            applyRecords: { users: { at: ({ args }) => args.id, update: ({ record }) => ({ ...record, member: true }) } },
+          }),
+          removeAndRotate: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "users" } },
+            guard: ({ records, args }) => records.users[args.id].member,
+            apply: ({ s }) => ({ ...s }),
+            applyRecords: {
+              users: {
+                all: true,
+                update: ({ record, index, args }) => ({
+                  ...record,
+                  member: index === args.id ? false : record.member,
+                  removed: index === args.id ? true : record.removed,
+                  knowsCode: false,
+                }),
+              },
+            },
+          }),
+        }),
+      });
+    `;
+    const [mutRep] = await verifyFlowSource(mutualSrc, "mutual-rejoin.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(mutRep.results[0].status, "proven");
+    assert.equal(mutRep.results[0].proofMethod, "houdini-synthesis");
+    assert.ok(
+      mutRep.results[0].autoLemmas?.some((l) => l.includes("records.users.every(") && l.includes("knowsCode")),
+      `expected quantified mutual auto-lemma, got ${JSON.stringify(mutRep.results[0].autoLemmas)}`,
+    );
+
+    // 2. Mined helper predicate + vacuousByAssume
+    const minedSrc = `
+      import { defineFlow } from "invar-ts";
+      type Role = "none" | "member" | "owner";
+      const canInvite = (creator: Role, teamAdmin: boolean, target: Role): boolean =>
+        creator === "owner" || (creator === "member" && teamAdmin && target === "member");
+      export const MinedHelperFlow = defineFlow({
+        name: "MinedHelperFlow",
+        states: ["active"] as const,
+        params: { withExtra: { type: "bool" } },
+        initial: () => ({
+          status: "active" as const,
+          creator: "owner" as Role,
+          teamAdmin: true,
+          invState: "absent" as "absent" | "live" | "expired",
+          invRole: "member" as Role,
+          badGrant: false,
+        }),
+        invariants: {
+          noBadGrant: ({ s }) => !s.badGrant,
+          gatedHelper: ({ s, p }) => !p.withExtra || s.invState !== "live" || canInvite(s.creator, s.teamAdmin, s.invRole),
+        },
+        transitions: (t) => ({
+          create: t.on({
+            from: ["active"],
+            args: { role: ["member", "owner"] as const },
+            guard: ({ s, args }) => s.invState === "absent" && canInvite(s.creator, s.teamAdmin, args.role),
+            apply: ({ s, args }) => ({ ...s, invState: "live" as "absent" | "live" | "expired", invRole: args.role as Role }),
+          }),
+          demote: t.on({
+            from: ["active"],
+            guard: ({ s }) => s.creator === "owner",
+            apply: ({ s }) => ({
+              ...s,
+              creator: "member" as Role,
+              invState: s.invState === "live" && !canInvite("member", s.teamAdmin, s.invRole) ? ("expired" as "absent" | "live" | "expired") : s.invState,
+            }),
+          }),
+          accept: t.on({
+            from: ["active"],
+            guard: ({ s }) => s.invState === "live",
+            apply: ({ s }) => ({
+              ...s,
+              invState: "absent" as "absent" | "live" | "expired",
+              badGrant: s.badGrant || !canInvite(s.creator, s.teamAdmin, s.invRole),
+            }),
+          }),
+        }),
+      });
+    `;
+    const [minedRep] = await verifyFlowSource(minedSrc, "mined-helper.flow.ts", {
+      replay: false, kInduction: 1, assume: { withExtra: false },
+    });
+    assert.equal(minedRep.results[0].status, "proven");
+    assert.equal(minedRep.results[0].proofMethod, "houdini-synthesis");
+    assert.equal(minedRep.results[0].vacuousByAssume, undefined);
+    assert.ok(
+      minedRep.results[0].autoLemmas?.some((l) => l.includes("canInvite(")),
+      `expected mined helper auto-lemma, got ${JSON.stringify(minedRep.results[0].autoLemmas)}`,
+    );
+    assert.equal(minedRep.results[1].status, "proven");
+    assert.equal(minedRep.results[1].vacuousByAssume, true);
+  });
 });

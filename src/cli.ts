@@ -63,7 +63,7 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
   const relRaw = path.relative(process.cwd(), r.filePath);
   const rel = relRaw.startsWith("..") ? path.basename(r.filePath) : relRaw;
   const meta = [
-    `${r.stateCount} states`, `${r.transitionCount} transitions`,
+    `${r.stateCount} ${r.stateCount === 1 ? "state" : "states"}`, `${r.transitionCount} ${r.transitionCount === 1 ? "transition" : "transitions"}`,
     ...(r.paramCount ? [`${r.paramCount} symbolic params`] : []),
     ...(r.derivedCount ? [`${r.derivedCount} derived`] : []),
     ...(r.actorSummary.length ? [`actors: ${r.actorSummary.join(", ")}`] : []),
@@ -74,12 +74,16 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
 
   for (const res of r.results) {
     if (res.status === "proven") {
-      const kTag = res.proofMethod === "k-induction"
-        ? ` · ${res.kInductionDepth}-induction`
-        : res.proofMethod === "houdini-synthesis" && res.autoLemmas?.length
-          ? ` · auto-lemma: ${res.autoLemmas.join(", ")}`
-          : "";
-      console.log(`  ${c.g}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.d}(∀ params/inputs, ∞ steps${kTag} · ${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
+      if (res.vacuousByAssume) {
+        console.log(`  ${c.y}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.y}(vacuous under --assume · ${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
+      } else {
+        const kTag = res.proofMethod === "k-induction"
+          ? ` · ${res.kInductionDepth}-induction`
+          : res.proofMethod === "houdini-synthesis" && res.autoLemmas?.length
+            ? ` · auto-lemma: ${res.autoLemmas.join(", ")}`
+            : "";
+        console.log(`  ${c.g}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.d}(∀ params/inputs, ∞ steps${kTag} · ${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
+      }
     } else if (res.status === "violated") {
       console.log(`  ${c.red}✗ VIOLATED${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
       if (res.trace) {
@@ -109,6 +113,9 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
       if (res.suggestedLemmas?.length) {
         console.log(`    ${c.cy}suggested helper(s):${c.r} ${res.suggestedLemmas.join(", ")}`);
       }
+      if (res.houdiniStats) {
+        console.log(`    ${c.d}synthesis: tried ${res.houdiniStats.candidatesTried} candidate(s), ${res.houdiniStats.surviving} inductive (${res.houdiniStats.rounds} round(s)), still not sufficient${c.r}`);
+      }
     }
   }
 
@@ -127,8 +134,10 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
   if (r.smtFiles?.length) console.log(`  ${c.cy}⎙ SMT-LIB2${c.r}  Exported ${r.smtFiles.length} proof obligation(s)`);
 
   const proven = r.results.filter((x) => x.status === "proven").length;
+  const vacuous = r.results.filter((x) => x.vacuousByAssume).length;
   const ok = proven === r.results.length && dead.length === 0;
-  console.log(`  ${ok ? c.g : c.red}${proven}/${r.results.length} invariants proven${dead.length ? `, ${dead.length} dead transition(s)` : ""}${c.r} ${c.d}(${r.totalDurationMs}ms)${c.r}`);
+  const vacNote = vacuous > 0 ? ` (${vacuous} vacuous under --assume)` : "";
+  console.log(`  ${ok ? c.g : c.red}${proven}/${r.results.length} invariants proven${vacNote}${dead.length ? `, ${dead.length} dead transition(s)` : ""}${c.r} ${c.d}(${r.totalDurationMs}ms)${c.r}`);
 }
 
 function fmtSnapPlain(snap: DecodedSnapshot): string {
