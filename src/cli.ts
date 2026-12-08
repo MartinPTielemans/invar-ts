@@ -326,9 +326,9 @@ async function main() {
   const pkgPath = path.resolve(import.meta.dirname, "../package.json");
   const pkgVersion = (() => {
     try {
-      return (JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string }).version ?? "0.7.0";
+      return (JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string }).version ?? "0.7.1";
     } catch {
-      return "0.7.0";
+      return "0.7.1";
     }
   })();
 

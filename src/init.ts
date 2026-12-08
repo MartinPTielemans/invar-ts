@@ -495,7 +495,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - uses: MartinPTielemans/invar-ts@v0.7.0
+      - uses: MartinPTielemans/invar-ts@v0.7.1
         with:
           check-anchors: "true"
 `;
