@@ -1,6 +1,7 @@
+import * as ts from "typescript";
 import { generateCounterexampleTest, type TestRunner } from "../src/codegen.js";
 import { WasmZ3Backend } from "../src/solver.js";
-import { verifyFlowSourceWithBackend, type DecodedSnapshot, type FlowVerificationReport } from "../src/verifier.js";
+import { verifyFlowSourceWithBackend, type DecodedSnapshot, type FlowVerificationReport, type InvariantResult } from "../src/verifier.js";
 
 interface PlaygroundExample {
   id: string;
@@ -14,118 +15,206 @@ declare const __PLAYGROUND_EXAMPLES__: PlaygroundExample[];
 
 const EXAMPLES: PlaygroundExample[] = __PLAYGROUND_EXAMPLES__;
 
+const PRESET_LABELS: Record<string, string> = {
+  "medusa-race-buggy": "Medusa Race · Buggy",
+  "medusa-race-fixed": "Medusa Race · Fixed",
+  "medusa-ledger": "Medusa Payment Ledger",
+  "bullmq-lease": "BullMQ Job Lease",
+  "auth-strategy-audit": "Auth Strategy",
+};
+
 const backend = new WasmZ3Backend();
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
 const editor = $<HTMLTextAreaElement>("editor");
-const gutterEl = $<HTMLPreElement>("gutter");
+const hlEl = $<HTMLElement>("hl");
+const gutterEl = $<HTMLDivElement>("gutter");
 const cursorPosEl = $<HTMLSpanElement>("cursor-pos");
-const lineCountEl = $<HTMLSpanElement>("line-count");
-const exampleButtonsEl = $<HTMLDivElement>("example-buttons");
+const presetsEl = $<HTMLDivElement>("presets");
 const fileLabelEl = $<HTMLSpanElement>("file-label");
 const verifyBtn = $<HTMLButtonElement>("verify-btn");
 const verifyKbdEl = $<HTMLElement>("verify-kbd");
 const kSelect = $<HTMLSelectElement>("k-select");
-const z3StatusEl = $<HTMLSpanElement>("z3-status");
+const z3StatusEl = $<HTMLParagraphElement>("z3-status");
 const z3StatusTextEl = $<HTMLSpanElement>("z3-status-text");
-const resultsBodyEl = $<HTMLDivElement>("results-body");
+const resultsEl = $<HTMLDivElement>("results");
 const timingLabelEl = $<HTMLSpanElement>("timing-label");
 const tabProofBtn = $<HTMLButtonElement>("tab-proof");
 const tabTestBtn = $<HTMLButtonElement>("tab-test");
 const shareBtn = $<HTMLButtonElement>("share-btn");
-const quickstartBtn = $<HTMLButtonElement>("quickstart-btn");
+const installBtn = $<HTMLButtonElement>("install-btn");
+const installHintEl = $<HTMLSpanElement>("install-hint");
 
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 verifyKbdEl.textContent = IS_MAC ? "⌘↵" : "Ctrl↵";
-verifyBtn.title = `Verify (${IS_MAC ? "⌘" : "Ctrl"}+Enter)`;
+verifyBtn.title = `Verify with Z3 (${IS_MAC ? "⌘" : "Ctrl"}+Enter)`;
 
 const INDENT = "  ";
 
-let currentExample = EXAMPLES[0];
+let currentExample: PlaygroundExample | null = EXAMPLES[0];
 let activeTab: "proof" | "test" = "proof";
 let testRunner: TestRunner = "vitest";
 let lastReports: FlowVerificationReport[] = [];
 let lastError: string | null = null;
+let solving = false;
+const presetOutcome = new Map<string, "proven" | "violated">();
 
 type Scalar = string | number | boolean;
 
 function esc(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-function fmtObj(obj: Record<string, Scalar>): string {
-  return Object.entries(obj)
-    .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
-    .join(", ");
+function currentFileName(): string {
+  return currentExample?.fileName ?? "custom.flow.ts";
 }
 
-function encodeCodeToHash(code: string): string {
-  const bytes = new TextEncoder().encode(code);
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+/* ================================================================ syntax highlighting */
+
+const K = ts.SyntaxKind;
+const LITERAL_KEYWORDS = new Set<ts.SyntaxKind>([K.TrueKeyword, K.FalseKeyword, K.NullKeyword]);
+const REGEX_PRECEDERS = new Set<ts.SyntaxKind>([
+  K.Identifier,
+  K.NumericLiteral,
+  K.BigIntLiteral,
+  K.StringLiteral,
+  K.CloseParenToken,
+  K.CloseBracketToken,
+  K.CloseBraceToken,
+  K.ThisKeyword,
+  K.TrueKeyword,
+  K.FalseKeyword,
+  K.NullKeyword,
+  K.NoSubstitutionTemplateLiteral,
+  K.TemplateTail,
+  K.PlusPlusToken,
+  K.MinusMinusToken,
+]);
+
+interface Tok {
+  kind: ts.SyntaxKind;
+  text: string;
 }
 
-function decodeCodeFromHash(hashVal: string): string | null {
-  try {
-    const padded = hashVal.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((hashVal.length + 3) % 4);
-    const bin = atob(padded);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new TextDecoder().decode(bytes);
-  } catch {
-    return null;
+function isTrivia(kind: ts.SyntaxKind): boolean {
+  return (
+    kind === K.WhitespaceTrivia ||
+    kind === K.NewLineTrivia ||
+    kind === K.SingleLineCommentTrivia ||
+    kind === K.MultiLineCommentTrivia ||
+    kind === K.ShebangTrivia ||
+    kind === K.ConflictMarkerTrivia
+  );
+}
+
+function tokenize(src: string): Tok[] {
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, src);
+  const toks: Tok[] = [];
+  const templateDepths: number[] = [];
+  let braceDepth = 0;
+  let prevSig: ts.SyntaxKind = K.Unknown;
+  let guard = 0;
+  for (;;) {
+    let kind = scanner.scan();
+    if (kind === K.EndOfFileToken || guard++ > 200_000) break;
+    if (kind === K.CloseBraceToken && templateDepths.length && templateDepths[templateDepths.length - 1] === braceDepth) {
+      kind = scanner.reScanTemplateToken(false);
+      if (kind === K.TemplateTail) templateDepths.pop();
+    } else if (kind === K.OpenBraceToken) {
+      braceDepth++;
+    } else if (kind === K.CloseBraceToken) {
+      braceDepth--;
+    } else if ((kind === K.SlashToken || kind === K.SlashEqualsToken) && !REGEX_PRECEDERS.has(prevSig)) {
+      kind = scanner.reScanSlashToken();
+    }
+    if (kind === K.TemplateHead) templateDepths.push(braceDepth);
+    toks.push({ kind, text: scanner.getTokenText() });
+    if (!isTrivia(kind)) prevSig = kind;
   }
+  // Anything the scanner refused to consume (shouldn't happen) is emitted verbatim.
+  const consumed = toks.reduce((n, t) => n + t.text.length, 0);
+  if (consumed < src.length) toks.push({ kind: K.Unknown, text: src.slice(consumed) });
+  return toks;
 }
 
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand("copy");
-    ta.remove();
-    return ok;
+function classify(toks: Tok[], i: number, prev: Tok | undefined, next: Tok | undefined): string {
+  const { kind, text } = toks[i];
+  if (kind === K.SingleLineCommentTrivia || kind === K.MultiLineCommentTrivia || kind === K.ShebangTrivia) return "t-com";
+  if (
+    kind === K.StringLiteral ||
+    kind === K.NoSubstitutionTemplateLiteral ||
+    kind === K.TemplateHead ||
+    kind === K.TemplateMiddle ||
+    kind === K.TemplateTail ||
+    kind === K.RegularExpressionLiteral
+  )
+    return "t-str";
+  if (kind === K.NumericLiteral || kind === K.BigIntLiteral) return "t-num";
+
+  const isWord = kind === K.Identifier || kind === K.PrivateIdentifier || (kind >= K.FirstKeyword && kind <= K.LastKeyword);
+  if (isWord) {
+    const afterDot = prev?.kind === K.DotToken || prev?.kind === K.QuestionDotToken;
+    const isKey =
+      next?.kind === K.ColonToken && (prev?.kind === K.OpenBraceToken || prev?.kind === K.CommaToken);
+    if (afterDot) return next?.kind === K.OpenParenToken ? "t-fn" : "t-pr";
+    if (isKey) return "t-pr";
+    if (LITERAL_KEYWORDS.has(kind) || (kind === K.Identifier && text === "undefined")) return "t-lit";
+    if (kind !== K.Identifier && kind !== K.PrivateIdentifier) return "t-kw";
+    if (next?.kind === K.OpenParenToken) return "t-fn";
+    if (/^[A-Z]/.test(text)) return "t-ty";
+    return "";
   }
+  if (kind >= K.FirstPunctuation && kind <= K.LastPunctuation) return "t-pu";
+  return "";
 }
 
-function flash(el: HTMLElement, text: string, restore: string, ms = 1500) {
-  el.textContent = text;
-  window.setTimeout(() => {
-    el.textContent = restore;
-  }, ms);
+function highlight(src: string): string {
+  const toks = tokenize(src);
+  const sigIdx: number[] = [];
+  toks.forEach((t, i) => {
+    if (!isTrivia(t.kind)) sigIdx.push(i);
+  });
+  const prevOf = new Map<number, Tok | undefined>();
+  const nextOf = new Map<number, Tok | undefined>();
+  sigIdx.forEach((ti, j) => {
+    prevOf.set(ti, j > 0 ? toks[sigIdx[j - 1]] : undefined);
+    nextOf.set(ti, j < sigIdx.length - 1 ? toks[sigIdx[j + 1]] : undefined);
+  });
+  let out = "";
+  toks.forEach((t, i) => {
+    const cls = classify(toks, i, prevOf.get(i), nextOf.get(i));
+    out += cls ? `<span class="${cls}">${esc(t.text)}</span>` : esc(t.text);
+  });
+  return out;
 }
 
-function setStatus(state: "loading" | "ready" | "error", text: string) {
-  z3StatusEl.className = `status ${state === "loading" ? "" : state}`;
-  z3StatusTextEl.textContent = text;
-}
-
-/* ---------------- editor ---------------- */
+/* ================================================================ editor */
 
 let gutterLines = 0;
+let currentLine = 1;
 
-function syncGutter() {
+function renderGutter() {
   const lines = editor.value.split("\n").length;
   if (lines !== gutterLines) {
     gutterLines = lines;
     let out = "";
-    for (let i = 1; i <= lines; i++) out += i === lines ? `${i}` : `${i}\n`;
-    gutterEl.textContent = out;
-    lineCountEl.textContent = `${lines} line${lines === 1 ? "" : "s"}`;
+    for (let i = 1; i <= lines; i++) out += `<span>${i}</span>`;
+    gutterEl.innerHTML = out;
+    currentLine = 0;
   }
-  gutterEl.scrollTop = editor.scrollTop;
+}
+
+function renderHighlight() {
+  // A trailing newline needs a visible character so the final empty line keeps its height.
+  hlEl.innerHTML = highlight(editor.value) + (editor.value.endsWith("\n") ? " " : "");
+}
+
+function syncScroll() {
+  const x = editor.scrollLeft;
+  const y = editor.scrollTop;
+  hlEl.style.transform = `translate(${-x}px, ${-y}px)`;
+  gutterEl.style.transform = `translateY(${-y}px)`;
 }
 
 function syncCursor() {
@@ -133,15 +222,33 @@ function syncCursor() {
   const line = before.split("\n").length;
   const col = before.length - before.lastIndexOf("\n");
   const sel = Math.abs(editor.selectionEnd - editor.selectionStart);
-  cursorPosEl.textContent = `Ln ${line}, Col ${col}${sel ? ` (${sel} selected)` : ""}`;
+  cursorPosEl.textContent = `Ln ${line}, Col ${col}${sel ? ` · ${sel} sel` : ""}`;
+  if (line !== currentLine) {
+    gutterEl.children[currentLine - 1]?.classList.remove("cur");
+    gutterEl.children[line - 1]?.classList.add("cur");
+    currentLine = line;
+  }
+}
+
+function syncModified() {
+  const modified = currentExample !== null && editor.value !== currentExample.code;
+  fileLabelEl.classList.toggle("modified", modified);
+}
+
+function refreshEditor() {
+  renderGutter();
+  renderHighlight();
+  syncScroll();
+  syncCursor();
+  syncModified();
 }
 
 function setEditorValue(code: string) {
   editor.value = code;
   editor.scrollTop = 0;
   editor.scrollLeft = 0;
-  syncGutter();
-  syncCursor();
+  editor.setSelectionRange(0, 0);
+  refreshEditor();
 }
 
 /** Insert text at the selection while keeping native undo history when possible. */
@@ -215,14 +322,8 @@ editor.addEventListener("keydown", (e) => {
     handleEnter();
   }
 });
-editor.addEventListener("input", () => {
-  syncGutter();
-  syncCursor();
-});
-editor.addEventListener("scroll", () => {
-  gutterEl.scrollTop = editor.scrollTop;
-});
-for (const ev of ["keyup", "click", "select", "focus"]) editor.addEventListener(ev, syncCursor);
+editor.addEventListener("input", refreshEditor);
+editor.addEventListener("scroll", syncScroll, { passive: true });
 document.addEventListener("selectionchange", () => {
   if (document.activeElement === editor) syncCursor();
 });
@@ -230,40 +331,41 @@ document.addEventListener("selectionchange", () => {
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
     e.preventDefault();
-    if (!verifyBtn.disabled) void runVerification();
+    if (!solving) void runVerification();
   }
 });
 
-/* ---------------- examples ---------------- */
+/* ================================================================ presets */
 
-function renderExampleButtons() {
-  exampleButtonsEl.innerHTML = "";
+function renderPresets() {
+  presetsEl.innerHTML = "";
   for (const ex of EXAMPLES) {
     const btn = document.createElement("button");
     btn.type = "button";
-    const active = ex.id === currentExample.id;
-    btn.className = `seg${active ? " active" : ""}`;
+    const active = ex.id === currentExample?.id;
+    btn.className = `preset${active ? " active" : ""}`;
     btn.setAttribute("role", "tab");
     btn.setAttribute("aria-selected", String(active));
     btn.title = ex.fileName;
-    btn.textContent = ex.label;
+    const outcome = presetOutcome.get(ex.id);
+    btn.innerHTML = `${esc(PRESET_LABELS[ex.id] ?? ex.label)}${outcome ? `<span class="preset-mark ${outcome}" aria-label="${outcome}"></span>` : ""}`;
     btn.addEventListener("click", () => selectExample(ex.id, true));
-    exampleButtonsEl.appendChild(btn);
+    presetsEl.appendChild(btn);
   }
-  exampleButtonsEl.querySelector<HTMLElement>(".seg.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
 function selectExample(id: string, autoVerify: boolean) {
   const ex = EXAMPLES.find((e) => e.id === id) ?? EXAMPLES[0];
   currentExample = ex;
-  setEditorValue(ex.code);
   fileLabelEl.textContent = ex.fileName;
-  renderExampleButtons();
+  setEditorValue(ex.code);
+  renderPresets();
+  presetsEl.querySelector<HTMLElement>(".preset.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   history.replaceState(null, "", `#ex=${encodeURIComponent(ex.id)}`);
   if (autoVerify) void runVerification();
 }
 
-/* ---------------- trace rendering ---------------- */
+/* ================================================================ results: proof */
 
 interface StateGroup {
   label: string;
@@ -283,70 +385,225 @@ function snapshotGroups(snap: DecodedSnapshot): StateGroup[] {
 
 function flatSnapshot(snap: DecodedSnapshot): Map<string, string> {
   const m = new Map<string, string>();
-  for (const g of snapshotGroups(snap)) for (const [k, v] of g.entries) m.set(`${g.label}.${k}`, JSON.stringify(v));
+  for (const g of snapshotGroups(snap)) {
+    for (const [k, v] of g.entries) m.set(g.label === "s" ? k : `${g.label}.${k}`, JSON.stringify(v));
+  }
   return m;
 }
 
-function renderState(snap: DecodedSnapshot, prev: Map<string, string> | null): string {
-  return snapshotGroups(snap)
-    .map((g) => {
-      const chips = g.entries
-        .map(([k, v]) => {
-          const val = JSON.stringify(v);
-          const changed = prev !== null && prev.get(`${g.label}.${k}`) !== val;
-          return `<span class="kv${changed ? " changed" : ""}"${changed ? ` title="was ${esc(prev?.get(`${g.label}.${k}`) ?? "—")}"` : ""}><span class="k">${esc(k)}</span><span class="v">${esc(val)}</span></span>`;
-        })
-        .join("");
-      return `<div class="state-group"><span class="state-group-label">${esc(g.label)}</span>${chips || `<span class="state-group-label">∅</span>`}</div>`;
-    })
-    .join("");
+function kv(k: string, v: string): string {
+  return `<span class="kv"><span class="k">${esc(k)}</span><span class="eq">=</span><span class="v">${esc(v)}</span></span>`;
 }
 
-function renderTrace(r: FlowVerificationReport["results"][number]): string {
+function renderInitialState(snap: DecodedSnapshot): string {
+  return `<div class="t-state">${snapshotGroups(snap)
+    .map(
+      (g) =>
+        `<div class="t-state-row"><span class="t-group">${esc(g.label)}</span>${
+          g.entries.map(([k, v]) => kv(k, JSON.stringify(v))).join("") || `<span class="t-group">∅</span>`
+        }</div>`,
+    )
+    .join("")}</div>`;
+}
+
+function renderChanges(prev: Map<string, string>, next: Map<string, string>): string {
+  const changes: string[] = [];
+  for (const [k, v] of next) {
+    const was = prev.get(k);
+    if (was !== v) {
+      changes.push(
+        `<span class="kv"><span class="k">${esc(k)}</span><span class="eq"> </span>${
+          was !== undefined ? `<span class="was">${esc(was)}</span><span class="arrow">→</span>` : ""
+        }<span class="v">${esc(v)}</span></span>`,
+      );
+    }
+  }
+  return changes.length ? `<div class="t-changes">${changes.join("")}</div>` : `<div class="t-quiet">no state change</div>`;
+}
+
+function fmtArgs(args?: Record<string, Scalar>): string {
+  if (!args || Object.keys(args).length === 0) return "()";
+  return `(${Object.entries(args)
+    .map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
+    .join(", ")})`;
+}
+
+function renderViolation(r: InvariantResult): string {
   const trace = r.trace!;
   const params = Object.entries(trace.params);
-  const paramsHtml = params.length
-    ? `<div class="params"><span class="params-label">witness params</span>${params
-        .map(([k, v]) => `<span class="kv"><span class="k">${esc(k)}</span><span class="v">${esc(JSON.stringify(v))}</span></span>`)
-        .join("")}</div>`
-    : "";
+  const n = trace.steps.length;
 
   let prev = flatSnapshot(trace.initial);
-  const steps = [
-    `<li class="step init"><span class="step-index">init</span><div class="step-main"><div class="step-head"><span class="step-action">initial state</span></div><div class="state">${renderState(trace.initial, null)}</div></div></li>`,
-  ];
+  const rows = [`<li><span class="t-idx">0</span><div class="t-body"><div class="t-head"><span class="t-args">initial state</span></div>${renderInitialState(trace.initial)}</div></li>`];
   trace.steps.forEach((st, idx) => {
-    const isLast = idx === trace.steps.length - 1;
-    const args = st.args && Object.keys(st.args).length ? fmtObj(st.args) : "";
-    const actor = st.actorLabel ? `<span class="actor">${esc(st.actorLabel)}</span>` : "";
-    const breakTag = isLast ? `<span class="break-tag">breaks ${esc(r.name)}</span>` : "";
-    steps.push(
-      `<li class="step${isLast ? " breaking" : ""}"><span class="step-index">${idx + 1}</span><div class="step-main"><div class="step-head"><span class="step-action">${esc(st.action)}</span><span class="step-args">(${esc(args)})</span>${actor}${breakTag}</div><div class="state">${renderState(st.snapshot, prev)}</div></div></li>`,
-    );
-    prev = flatSnapshot(st.snapshot);
+    const isLast = idx === n - 1;
+    const next = flatSnapshot(st.snapshot);
+    rows.push(`
+      <li class="${isLast ? "breaking" : ""}">
+        <span class="t-idx">${idx + 1}</span>
+        <div class="t-body">
+          <div class="t-head">
+            ${st.actorLabel ? `<span class="t-actor">${esc(st.actorLabel)}</span>` : ""}
+            <span class="t-action">${esc(st.action)}</span><span class="t-args">${esc(fmtArgs(st.args))}</span>
+          </div>
+          ${renderChanges(prev, next)}
+          ${isLast ? `<div class="t-break">✗ <code>${esc(r.name)}</code> no longer holds after this step</div>` : ""}
+        </div>
+      </li>`);
+    prev = next;
   });
 
-  const n = trace.steps.length;
   return `
-    <details class="trace" open>
-      <summary>Counterexample trace <span class="trace-sub">· ${n} step${n === 1 ? "" : "s"} · shortest path to violation</span></summary>
-      ${paramsHtml}
-      <ol class="timeline">${steps.join("")}</ol>
-    </details>
-    <div class="card-actions">
-      <button class="btn sm view-test-inline" type="button">View generated regression test →</button>
-    </div>
-  `;
+    <div class="violation">
+      <div class="v-head">
+        <h4 class="v-name">${esc(r.name)}</h4>
+        <span class="v-sub">violated in ${n} step${n === 1 ? "" : "s"} · ${r.durationMs} ms</span>
+      </div>
+      <pre class="expr">${highlight(r.source)}</pre>
+      ${
+        params.length
+          ? `<div class="witness"><span class="witness-label">Witness</span>${params.map(([k, v]) => kv(k, JSON.stringify(v))).join("")}</div>`
+          : ""
+      }
+      <ol class="trace" aria-label="Counterexample trace">${rows.join("")}</ol>
+      <div class="v-actions"><button class="link-btn js-view-test" type="button">View generated regression test →</button></div>
+    </div>`;
 }
 
-/* ---------------- results ---------------- */
+function methodLabel(r: InvariantResult): string {
+  if (r.status === "violated") return "counterexample";
+  if (r.status === "not_inductive") return "not inductive";
+  switch (r.proofMethod) {
+    case "k-induction":
+      return `${r.kInductionDepth ?? "k"}-ind`;
+    case "houdini-synthesis":
+      return "auto-lemma";
+    case "spacer-pdr":
+      return "PDR";
+    default:
+      return "1-ind";
+  }
+}
+
+function renderInvariantTable(results: InvariantResult[]): string {
+  const rows = results
+    .map((r) => {
+      const mark = r.status === "proven" ? "✓" : r.status === "violated" ? "✗" : "!";
+      const lemmas = r.proofMethod === "houdini-synthesis" && r.autoLemmas?.length ? ` title="auto-lemmas: ${esc(r.autoLemmas.join(", "))}"` : "";
+      const hint = r.status === "not_inductive" && r.repairHint ? `<div class="inv-hint">${esc(r.repairHint)}</div>` : "";
+      return `<tr>
+        <td><span class="inv-mark ${r.status}" aria-label="${r.status}">${mark}</span></td>
+        <td class="inv-main"><div class="inv-name">${esc(r.name)}</div><div class="inv-expr" title="${esc(r.source)}">${highlight(r.source.replace(/\s+/g, " "))}</div>${hint}</td>
+        <td class="inv-method"${lemmas}>${esc(methodLabel(r))}</td>
+        <td class="num">${r.durationMs} ms</td>
+      </tr>`;
+    })
+    .join("");
+  return `<table class="inv-table"><thead><tr><th></th><th>Invariant</th><th>Method</th><th class="num">Time</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function renderReachability(report: FlowVerificationReport): string {
+  if (report.reachability.length === 0) return "";
+  const total = report.reachability.length;
+  const dead = report.reachability.filter((r) => !r.reachable).length;
+  const items = report.reachability
+    .map((tr) =>
+      tr.reachable
+        ? `<span>${esc(tr.transition)}${tr.minSteps ? `<sub>${tr.minSteps}</sub>` : ""}</span>`
+        : `<span class="dead" title="unreachable from init">${esc(tr.transition)}</span>`,
+    )
+    .join(" ");
+  return `
+    <div class="reach">
+      <span class="reach-label">Reachability</span>
+      <span class="reach-sum ${dead ? "dead" : "ok"}">${dead ? `${dead} of ${total} unreachable` : `${total}/${total} reachable`}</span>
+      <span class="reach-list" title="minimum steps from init">${items}</span>
+    </div>`;
+}
+
+function renderReport(report: FlowVerificationReport, showFix: boolean): string {
+  const total = report.results.length;
+  const violated = report.results.filter((r) => r.status === "violated");
+  const proven = report.results.filter((r) => r.status === "proven").length;
+  const tone = violated.length > 0 ? "violated" : proven === total ? "proven" : "warn";
+  const title =
+    tone === "violated"
+      ? `${violated.length} of ${total} invariant${total === 1 ? "" : "s"} violated`
+      : tone === "proven"
+        ? `All ${total} invariant${total === 1 ? "" : "s"} proven for every input and unbounded steps`
+        : `${proven} of ${total} proven · ${total - proven} not inductive`;
+  const mark = tone === "violated" ? "✗" : tone === "proven" ? "✓" : "!";
+  const meta = [
+    `<b>${esc(report.flowName)}</b>`,
+    `${report.transitionCount} transitions`,
+    ...report.actorSummary.map(esc),
+    ...(report.paramCount ? [`${report.paramCount} symbolic param${report.paramCount === 1 ? "" : "s"}`] : []),
+    `${report.totalDurationMs} ms`,
+  ].join(" · ");
+  const fix = showFix ? `<button class="btn sm danger js-load-fix" type="button">Load FOR UPDATE fix →</button>` : "";
+
+  const rest = report.results.filter((r) => r.status !== "violated");
+  return `
+    <div class="verdict ${tone}">
+      <span class="verdict-mark" aria-hidden="true">${mark}</span>
+      <div class="verdict-text">
+        <p class="verdict-title">${esc(title)}</p>
+        <p class="verdict-meta">${meta}</p>
+      </div>
+      ${fix}
+    </div>
+    ${
+      violated.length
+        ? `<div class="section"><div class="section-label"><span>Counterexample</span><span>shortest path to violation</span></div>${violated.map(renderViolation).join("")}</div>`
+        : ""
+    }
+    ${
+      rest.length
+        ? `<div class="section"><div class="section-label"><span>${violated.length ? "Other invariants" : "Invariants"}</span><span>∀ inputs · ∞ steps</span></div>${renderInvariantTable(rest)}</div>`
+        : ""
+    }
+    ${renderReachability(report)}`;
+}
+
+/* ================================================================ results: test */
+
+function renderTestTab(): string {
+  const generated = lastReports
+    .map((r) => generateCounterexampleTest(r, { runner: testRunner, flowImportPath: `./${currentFileName()}` }))
+    .filter((g): g is NonNullable<typeof g> => g !== null);
+
+  if (generated.length === 0) {
+    const buggy = EXAMPLES.find((e) => e.fixId);
+    return `
+      <div class="note">
+        <h3>Nothing to regress</h3>
+        <p>Every invariant in this flow is proven, so there is no counterexample to turn into a test. Break an invariant in the editor, or load a flow with a known bug.</p>
+        ${buggy && buggy.id !== currentExample?.id ? `<button class="btn sm js-load-buggy" type="button" data-id="${esc(buggy.id)}">Load ${esc(PRESET_LABELS[buggy.id] ?? buggy.label)}</button>` : ""}
+      </div>`;
+  }
+
+  const code = generated.map((g) => (generated.length > 1 ? `// ${g.fileName}\n${g.content}` : g.content)).join("\n");
+  return `
+    <div class="test-wrap">
+      <div class="test-bar">
+        <div class="seg" role="tablist" aria-label="Test runner">
+          <button type="button" data-runner="vitest" class="${testRunner === "vitest" ? "active" : ""}">Vitest</button>
+          <button type="button" data-runner="node" class="${testRunner === "node" ? "active" : ""}">node:test</button>
+        </div>
+        <span class="test-file">${esc(generated.map((g) => g.fileName).join(", "))}</span>
+        <button class="btn sm js-copy-test" type="button">Copy</button>
+      </div>
+      <pre class="test-code"><code>${highlight(code)}</code></pre>
+    </div>`;
+}
+
+/* ================================================================ results: render */
 
 function updateTabs() {
   tabProofBtn.classList.toggle("active", activeTab === "proof");
   tabTestBtn.classList.toggle("active", activeTab === "test");
   tabProofBtn.setAttribute("aria-selected", String(activeTab === "proof"));
   tabTestBtn.setAttribute("aria-selected", String(activeTab === "test"));
-
   const all = lastReports.flatMap((r) => r.results);
   const violated = all.filter((r) => r.status === "violated").length;
   const proven = all.filter((r) => r.status === "proven").length;
@@ -354,196 +611,59 @@ function updateTabs() {
     all.length === 0
       ? ""
       : violated > 0
-        ? `<span class="tab-count violated">${violated}</span>`
+        ? `<span class="tab-count violated">${violated} ✗</span>`
         : `<span class="tab-count proven">${proven}/${all.length}</span>`;
-  tabProofBtn.innerHTML = `Verification${count}`;
+  tabProofBtn.innerHTML = `Proof${count}`;
 }
 
-function highlightComments(code: string): string {
-  return esc(code)
-    .split("\n")
-    .map((ln) => (/^\s*\/\//.test(ln) ? `<span class="c">${ln}</span>` : ln))
-    .join("\n");
-}
-
-function renderResults(animate = false) {
+function renderResults() {
   updateTabs();
-  resultsBodyEl.classList.toggle("fade-in", animate);
 
   if (lastError) {
-    resultsBodyEl.innerHTML = `
-      <div class="test-wrap error-box">
-        <div class="test-toolbar"><span class="badge violated">error</span><span class="method">verification did not complete</span></div>
-        <pre class="code-out">${esc(lastError)}</pre>
-      </div>`;
+    resultsEl.innerHTML = `
+      <div class="verdict warn">
+        <span class="verdict-mark" aria-hidden="true">!</span>
+        <div class="verdict-text"><p class="verdict-title">Verification did not complete</p><p class="verdict-meta">${esc(currentFileName())}</p></div>
+      </div>
+      <pre class="error-out">${esc(lastError)}</pre>`;
     return;
   }
 
   if (lastReports.length === 0) {
-    resultsBodyEl.innerHTML = `<div class="empty-state"><span>Press <strong>Verify with Z3</strong> to prove invariants or find the shortest counterexample.</span></div>`;
+    resultsEl.innerHTML = `<div class="placeholder">${solving ? `<span class="spinner" aria-hidden="true"></span>Solving…` : "Press Verify to prove the invariants or find the shortest counterexample."}</div>`;
     return;
   }
 
   if (activeTab === "test") {
-    const generated = lastReports
-      .map((r) => generateCounterexampleTest(r, { runner: testRunner, flowImportPath: `./${currentExample.fileName}` }))
-      .filter((g): g is NonNullable<typeof g> => g !== null);
-
-    if (generated.length === 0) {
-      resultsBodyEl.innerHTML = `
-        <div class="summary proven">
-          <div class="summary-verdict"><span class="verdict-glyph">✓</span>Nothing to regress</div>
-          <div class="summary-title">No counterexample regression tests needed</div>
-          <div class="summary-sub">Every invariant in this flow was proven for all inputs and unbounded steps. Break an invariant (or load <strong>Medusa Race (Buggy)</strong>) to generate a Vitest / node:test regression test.</div>
-        </div>`;
-      return;
-    }
-
-    const fullCode = generated.map((g) => `// ${g.fileName}\n${g.content}`).join("\n");
-    resultsBodyEl.innerHTML = `
-      <div class="test-wrap">
-        <div class="test-toolbar">
-          <div class="segmented" role="tablist" aria-label="Test runner">
-            <button id="runner-vitest" class="seg ${testRunner === "vitest" ? "active" : ""}" type="button">Vitest</button>
-            <button id="runner-node" class="seg ${testRunner === "node" ? "active" : ""}" type="button">node:test</button>
-          </div>
-          <button id="copy-test-btn" class="btn sm" type="button">Copy test code</button>
-        </div>
-        <pre class="code-out">${highlightComments(fullCode)}</pre>
-      </div>`;
-    $("runner-vitest").addEventListener("click", () => {
-      testRunner = "vitest";
-      renderResults();
-    });
-    $("runner-node").addEventListener("click", () => {
-      testRunner = "node";
-      renderResults();
-    });
-    $("copy-test-btn").addEventListener("click", async (e) => {
-      const btn = e.currentTarget as HTMLButtonElement;
-      flash(btn, (await copyText(fullCode)) ? "Copied ✓" : "Copy failed", "Copy test code");
-    });
-    return;
-  }
-
-  const fragments: string[] = [];
-
-  for (const report of lastReports) {
-    const total = report.results.length;
-    const provenCount = report.results.filter((r) => r.status === "proven").length;
-    const violatedCount = report.results.filter((r) => r.status === "violated").length;
-    const dead = report.reachability.filter((r) => !r.reachable);
-    const tone = violatedCount > 0 ? "violated" : provenCount === total ? "proven" : "warn";
-    const verdict = tone === "violated" ? "Violated" : tone === "proven" ? "Proven" : "Inconclusive";
-    const glyph = tone === "violated" ? "✗" : tone === "proven" ? "✓" : "!";
-    const summaryText =
-      violatedCount > 0
-        ? `${violatedCount} invariant${violatedCount > 1 ? "s" : ""} violated · ${provenCount}/${total} proven`
-        : provenCount === total
-          ? `All ${provenCount}/${total} invariants proven for every input and unbounded steps`
-          : `${provenCount}/${total} proven — needs a stronger invariant or higher k`;
-
-    const fixButton =
-      violatedCount > 0 && currentExample.fixId
-        ? `<button id="open-fix-btn" class="btn sm danger-outline" type="button">Load FOR UPDATE fix →</button>`
-        : "";
-
-    const metaParts = [
-      `${report.stateCount} states`,
-      `${report.transitionCount} transitions`,
-      ...(report.paramCount ? [`${report.paramCount} symbolic params`] : []),
-      ...report.actorSummary,
-      report.solver,
-      `${report.totalDurationMs}ms`,
-    ];
-
-    fragments.push(`
-      <div class="summary ${tone}">
-        <div class="summary-top">
-          <div class="summary-verdict"><span class="verdict-glyph">${glyph}</span>${verdict}</div>
-          ${fixButton}
-        </div>
-        <div class="summary-title"><span class="flow">${esc(report.flowName)}</span></div>
-        <div class="summary-sub">${esc(summaryText)}</div>
-        <div class="meta-row">${metaParts.map((m) => `<span>${esc(m)}</span>`).join("")}</div>
-      </div>
-      <div class="section-label">Invariants</div>
-    `);
-
-    // Violations first, then everything else in source order.
-    const ordered = [...report.results].sort((a, b) => Number(b.status === "violated") - Number(a.status === "violated"));
-    for (const r of ordered) {
-      const methodNote =
-        r.status === "proven"
-          ? r.proofMethod === "k-induction"
-            ? `∀ inputs · ∞ steps · ${r.kInductionDepth}-induction · ${r.durationMs}ms`
-            : r.proofMethod === "houdini-synthesis" && r.autoLemmas?.length
-              ? `∀ inputs · ∞ steps · auto-lemma (${r.autoLemmas.join(", ")}) · ${r.durationMs}ms`
-              : `∀ inputs · ∞ steps · 1-induction · ${r.durationMs}ms`
-          : `${r.durationMs}ms`;
-
-      let detailHtml = "";
-      if (r.status === "violated" && r.trace) detailHtml = renderTrace(r);
-      else if (r.status === "not_inductive" && r.repairHint) detailHtml = `<div class="hint">${esc(r.repairHint)}</div>`;
-
-      fragments.push(`
-        <div class="card ${r.status}">
-          <div class="card-head">
-            <span class="card-name">${esc(r.name)}</span>
-            <div class="card-side">
-              <span class="method">${esc(methodNote)}</span>
-              <span class="badge ${r.status}">${esc(r.status.replace("_", " "))}</span>
-            </div>
-          </div>
-          <div class="card-body">
-            <pre class="rule-code">${esc(r.source)}</pre>
-            ${detailHtml}
-          </div>
-        </div>
-      `);
-    }
-
-    if (report.reachability.length > 0) {
-      const reachTitle =
-        dead.length === 0
-          ? `All ${report.reachability.length} transitions reachable from init`
-          : `${dead.length} unreachable transition${dead.length > 1 ? "s" : ""}`;
-      fragments.push(`
-        <div class="section-label">Anti-vacuity</div>
-        <div class="card">
-          <div class="card-head">
-            <span class="card-name">${esc(reachTitle)}</span>
-            <span class="badge ${dead.length === 0 ? "proven" : "not_inductive"}">${dead.length === 0 ? "reachable" : "dead code"}</span>
-          </div>
-          <div class="card-body">
-            <div class="reach-grid">
-              ${report.reachability
-                .map(
-                  (tr) =>
-                    `<span class="reach-pill ${tr.reachable ? "ok" : "dead"}"><span class="mark">${tr.reachable ? "✓" : "✗"}</span>${esc(tr.transition)}${tr.minSteps ? `<span class="steps">${tr.minSteps} step${tr.minSteps > 1 ? "s" : ""}</span>` : ""}</span>`,
-                )
-                .join("")}
-            </div>
-          </div>
-        </div>
-      `);
-    }
-  }
-
-  resultsBodyEl.innerHTML = fragments.join("");
-
-  document.getElementById("open-fix-btn")?.addEventListener("click", () => {
-    if (currentExample.fixId) selectExample(currentExample.fixId, true);
-  });
-  for (const btn of resultsBodyEl.querySelectorAll(".view-test-inline")) {
-    btn.addEventListener("click", () => {
-      activeTab = "test";
-      renderResults(true);
-    });
+    resultsEl.innerHTML = renderTestTab();
+  } else {
+    const anyViolated = lastReports.some((r) => r.results.some((x) => x.status === "violated"));
+    resultsEl.innerHTML = lastReports.map((r) => renderReport(r, anyViolated && !!currentExample?.fixId)).join("");
   }
 }
 
-/* ---------------- verification ---------------- */
+resultsEl.addEventListener("click", async (e) => {
+  const target = (e.target as HTMLElement).closest<HTMLElement>("button");
+  if (!target) return;
+  if (target.classList.contains("js-load-fix") && currentExample?.fixId) {
+    selectExample(currentExample.fixId, true);
+  } else if (target.classList.contains("js-view-test")) {
+    activeTab = "test";
+    renderResults();
+    resultsEl.scrollTop = 0;
+  } else if (target.classList.contains("js-load-buggy") && target.dataset.id) {
+    activeTab = "test";
+    selectExample(target.dataset.id, true);
+  } else if (target.dataset.runner) {
+    testRunner = target.dataset.runner as TestRunner;
+    renderResults();
+  } else if (target.classList.contains("js-copy-test")) {
+    const code = resultsEl.querySelector(".test-code")?.textContent ?? "";
+    flash(target, (await copyText(code)) ? "Copied" : "Copy failed", "Copy");
+  }
+});
+
+/* ================================================================ verification */
 
 const SOLVER_TIMEOUT_MS = 60_000;
 let solverCrashed = false;
@@ -561,7 +681,11 @@ function withSolverWatchdog<T>(work: Promise<T>): Promise<T> {
       const msg = String(e.message || e.error || "");
       if (/RuntimeError|memory access out of bounds|Aborted|unreachable/i.test(msg)) {
         solverCrashed = true;
-        reject(new Error(`Z3 WASM worker crashed: ${msg}\n\nThis flow triggers an internal Z3 error in the browser build. Try a different k, simplify the flow, or verify locally with \`npx invar-ts verify\`. Reload the page to restart the solver.`));
+        reject(
+          new Error(
+            `Z3 WASM worker crashed: ${msg}\n\nThis flow triggers an internal Z3 error in the browser build. Try a different k, simplify the flow, or verify locally with \`npx invar-ts verify\`. Reload the page to restart the solver.`,
+          ),
+        );
       }
     };
     window.addEventListener("error", onError);
@@ -577,15 +701,19 @@ function withSolverWatchdog<T>(work: Promise<T>): Promise<T> {
 }
 
 async function runVerification() {
+  if (solving) return;
+  solving = true;
   verifyBtn.disabled = true;
-  verifyBtn.classList.add("busy");
-  lastError = null;
+  resultsEl.classList.add("busy");
   timingLabelEl.textContent = "solving…";
+  if (lastReports.length === 0) renderResults();
+  const exampleAtStart = currentExample;
+  const codeAtStart = editor.value;
   try {
     const start = performance.now();
     const kInduction = Number(kSelect.value) || 3;
     const reports = await withSolverWatchdog(
-      verifyFlowSourceWithBackend(editor.value, backend, currentExample.fileName, {
+      verifyFlowSourceWithBackend(codeAtStart, backend, currentFileName(), {
         kInduction,
         maxDepth: 8,
         checkReachability: true,
@@ -594,70 +722,116 @@ async function runVerification() {
     );
     const elapsed = Math.round(performance.now() - start);
     lastReports = reports;
-    timingLabelEl.textContent = `verified in ${elapsed} ms · k=${kInduction}`;
-    setStatus("ready", "Z3 WASM ready");
+    lastError = null;
+    timingLabelEl.textContent = `${elapsed} ms · k=${kInduction}`;
+    setStatus("ready", "Z3 WebAssembly ready");
+    if (exampleAtStart && codeAtStart === exampleAtStart.code) {
+      const violated = reports.some((r) => r.results.some((x) => x.status === "violated"));
+      presetOutcome.set(exampleAtStart.id, violated ? "violated" : "proven");
+      renderPresets();
+    }
   } catch (err) {
     lastReports = [];
     lastError = err instanceof Error ? err.message : String(err);
     timingLabelEl.textContent = "error";
-    if (solverCrashed) setStatus("error", "Z3 worker crashed");
+    if (solverCrashed) setStatus("error", "Z3 worker crashed — reload to restart");
   } finally {
+    solving = false;
     verifyBtn.disabled = false;
-    verifyBtn.classList.remove("busy");
-    renderResults(true);
-    resultsBodyEl.scrollTop = 0;
+    resultsEl.classList.remove("busy");
+    renderResults();
+    resultsEl.scrollTop = 0;
   }
 }
 
-verifyBtn.addEventListener("click", () => {
-  void runVerification();
-});
+/* ================================================================ chrome */
 
-kSelect.addEventListener("change", () => {
-  void runVerification();
-});
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  }
+}
+
+function flash(el: HTMLElement, text: string, restore: string, ms = 1400) {
+  el.textContent = text;
+  window.setTimeout(() => {
+    el.textContent = restore;
+  }, ms);
+}
+
+function setStatus(state: "loading" | "ready" | "error", text: string) {
+  z3StatusEl.className = `z3-status ${state}`;
+  z3StatusTextEl.textContent = text;
+}
+
+function encodeCodeToHash(code: string): string {
+  const bytes = new TextEncoder().encode(code);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function decodeCodeFromHash(hashVal: string): string | null {
+  try {
+    const padded = hashVal.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((hashVal.length + 3) % 4);
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+verifyBtn.addEventListener("click", () => void runVerification());
+kSelect.addEventListener("change", () => void runVerification());
 
 tabProofBtn.addEventListener("click", () => {
   activeTab = "proof";
-  renderResults(true);
+  renderResults();
 });
-
 tabTestBtn.addEventListener("click", () => {
   activeTab = "test";
-  renderResults(true);
+  renderResults();
 });
 
 shareBtn.addEventListener("click", async () => {
-  const isModified = editor.value !== currentExample.code;
-  const hash = isModified ? `#code=${encodeCodeToHash(editor.value)}` : `#ex=${encodeURIComponent(currentExample.id)}`;
+  const isModified = currentExample === null || editor.value !== currentExample.code;
+  const hash = isModified ? `#code=${encodeCodeToHash(editor.value)}` : `#ex=${encodeURIComponent(currentExample!.id)}`;
   const url = `${window.location.origin}${window.location.pathname}${hash}`;
   history.replaceState(null, "", hash);
-  flash(shareBtn, (await copyText(url)) ? "Link copied ✓" : "Copy failed", "Copy Share Link", 1600);
+  flash(shareBtn, (await copyText(url)) ? "Link copied" : "Copy failed", "Copy link");
 });
 
-quickstartBtn.addEventListener("click", async () => {
-  const hint = quickstartBtn.querySelector<HTMLElement>(".copy-hint")!;
+installBtn.addEventListener("click", async () => {
   const ok = await copyText("npx invar-ts init");
-  quickstartBtn.classList.toggle("copied", ok);
-  hint.textContent = ok ? "copied" : "failed";
+  installBtn.classList.toggle("copied", ok);
+  installHintEl.textContent = ok ? "Copied" : "Failed";
   window.setTimeout(() => {
-    quickstartBtn.classList.remove("copied");
-    hint.textContent = "copy";
-  }, 1500);
+    installBtn.classList.remove("copied");
+    installHintEl.textContent = "Copy";
+  }, 1400);
 });
 
 async function boot() {
-  renderExampleButtons();
-
   const hash = window.location.hash.slice(1);
-  if (hash.startsWith("code=")) {
-    const decoded = decodeCodeFromHash(hash.slice(5));
-    if (decoded) {
-      setEditorValue(decoded);
-      fileLabelEl.textContent = "custom.flow.ts";
-    } else {
-      selectExample(EXAMPLES[0].id, false);
-    }
+  const decoded = hash.startsWith("code=") ? decodeCodeFromHash(hash.slice(5)) : null;
+  if (decoded !== null) {
+    currentExample = null;
+    fileLabelEl.textContent = "custom.flow.ts";
+    setEditorValue(decoded);
+    renderPresets();
   } else if (hash.startsWith("ex=")) {
     selectExample(decodeURIComponent(hash.slice(3)), false);
   } else {
@@ -670,15 +844,14 @@ async function boot() {
         "SharedArrayBuffer is unavailable in this browser context. Reload once so the COOP/COEP service worker activates, or open over HTTPS/localhost.",
       );
     }
-    setStatus("loading", "Loading Z3 WASM…");
+    setStatus("loading", "Loading Z3 WebAssembly…");
     await backend.warmup();
-    setStatus("ready", "Z3 WASM ready");
+    setStatus("ready", "Z3 WebAssembly ready");
     await runVerification();
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    setStatus("error", "WASM unavailable");
-    lastError = msg;
-    renderResults(true);
+    setStatus("error", "Z3 WebAssembly unavailable");
+    lastError = err instanceof Error ? err.message : String(err);
+    renderResults();
   }
 }
 
