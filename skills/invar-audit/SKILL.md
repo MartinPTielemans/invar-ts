@@ -60,10 +60,12 @@ For every `✗ VIOLATED` invariant, walk Z3's shortest trace step-by-step agains
    - **If NO (real bug confirmed!):** Every step in Z3's trace corresponds to real reachable code.
 
 ### Step 5 — Prove the Minimal Defensive Fix
-1. Copy the model to `<name>.fixed.flow.ts` and add the minimal guard/lock/canonicalization you plan to recommend.
-2. Run `invar_verify` on `<name>.fixed.flow.ts` and confirm:
-   - All target invariants are **`✓ PROVEN`** (1-induction or `k`-induction across all inputs and unbounded steps).
-   - **Zero dead transitions** (the fix didn't break legitimate flows).
+1. Prefer a **single parameterized file** with `params: { fixEnabled: { type: "bool" } }` rather than duplicating into `<name>.fixed.flow.ts`:
+   - Run `invar verify <name>.flow.ts --assume fixEnabled=false` to reproduce the JS-replay-confirmed counterexample.
+   - Run `invar verify <name>.flow.ts --assume fixEnabled=true` to prove the minimal defensive guard/lock/canonicalization.
+2. Confirm:
+   - All target invariants are **`✓ PROVEN`** across all free params/inputs and unbounded steps (watch for `(vacuous under --assume)` on gated helper lemmas).
+   - **Zero dead transitions** — and review any `⚠ ANTI-VACUITY ... disabled by --assume` line to ensure your fix did not accidentally kill a legitimate workflow!
 3. Optionally export a regression test with `invar_generate_test` (`--emit-tests`) or bind production code via `createConformanceTracker` (`invar-ts/test`).
 
 ## Output Format for Audit Findings

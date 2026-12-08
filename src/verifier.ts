@@ -1621,7 +1621,13 @@ async function verifySingleFlow(
           if (lbl) poolMap.set(pe, { label: lbl, preExpr: pe });
         }
         for (const c of active) poolMap.set(c.preExpr, { label: c.label, preExpr: c.preExpr });
-        const sortedPool = Array.from(poolMap.values()).sort((a, b) => a.label.length - b.label.length);
+        const isQuant = (lbl: string) => lbl.includes(".every(");
+        const sortedPool = Array.from(poolMap.values()).sort((a, b) => {
+          const qa = isQuant(a.label) ? 0 : 1;
+          const qb = isQuant(b.label) ? 0 : 1;
+          if (qa !== qb) return qa - qb;
+          return a.label.length - b.label.length;
+        });
         for (const u of activeUserInvs) {
           const minimal = [...sortedPool];
           for (let k = minimal.length - 1; k >= 0; k--) {

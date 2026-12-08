@@ -150,7 +150,8 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6, kIn
       if (unreachDueToExcl.length > 0) notes.push(`${unreachDueToExcl.length} unreachable due to exclusions: ${unreachDueToExcl.map((d) => d.transition).join(", ")}`);
       if (notes.length > 0) {
         const activeReachable = r.reachability.length - dead.length - disabledByAssume.length - disabledByExclude.length - unreachDueToExcl.length;
-        console.log(`  ${c.g}✓ ANTI-VACUITY${c.r}  ${activeReachable}/${r.reachability.length} reachable (${notes.join("; ")})`);
+        const badge = disabledByAssume.length > 0 ? `${c.y}⚠ ANTI-VACUITY${c.r}` : `${c.g}✓ ANTI-VACUITY${c.r}`;
+        console.log(`  ${badge}  ${activeReachable}/${r.reachability.length} reachable (${notes.join("; ")})`);
       }
       dead.forEach((d) => console.log(`  ${c.y}⚠ DEAD TRANSITION${c.r}  ${c.b}${d.transition}${c.r} ${c.d}(not reached within --max-depth ${maxDepth}; raise --max-depth if deeper)${c.r}`));
     }

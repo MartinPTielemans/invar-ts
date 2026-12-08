@@ -1065,4 +1065,46 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       `expected FK bool+enum auto-lemma, got ${JSON.stringify(rep.results[0].autoLemmas)}`,
     );
   });
+
+  test("v0.5.11: minimization prefers quantified .every(...) lemmas over unrolled per-index clauses", async () => {
+    const src = `
+      import { defineFlow } from "invar-ts";
+      export const QuantOverUnrolledFlow = defineFlow({
+        name: "QuantOverUnrolledFlow",
+        states: ["active"] as const,
+        records: {
+          items: { count: 2, initial: () => ({ active: false, authorized: false }) },
+        },
+        initial: () => ({ status: "active" as const, badUse: false }),
+        invariants: {
+          noBadUse: ({ s }) => !s.badUse,
+        },
+        transitions: (t) => ({
+          activate: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "items" } },
+            guard: ({ records, args }) => !records.items[args.id].active,
+            apply: ({ s }) => ({ ...s }),
+            applyRecords: { items: { at: ({ args }) => args.id, update: () => ({ active: true, authorized: true }) } },
+          }),
+          useItem: t.on({
+            from: ["active"],
+            args: { id: { type: "index", record: "items" } },
+            guard: ({ records, args }) => records.items[args.id].active,
+            apply: ({ s, records, args }) => ({
+              ...s,
+              badUse: s.badUse || !records.items[args.id].authorized,
+            }),
+          }),
+        }),
+      });
+    `;
+    const [rep] = await verifyFlowSource(src, "quant-over-unrolled.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(rep.results[0].status, "proven");
+    assert.equal(rep.results[0].proofMethod, "houdini-synthesis");
+    assert.ok(
+      rep.results[0].autoLemmas?.length === 1 && rep.results[0].autoLemmas[0].includes("records.items.every("),
+      `expected single quantified auto-lemma, got ${JSON.stringify(rep.results[0].autoLemmas)}`,
+    );
+  });
 });
