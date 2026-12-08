@@ -281,7 +281,9 @@ function renderResults() {
         r.status === "proven"
           ? r.proofMethod === "k-induction"
             ? `∀ inputs, ∞ steps · ${r.kInductionDepth}-induction · ${r.durationMs}ms`
-            : `∀ inputs, ∞ steps · 1-induction · ${r.durationMs}ms`
+            : r.proofMethod === "houdini-synthesis" && r.autoLemmas?.length
+              ? `∀ inputs, ∞ steps · auto-lemma (${r.autoLemmas.join(", ")}) · ${r.durationMs}ms`
+              : `∀ inputs, ∞ steps · 1-induction · ${r.durationMs}ms`
           : `${r.durationMs}ms`;
 
       let detailHtml = "";

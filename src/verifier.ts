@@ -32,8 +32,10 @@ export interface InvariantResult {
   name: string;
   source: string;
   status: "proven" | "violated" | "not_inductive";
-  proofMethod?: "1-induction" | "k-induction";
+  proofMethod?: "1-induction" | "k-induction" | "houdini-synthesis";
   kInductionDepth?: number;
+  autoLemmas?: string[];
+  suggestedLemmas?: string[];
   durationMs: number;
   trace?: { params: Record<string, string | number | boolean>; initial: DecodedSnapshot; steps: TraceStep[] };
   replay?: ReplayResult;
@@ -505,6 +507,176 @@ async function verifySingleFlow(
       return null;
     };
 
+    const tryHoudiniSynthesis = async (
+      inv: ParsedInvariant,
+      beforeVals?: Map<string, string>,
+    ): Promise<{ proven: boolean; lemmas: string[]; suggestions: string[] }> => {
+      if (!beforeVals) return { proven: false, lemmas: [], suggestions: [] };
+
+      type ScalarEntry = { label: string; kind: "int" | "bool" | "enum"; preVar: string; postVar: string; rawVal: string | undefined };
+      const scalars: ScalarEntry[] = [];
+      for (const f of flow.fields) {
+        if (f.kind === "int" || f.kind === "bool" || f.kind === "enum") {
+          scalars.push({ label: `s.${f.name}`, kind: f.kind, preVar: pre.s[f.name], postVar: post.s[f.name], rawVal: beforeVals.get(pre.s[f.name]) });
+        }
+      }
+      for (const g of flow.actors) {
+        for (let i = 0; i < g.count; i++) {
+          for (const f of g.fields) {
+            if (f.kind === "int" || f.kind === "bool" || f.kind === "enum") {
+              const preVar = pre.actors[g.name][i][f.name];
+              scalars.push({
+                label: `actors.${g.name}[${i}].${f.name}`,
+                kind: f.kind,
+                preVar,
+                postVar: post.actors[g.name][i][f.name],
+                rawVal: beforeVals.get(preVar),
+              });
+            }
+          }
+        }
+      }
+      for (const r of flow.records) {
+        for (let i = 0; i < r.count; i++) {
+          for (const f of r.fields) {
+            if (f.kind === "int" || f.kind === "bool" || f.kind === "enum") {
+              const preVar = pre.records[r.name][i][f.name];
+              scalars.push({
+                label: `records.${r.name}[${i}].${f.name}`,
+                kind: f.kind,
+                preVar,
+                postVar: post.records[r.name][i][f.name],
+                rawVal: beforeVals.get(preVar),
+              });
+            }
+          }
+        }
+      }
+
+      type CandLemma = { label: string; preExpr: string; postExpr: string };
+      const cands: CandLemma[] = [];
+      const ints = scalars.filter((x) => x.kind === "int").slice(0, 14);
+      const bools = scalars.filter((x) => x.kind === "bool").slice(0, 12);
+      const enums = scalars.filter((x) => x.kind === "enum").slice(0, 10);
+
+      for (const a of ints) {
+        const av = parseSmtInt(a.rawVal ?? "0");
+        if (av < 0 && cands.length < 32) {
+          cands.push({ label: `${a.label} >= 0`, preExpr: `(>= ${a.preVar} 0)`, postExpr: `(>= ${a.postVar} 0)` });
+        }
+        if (av < 1 && cands.length < 32) {
+          cands.push({ label: `${a.label} >= 1`, preExpr: `(>= ${a.preVar} 1)`, postExpr: `(>= ${a.postVar} 1)` });
+        }
+        for (const b of ints) {
+          if (a === b) continue;
+          const bv = parseSmtInt(b.rawVal ?? "0");
+          if (av >= bv && cands.length < 44) {
+            cands.push({ label: `${a.label} <= ${b.label}`, preExpr: `(<= ${a.preVar} ${b.preVar})`, postExpr: `(<= ${a.postVar} ${b.postVar})` });
+          }
+          if (av >= bv && cands.length < 52) {
+            cands.push({ label: `${a.label} < ${b.label}`, preExpr: `(< ${a.preVar} ${b.preVar})`, postExpr: `(< ${a.postVar} ${b.postVar})` });
+          }
+          // Guarded relational lemmas: !flag || a < b, !flag || a <= b (essential for revocation/version proofs)
+          for (const fl of bools) {
+            if (cands.length >= 88) break;
+            if (fl.rawVal === "true") {
+              if (av >= bv) {
+                cands.push({ label: `!${fl.label} || ${a.label} < ${b.label}`, preExpr: `(=> ${fl.preVar} (< ${a.preVar} ${b.preVar}))`, postExpr: `(=> ${fl.postVar} (< ${a.postVar} ${b.postVar}))` });
+              }
+              if (av > bv) {
+                cands.push({ label: `!${fl.label} || ${a.label} <= ${b.label}`, preExpr: `(=> ${fl.preVar} (<= ${a.preVar} ${b.preVar}))`, postExpr: `(=> ${fl.postVar} (<= ${a.postVar} ${b.postVar}))` });
+              }
+            } else if (fl.rawVal === "false") {
+              if (av >= bv) {
+                cands.push({ label: `${fl.label} || ${a.label} < ${b.label}`, preExpr: `(=> (not ${fl.preVar}) (< ${a.preVar} ${b.preVar}))`, postExpr: `(=> (not ${fl.postVar}) (< ${a.postVar} ${b.postVar}))` });
+              }
+            }
+          }
+        }
+        for (const p of flow.params) {
+          if (p.kind !== "int") continue;
+          const pv = parseSmtInt(beforeVals.get(pNames[p.name]) ?? "0");
+          if (av > pv && cands.length < 96) {
+            cands.push({ label: `${a.label} <= p.${p.name}`, preExpr: `(<= ${a.preVar} ${pNames[p.name]})`, postExpr: `(<= ${a.postVar} ${pNames[p.name]})` });
+          }
+        }
+      }
+      for (const a of bools) {
+        if (a.rawVal !== "true") continue;
+        for (const b of bools) {
+          if (a === b || b.rawVal !== "false") continue;
+          if (cands.length < 112) {
+            cands.push({ label: `!${a.label} || ${b.label}`, preExpr: `(=> ${a.preVar} ${b.preVar})`, postExpr: `(=> ${a.postVar} ${b.postVar})` });
+          }
+        }
+      }
+      for (const e of enums) {
+        const idx = parseSmtInt(e.rawVal ?? "0");
+        const sym = enc.symbolTable[idx];
+        if (sym !== undefined && cands.length < 120) {
+          cands.push({ label: `${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(not (= ${e.preVar} ${smtInt(idx)}))`, postExpr: `(not (= ${e.postVar} ${smtInt(idx)}))` });
+        }
+      }
+      if (cands.length === 0) return { proven: false, lemmas: [], suggestions: [] };
+
+      // Step 1: filter to candidates that hold at init
+      const baseChecks = await backend.runBatch(
+        sharedPreamble,
+        cands.map((c) => ({ assertions: [...initAsserts, `(not ${c.preExpr})`] })),
+      );
+      let active = cands.filter((_, idx) => baseChecks[idx].status === "unsat");
+      const basePassingLabels = active.slice(0, 3).map((c) => c.label);
+      if (active.length === 0) return { proven: false, lemmas: [], suggestions: [] };
+
+      // Step 2: Houdini fixed-point 1-induction over (provenInvs ∪ active)
+      const provenPreExprs = provenInvs.map((pi) => enc.invariantExpr(pi, pre, pNames));
+      let houdiniConverged = false;
+      const maxRounds = Math.min(active.length + 1, 20);
+      for (let round = 0; round < maxRounds && active.length > 0; round++) {
+        const hypPre = smtAnd([...provenPreExprs, ...active.map((c) => c.preExpr)]);
+        const stepChecks = await backend.runBatch(
+          sharedPreamble,
+          active.map((c) => ({
+            decls: allArgDecls,
+            assertions: [hypPre, smtOr(actionTransExprs), `(not ${c.postExpr})`],
+          })),
+        );
+        const next = active.filter((_, idx) => stepChecks[idx].status === "unsat");
+        if (next.length === active.length) {
+          houdiniConverged = true;
+          break;
+        }
+        active = next;
+      }
+
+      if (!houdiniConverged || active.length === 0) {
+        return { proven: false, lemmas: [], suggestions: basePassingLabels };
+      }
+
+      // Step 3: check if (provenInvs ∪ active ∪ inv) now proves inv inductively!
+      const invPre = enc.invariantExpr(inv, pre, pNames);
+      const invPost = enc.invariantExpr(inv, post, pNames);
+      const [checkTarget] = await backend.runBatch(sharedPreamble, [{
+        decls: allArgDecls,
+        assertions: [smtAnd([...provenPreExprs, ...active.map((c) => c.preExpr), invPre]), smtOr(actionTransExprs), `(not ${invPost})`],
+      }]);
+      if (checkTarget.status === "unsat") {
+        // Greedily minimize to only the lemmas required to prove inv
+        const minimal = [...active];
+        for (let k = minimal.length - 1; k >= 0; k--) {
+          const without = minimal.filter((_, j) => j !== k);
+          const [r] = await backend.runBatch(sharedPreamble, [{
+            decls: allArgDecls,
+            assertions: [smtAnd([...provenPreExprs, ...without.map((c) => c.preExpr), invPre]), smtOr(actionTransExprs), `(not ${invPost})`],
+          }]);
+          if (r.status === "unsat") minimal.splice(k, 1);
+        }
+        return { proven: true, lemmas: minimal.map((c) => c.label), suggestions: [] };
+      }
+
+      return { proven: false, lemmas: [], suggestions: active.slice(0, 3).map((c) => c.label) };
+    };
+
     results = [];
     for (let i = 0; i < flow.invariants.length; i++) {
       const inv = flow.invariants[i];
@@ -537,24 +709,34 @@ async function verifySingleFlow(
             });
           } else {
             const f = indFail.get(i);
-            const inst = f ? enc.actionInstances[f.aIdx] : undefined;
-            results.push({
-              name: inv.name, source: inv.source, status: "not_inductive", durationMs: Math.round(performance.now() - t0),
-              ...(f && inst
-                ? {
-                    inductiveWitness: {
-                      action: inst.t.name, actorLabel: inst.label || undefined,
-                      args: enc.decodeValuesToArgs(f.vals, inst.t, actionArgNames[f.aIdx]),
-                      params: enc.decodeValuesToParams(f.vals, pNames),
-                      before: enc.decodeValuesToSnapshot(f.vals, pre),
-                      after: enc.decodeValuesToSnapshot(f.vals, post),
-                    },
-                  }
-                : {}),
-              repairHint: inst
-                ? `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close. Add a helper invariant ruling out the spurious before-state of "${inst.t.name}" or raise --k-induction.`
-                : `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close.`,
-            });
+            const synth = await tryHoudiniSynthesis(inv, f?.vals);
+            if (synth.proven) {
+              results.push({
+                name: inv.name, source: inv.source, status: "proven", proofMethod: "houdini-synthesis",
+                autoLemmas: synth.lemmas, durationMs: Math.round(performance.now() - t0),
+              });
+            } else {
+              const inst = f ? enc.actionInstances[f.aIdx] : undefined;
+              const sugTxt = synth.suggestions.length > 0 ? ` Candidate helper(s): ${synth.suggestions.join(", ")}.` : "";
+              results.push({
+                name: inv.name, source: inv.source, status: "not_inductive", durationMs: Math.round(performance.now() - t0),
+                ...(synth.suggestions.length > 0 ? { suggestedLemmas: synth.suggestions } : {}),
+                ...(f && inst
+                  ? {
+                      inductiveWitness: {
+                        action: inst.t.name, actorLabel: inst.label || undefined,
+                        args: enc.decodeValuesToArgs(f.vals, inst.t, actionArgNames[f.aIdx]),
+                        params: enc.decodeValuesToParams(f.vals, pNames),
+                        before: enc.decodeValuesToSnapshot(f.vals, pre),
+                        after: enc.decodeValuesToSnapshot(f.vals, post),
+                      },
+                    }
+                  : {}),
+                repairHint: inst
+                  ? `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close. Add a helper invariant ruling out the spurious before-state of "${inst.t.name}" or raise --k-induction.${sugTxt}`
+                  : `No counterexample within ${maxDepth} steps, and k-induction (k<=${Math.min(kInduction, maxDepth)}) did not close.${sugTxt}`,
+              });
+            }
           }
         }
       }

@@ -22,7 +22,11 @@ const rowEq = (a: Record<string, string | number | boolean>, b: Record<string, s
   return keys.length === Object.keys(b).length && keys.every((k) => a[k] === b[k]);
 };
 const fmtSnap = (snap: DecodedSnapshot, prev?: DecodedSnapshot) => {
-  const parts = [fmtObj(snap.s)];
+  const sObj = prev
+    ? Object.fromEntries(Object.entries(snap.s).filter(([k, v]) => prev.s[k] !== v))
+    : snap.s;
+  const parts: string[] = [];
+  if (!prev || Object.keys(sObj).length > 0) parts.push(fmtObj(sObj));
   if (snap.actors) {
     const groups = Object.entries(snap.actors)
       .map(([g, l]) => {
@@ -47,7 +51,7 @@ const fmtSnap = (snap: DecodedSnapshot, prev?: DecodedSnapshot) => {
       .filter((x): x is string => x !== null);
     if (tables.length > 0) parts.push(`${c.d}${tables.join(" ")}${c.r}`);
   }
-  return parts.join(" ");
+  return parts.length > 0 ? parts.join(" ") : `${c.d}(unchanged)${c.r}`;
 };
 const fmtCall = (action: string, actor?: string, args?: Record<string, string | number | boolean>) =>
   `${actor ? `[${actor}] ` : ""}${action}(${args ? Object.entries(args).map(([k, v]) => `${k}=${typeof v === "string" ? JSON.stringify(v) : v}`).join(",") : ""})`;
@@ -66,7 +70,11 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
 
   for (const res of r.results) {
     if (res.status === "proven") {
-      const kTag = res.proofMethod === "k-induction" ? ` · ${res.kInductionDepth}-induction` : "";
+      const kTag = res.proofMethod === "k-induction"
+        ? ` · ${res.kInductionDepth}-induction`
+        : res.proofMethod === "houdini-synthesis" && res.autoLemmas?.length
+          ? ` · auto-lemma: ${res.autoLemmas.join(", ")}`
+          : "";
       console.log(`  ${c.g}✓ PROVEN${c.r}  ${c.b}${res.name}${c.r} ${c.d}(∀ params/inputs, ∞ steps${kTag} · ${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
     } else if (res.status === "violated") {
       console.log(`  ${c.red}✗ VIOLATED${c.r}  ${c.b}${res.name}${c.r} ${c.d}(${res.durationMs}ms)${c.r}${quiet ? "" : `\n    ${c.d}rule: ${res.source}${c.r}`}`);
@@ -86,6 +94,9 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6) {
       if (res.inductiveWitness) {
         const w = res.inductiveWitness;
         console.log(`    ${c.d}spurious step: ${fmtCall(w.action, w.actorLabel, w.args)} from ${fmtSnap(w.before)}${c.r}`);
+      }
+      if (res.suggestedLemmas?.length) {
+        console.log(`    ${c.cy}suggested helper(s):${c.r} ${res.suggestedLemmas.join(", ")}`);
       }
     }
   }

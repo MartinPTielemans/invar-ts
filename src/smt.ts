@@ -493,175 +493,262 @@ export function createSmtEncoder(flow: ParsedFlow) {
     ];
   }
 
-  // Static sound interval inference for int fields whose initial value and every transition write
-  // come solely from bounded literals, constants, index args, or bounded int args/params.
+  // Static sound interval inference (supports both bounded [lo, hi] and half-bounded [lo, +Inf]
+  // such as monotonic counters, clocks, and actor/record snapshots copied from counters).
   type Interval = [number, number];
-  const joinInterval = (a: Interval | null, b: Interval | null): Interval | null =>
-    a && b ? [Math.min(a[0], b[0]), Math.max(a[1], b[1])] : null;
+  const TOP_IV: Interval = [-Infinity, Infinity];
+  const isTop = (iv: Interval) => iv[0] === -Infinity && iv[1] === Infinity;
+  const joinInterval = (a: Interval, b: Interval): Interval => [Math.min(a[0], b[0]), Math.max(a[1], b[1])];
+  const addInterval = (a: Interval, b: Interval): Interval => {
+    const lo = Number.isFinite(a[0]) && Number.isFinite(b[0]) ? a[0] + b[0] : -Infinity;
+    const hi = Number.isFinite(a[1]) && Number.isFinite(b[1]) ? a[1] + b[1] : Infinity;
+    return [Number.isSafeInteger(lo) ? lo : -Infinity, Number.isSafeInteger(hi) ? hi : Infinity];
+  };
+
+  const stateFieldBounds = new Map<string, Interval>();
+  const actorFieldBounds = new Map<string, Map<string, Interval>>();
+  const recordFieldBounds = new Map<string, Map<string, Interval>>();
 
   function exprInterval(
     expr: ts.Expression,
-    ctx: { bindings: CtxBindings; args: ParsedTransition["args"]; selfObj?: string; selfField?: string; indexRange?: Interval; actorIndexRange?: Interval },
-  ): Interval | null {
+    ctx: {
+      bindings: CtxBindings;
+      args: ParsedTransition["args"];
+      locals?: LocalBinding[];
+      actorGroup?: string;
+      currentRecordName?: string;
+      indexRange?: Interval;
+      actorIndexRange?: Interval;
+    },
+  ): Interval {
     const e = unwrap(expr);
     if (ts.isNumericLiteral(e)) { const n = Number(e.text); return [n, n]; }
     if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(e.operand)) {
       const n = -Number(e.operand.text); return [n, n];
     }
     if (ts.isIdentifier(e)) {
-      if (e.text in flow.consts && typeof flow.consts[e.text] === "number") {
-        const n = flow.consts[e.text] as number; return [n, n];
+      const locIdx = ctx.locals ? ctx.locals.findIndex((l) => l.name === e.text) : -1;
+      if (locIdx >= 0) {
+        return exprInterval(ctx.locals![locIdx].init, { ...ctx, locals: ctx.locals!.slice(0, locIdx) });
       }
       if (ctx.bindings.index === e.text && ctx.indexRange) return ctx.indexRange;
       if (ctx.bindings.actorIndex === e.text && ctx.actorIndexRange) return ctx.actorIndexRange;
-      return null;
+      if (e.text in flow.consts && typeof flow.consts[e.text] === "number") {
+        const n = flow.consts[e.text] as number; return [n, n];
+      }
+      return TOP_IV;
     }
     if (ts.isConditionalExpression(e)) {
       return joinInterval(exprInterval(e.whenTrue, ctx), exprInterval(e.whenFalse, ctx));
     }
-    if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PercentToken) {
-      const modIv = exprInterval(e.right, ctx);
-      if (modIv && modIv[0] === modIv[1] && modIv[0] > 0) {
-        return [0, modIv[0] - 1];
+    if (ts.isBinaryExpression(e)) {
+      if (e.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+        return addInterval(exprInterval(e.left, ctx), exprInterval(e.right, ctx));
       }
-    }
-    if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(unwrap(e.expression))) {
-      const root = (unwrap(e.expression) as ts.Identifier).text;
-      const prop = e.name.text;
-      if (root === ctx.bindings.args) {
-        const a = ctx.args.find((x) => x.name === prop);
-        if (!a) return null;
-        if (a.kind === "index") {
-          const cnt = recordCountMap.get(a.record!);
-          return cnt !== undefined && cnt > 0 ? [0, cnt - 1] : null;
+      if (e.operatorToken.kind === ts.SyntaxKind.PercentToken) {
+        const modIv = exprInterval(e.right, ctx);
+        if (modIv[0] === modIv[1] && modIv[0] > 0) {
+          const leftIv = exprInterval(e.left, ctx);
+          return leftIv[0] >= 0 ? [0, modIv[0] - 1] : [-(modIv[0] - 1), modIv[0] - 1];
         }
-        if (a.kind === "int" && a.min !== undefined && a.max !== undefined) return [a.min, a.max];
-        return null;
       }
-      if (root === ctx.bindings.p) {
-        const p = flow.params.find((x) => x.name === prop);
-        if (p && p.kind === "int" && p.min !== undefined && p.max !== undefined) return [p.min, p.max];
-        return null;
-      }
-      // Self-read (e.g. `cond ? args.id : record.creator`) preserves the existing interval
-      if (ctx.selfObj && root === ctx.selfObj && prop === ctx.selfField) return [Infinity, -Infinity];
+      return TOP_IV;
     }
-    return null;
-  }
-
-  function mergeFieldWrites(
-    initInterval: Interval | null,
-    writes: Array<{ expr: ts.Expression; bindings: CtxBindings; args: ParsedTransition["args"]; selfObj?: string; selfField?: string; indexRange?: Interval; actorIndexRange?: Interval }>,
-  ): Interval | null {
-    if (!initInterval) return null;
-    let [lo, hi] = initInterval;
-    for (const w of writes) {
-      const iv = exprInterval(w.expr, w);
-      if (!iv) return null;
-      if (iv[0] <= iv[1]) {
-        lo = Math.min(lo, iv[0]);
-        hi = Math.max(hi, iv[1]);
+    if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && ts.isIdentifier(e.expression.expression) && e.expression.expression.text === "Math") {
+      const m = e.expression.name.text;
+      if ((m === "max" || m === "min") && e.arguments.length >= 2) {
+        let acc = exprInterval(e.arguments[0], ctx);
+        for (let ai = 1; ai < e.arguments.length; ai++) {
+          const b = exprInterval(e.arguments[ai], ctx);
+          acc = m === "max"
+            ? [Math.max(acc[0], b[0]), Math.max(acc[1], b[1])]
+            : [Math.min(acc[0], b[0]), Math.min(acc[1], b[1])];
+        }
+        return acc;
       }
     }
-    return [lo, hi];
+    if (ts.isPropertyAccessExpression(e)) {
+      const prop = e.name.text;
+      const base = unwrap(e.expression);
+      if (ts.isElementAccessExpression(base)) {
+        const coll = unwrap(base.expression);
+        if (ts.isPropertyAccessExpression(coll) && ts.isIdentifier(unwrap(coll.expression))) {
+          const root = (unwrap(coll.expression) as ts.Identifier).text;
+          const tbl = coll.name.text;
+          if (root === ctx.bindings.records) return recordFieldBounds.get(tbl)?.get(prop) ?? TOP_IV;
+          if (root === ctx.bindings.actors) return actorFieldBounds.get(tbl)?.get(prop) ?? TOP_IV;
+        }
+        return TOP_IV;
+      }
+      if (ts.isIdentifier(base)) {
+        const root = base.text;
+        if (root === ctx.bindings.args) {
+          const a = ctx.args.find((x) => x.name === prop);
+          if (!a) return TOP_IV;
+          if (a.kind === "index") {
+            const cnt = recordCountMap.get(a.record!);
+            return cnt !== undefined && cnt > 0 ? [0, cnt - 1] : TOP_IV;
+          }
+          if (a.kind === "int") return [a.min ?? -Infinity, a.max ?? Infinity];
+          return TOP_IV;
+        }
+        if (root === ctx.bindings.p) {
+          const p = flow.params.find((x) => x.name === prop);
+          if (p && p.kind === "int") return [p.min ?? -Infinity, p.max ?? Infinity];
+          return TOP_IV;
+        }
+        if (root === ctx.bindings.s) return stateFieldBounds.get(prop) ?? TOP_IV;
+        if (root === ctx.bindings.actor && ctx.actorGroup) return actorFieldBounds.get(ctx.actorGroup)?.get(prop) ?? TOP_IV;
+        if (root === ctx.bindings.record && ctx.currentRecordName) return recordFieldBounds.get(ctx.currentRecordName)?.get(prop) ?? TOP_IV;
+      }
+    }
+    return TOP_IV;
   }
 
-  const stateFieldBounds = new Map<string, Interval>();
+  // Initialize bounds from initial values
   for (const f of flow.fields) {
-    if (f.kind !== "int" || !writtenStateFields.has(f.name)) continue;
-    const initIv: Interval | null = typeof f.initialLiteral === "number"
+    if (f.kind !== "int") continue;
+    const initIv: Interval = typeof f.initialLiteral === "number"
       ? [f.initialLiteral, f.initialLiteral]
       : f.initialExpr
         ? exprInterval(f.initialExpr, { bindings: { p: flow.initialParamName ?? "p" }, args: [] })
-        : null;
-    const writes = flow.transitions
-      .filter((t) => f.name in t.apply.updates)
-      .map((t) => ({
-        expr: t.apply.updates[f.name],
-        bindings: t.apply.bindings,
-        args: t.args,
-        selfObj: t.apply.bindings.s,
-        selfField: f.name,
-        actorIndexRange: t.actorGroup ? ([0, (flow.actors.find((a) => a.name === t.actorGroup)?.count ?? 1) - 1] as Interval) : undefined,
-      }));
-    const b = mergeFieldWrites(initIv, writes);
-    if (b) stateFieldBounds.set(f.name, b);
+        : TOP_IV;
+    stateFieldBounds.set(f.name, initIv);
   }
-
-  const actorFieldBounds = new Map<string, Map<string, Interval>>();
   for (const g of flow.actors) {
     const m = new Map<string, Interval>();
     for (const f of g.fields) {
-      if (f.kind !== "int" || !writtenActorFields.get(g.name)?.has(f.name)) continue;
-      const initIv: Interval | null = typeof f.initialLiteral === "number" ? [f.initialLiteral, f.initialLiteral] : null;
-      const writes = flow.transitions
-        .filter((t) => t.actorGroup === g.name && t.applyActor && f.name in t.applyActor.updates)
-        .map((t) => ({
-          expr: t.applyActor!.updates[f.name],
-          bindings: t.applyActor!.bindings,
-          args: t.args,
-          selfObj: t.applyActor!.bindings.actor,
-          selfField: f.name,
-          actorIndexRange: [0, g.count - 1] as Interval,
-        }));
-      const b = mergeFieldWrites(initIv, writes);
-      if (b) m.set(f.name, b);
+      if (f.kind !== "int") continue;
+      m.set(f.name, typeof f.initialLiteral === "number" ? [f.initialLiteral, f.initialLiteral] : TOP_IV);
     }
     actorFieldBounds.set(g.name, m);
   }
-
-  const recordFieldBounds = new Map<string, Map<string, Interval>>();
   for (const r of flow.records) {
     const m = new Map<string, Interval>();
     for (const f of r.fields) {
-      if (f.kind !== "int" || !writtenRecordFields.get(r.name)?.has(f.name)) continue;
-      const initIv: Interval | null = typeof f.initialLiteral === "number"
+      if (f.kind !== "int") continue;
+      const initIv: Interval = typeof f.initialLiteral === "number"
         ? [f.initialLiteral, f.initialLiteral]
         : f.initialExpr
           ? exprInterval(f.initialExpr, {
               bindings: r.indexParamName ? { index: r.indexParamName } : {},
               args: [],
+              locals: r.initialLocals,
               indexRange: [0, r.count - 1],
             })
-          : null;
-      const writes = flow.transitions
-        .filter((t) => t.applyRecords?.[r.name] && f.name in t.applyRecords[r.name].update.updates)
-        .map((t) => ({
-          expr: t.applyRecords![r.name].update.updates[f.name],
-          bindings: t.applyRecords![r.name].update.bindings,
-          args: t.args,
-          selfObj: t.applyRecords![r.name].update.bindings.record,
-          selfField: f.name,
-          indexRange: [0, r.count - 1] as Interval,
-          actorIndexRange: t.actorGroup ? ([0, (flow.actors.find((a) => a.name === t.actorGroup)?.count ?? 1) - 1] as Interval) : undefined,
-        }));
-      const b = mergeFieldWrites(initIv, writes);
-      if (b) m.set(f.name, b);
+          : TOP_IV;
+      m.set(f.name, initIv);
     }
     recordFieldBounds.set(r.name, m);
   }
 
+  // Widening fixed-point over transition writes: guaranteed to converge to a 1-inductive post-fixpoint.
+  const widen = (prev: Interval, next: Interval, pass: number): Interval => {
+    const j = joinInterval(prev, next);
+    if (pass >= 2) {
+      return [j[0] < prev[0] ? -Infinity : j[0], j[1] > prev[1] ? Infinity : j[1]];
+    }
+    return j;
+  };
+  const totalIntFields =
+    stateFieldBounds.size +
+    Array.from(actorFieldBounds.values()).reduce((acc, m) => acc + m.size, 0) +
+    Array.from(recordFieldBounds.values()).reduce((acc, m) => acc + m.size, 0);
+  const maxPasses = totalIntFields * 2 + 6;
+  let intervalConverged = false;
+  for (let pass = 0; pass < maxPasses; pass++) {
+    let changed = false;
+    const updateMap = (map: Map<string, Interval>, name: string, rhsIv: Interval) => {
+      const prev = map.get(name) ?? TOP_IV;
+      const next = widen(prev, rhsIv, pass);
+      if (next[0] !== prev[0] || next[1] !== prev[1]) {
+        map.set(name, next);
+        changed = true;
+      }
+    };
+    for (const t of flow.transitions) {
+      const actorRange: Interval | undefined = t.actorGroup
+        ? [0, (flow.actors.find((a) => a.name === t.actorGroup)?.count ?? 1) - 1]
+        : undefined;
+      for (const [fName, expr] of Object.entries(t.apply.updates)) {
+        if (!stateFieldBounds.has(fName)) continue;
+        updateMap(
+          stateFieldBounds,
+          fName,
+          exprInterval(expr, { bindings: t.apply.bindings, args: t.args, locals: t.apply.locals, actorGroup: t.actorGroup, actorIndexRange: actorRange }),
+        );
+      }
+      if (t.actorGroup && t.applyActor) {
+        const m = actorFieldBounds.get(t.actorGroup);
+        if (m) {
+          for (const [fName, expr] of Object.entries(t.applyActor.updates)) {
+            if (!m.has(fName)) continue;
+            updateMap(
+              m,
+              fName,
+              exprInterval(expr, { bindings: t.applyActor.bindings, args: t.args, locals: t.applyActor.locals, actorGroup: t.actorGroup, actorIndexRange: actorRange }),
+            );
+          }
+        }
+      }
+      for (const [rName, rSpec] of Object.entries(t.applyRecords ?? {})) {
+        const m = recordFieldBounds.get(rName);
+        const rCnt = recordCountMap.get(rName) ?? 1;
+        if (m) {
+          for (const [fName, expr] of Object.entries(rSpec.update.updates)) {
+            if (!m.has(fName)) continue;
+            updateMap(
+              m,
+              fName,
+              exprInterval(expr, {
+                bindings: rSpec.update.bindings,
+                args: t.args,
+                locals: rSpec.update.locals,
+                actorGroup: t.actorGroup,
+                currentRecordName: rName,
+                indexRange: [0, rCnt - 1],
+                actorIndexRange: actorRange,
+              }),
+            );
+          }
+        }
+      }
+    }
+    if (!changed) {
+      intervalConverged = true;
+      break;
+    }
+  }
+  if (!intervalConverged) {
+    stateFieldBounds.clear();
+    actorFieldBounds.clear();
+    recordFieldBounds.clear();
+  }
+
   function inferredBoundAssertions(snap: SmtSnapshotNames): string[] {
     const out: string[] = [];
-    for (const [fName, [lo, hi]] of stateFieldBounds) {
-      out.push(`(>= ${snap.s[fName]} ${smtInt(lo)})`, `(<= ${snap.s[fName]} ${smtInt(hi)})`);
+    const emit = (v: string, iv: Interval) => {
+      if (isTop(iv)) return;
+      if (Number.isFinite(iv[0])) out.push(`(>= ${v} ${smtInt(iv[0])})`);
+      if (Number.isFinite(iv[1])) out.push(`(<= ${v} ${smtInt(iv[1])})`);
+    };
+    for (const [fName, iv] of stateFieldBounds) {
+      if (writtenStateFields.has(fName)) emit(snap.s[fName], iv);
     }
     for (const g of flow.actors) {
       const m = actorFieldBounds.get(g.name);
-      if (!m || m.size === 0) continue;
+      const w = writtenActorFields.get(g.name);
+      if (!m || !w) continue;
       for (const av of snap.actors[g.name]) {
-        for (const [fName, [lo, hi]] of m) {
-          out.push(`(>= ${av[fName]} ${smtInt(lo)})`, `(<= ${av[fName]} ${smtInt(hi)})`);
-        }
+        for (const [fName, iv] of m) if (w.has(fName)) emit(av[fName], iv);
       }
     }
     for (const r of flow.records) {
       const m = recordFieldBounds.get(r.name);
-      if (!m || m.size === 0) continue;
+      const w = writtenRecordFields.get(r.name);
+      if (!m || !w) continue;
       for (const rv of snap.records[r.name]) {
-        for (const [fName, [lo, hi]] of m) {
-          out.push(`(>= ${rv[fName]} ${smtInt(lo)})`, `(<= ${rv[fName]} ${smtInt(hi)})`);
-        }
+        for (const [fName, iv] of m) if (w.has(fName)) emit(rv[fName], iv);
       }
     }
     return out;

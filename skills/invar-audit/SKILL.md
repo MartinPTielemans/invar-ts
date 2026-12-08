@@ -49,8 +49,8 @@ Copy and adapt the closest bundled skeleton from `./templates/` (all use `enums`
 ### Step 3 — Run Z3 (`invar_verify`)
 Call the `invar_verify` MCP tool (or `npx invar-ts verify <file.flow.ts> --max-depth 10`; pass `--quiet` for compact output with many lemmas):
 - Check **anti-vacuity** first: if any transition is `⚠ DEAD TRANSITION`, your model's guards are inconsistent — fix the model before interpreting results.
-- Note that `invar-ts >= 0.3.1` uses **Houdini fixed-point 1-induction**, so a violated sibling invariant will never vacuously prove another invariant.
-- If a **fixed** model reports `! NOT INDUCTIVE` with an unreachable spurious pre-state (e.g., `seenVersion > tokenVersion`), adding a true conservation/monotonicity helper invariant (`seenVersion <= tokenVersion`) is expected and **strengthens** the proof (never weaken your target invariant).
+- Note that `invar-ts >= 0.5.0` combines **widening interval inference** (auto-proving non-negativity on monotonic counters, clocks, and copied snapshots), **Houdini fixed-point 1-induction**, **`k`-induction**, and **automatic Houdini relational lemma synthesis** (automatically discovering `a <= b`, `a >= 0`, `!b1 || b2`, and `e !== val` helpers when 1-induction and `k`-induction don't close).
+- If a **fixed** model still reports `! NOT INDUCTIVE`, inspect the `spurious step` and any `suggested helper(s)` printed by `invar verify`; adding a true conservation/monotonicity helper invariant strengthens the proof (never weaken your target invariant).
 
 ### Step 4 — Validate or Refine Every Counterexample
 For every `✗ VIOLATED` invariant, walk Z3's shortest trace step-by-step against the real codebase:
