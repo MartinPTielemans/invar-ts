@@ -244,48 +244,51 @@ function parseStatementsToExpr(
   startIdx: number,
   locals: LocalBinding[],
   allowLocals: boolean,
-  sf: ts.SourceFile,
+  sf: ts.SourceFile | undefined,
   label: string,
+  continuation?: () => ts.Expression,
 ): ts.Expression {
-  const parseBranch = (branch: ts.Statement): ts.Expression => {
+  const txt = (n: ts.Node) => (sf ? n.getText(sf) : n.getText());
+  const parseBranch = (branch: ts.Statement, cont?: () => ts.Expression): ts.Expression => {
     if (ts.isBlock(branch)) {
-      return parseStatementsToExpr(branch.statements, 0, locals, false, sf, label);
+      return parseStatementsToExpr(branch.statements, 0, locals, false, sf, label, cont);
     }
     if (ts.isReturnStatement(branch) && branch.expression) {
       return unwrap(branch.expression);
     }
     if (ts.isIfStatement(branch)) {
-      return parseStatementsToExpr([branch], 0, locals, false, sf, label);
+      return parseStatementsToExpr([branch], 0, locals, false, sf, label, cont);
     }
-    throw new Error(`Unsupported statement in proof block: ${branch.getText(sf)}`);
+    throw new Error(`Unsupported statement in proof block: ${txt(branch)}`);
   };
 
   for (let i = startIdx; i < stmts.length; i++) {
     const stmt = stmts[i];
     if (ts.isVariableStatement(stmt)) {
       if (!allowLocals) {
-        throw new Error(`Unsupported local declaration inside conditional branch: ${stmt.getText(sf)}`);
+        throw new Error(`Unsupported local declaration inside conditional branch: ${txt(stmt)}`);
       }
       for (const d of stmt.declarationList.declarations) {
-        if (!ts.isIdentifier(d.name) || !d.initializer) throw new Error(`Unsupported local: ${d.getText(sf)}`);
-        if (locals.some((l) => l.name === d.name.getText(sf))) {
-          throw new Error(`Duplicate local binding "${d.name.text}" in proof block: ${label}`);
+        if (!ts.isIdentifier(d.name) || !d.initializer) throw new Error(`Unsupported local: ${txt(d)}`);
+        const dName = d.name.text;
+        if (locals.some((l) => l.name === dName)) {
+          throw new Error(`Duplicate local binding "${dName}" in proof block: ${label}`);
         }
-        locals.push({ name: d.name.text, init: unwrap(d.initializer) });
+        locals.push({ name: dName, init: unwrap(d.initializer) });
       }
     } else if (ts.isReturnStatement(stmt) && stmt.expression) {
       return unwrap(stmt.expression);
     } else if (ts.isIfStatement(stmt)) {
-      const thenExpr = parseBranch(stmt.thenStatement);
-      let elseExpr: ts.Expression;
-      if (stmt.elseStatement) {
-        if (i + 1 < stmts.length) {
-          throw new Error(`Unreachable statement after if/else return in proof block: ${stmts[i + 1].getText(sf)}`);
-        }
-        elseExpr = parseBranch(stmt.elseStatement);
-      } else {
-        elseExpr = parseStatementsToExpr(stmts, i + 1, locals, allowLocals, sf, label);
-      }
+      const restCont = (): ts.Expression =>
+        i + 1 < stmts.length
+          ? parseStatementsToExpr(stmts, i + 1, locals, allowLocals, sf, label, continuation)
+          : continuation
+            ? continuation()
+            : (() => { throw new Error(`Missing return in proof block: ${label}`); })();
+      const thenExpr = parseBranch(stmt.thenStatement, restCont);
+      const elseExpr = stmt.elseStatement
+        ? parseBranch(stmt.elseStatement, restCont)
+        : restCont();
       return ts.factory.createConditionalExpression(
         unwrap(stmt.expression),
         ts.factory.createToken(ts.SyntaxKind.QuestionToken),
@@ -294,13 +297,14 @@ function parseStatementsToExpr(
         elseExpr,
       );
     } else {
-      throw new Error(`Unsupported statement in proof block: ${stmt.getText(sf)}`);
+      throw new Error(`Unsupported statement in proof block: ${txt(stmt)}`);
     }
   }
+  if (continuation) return continuation();
   throw new Error(`Missing return in proof block: ${label}`);
 }
 
-function parseFnBlockBody(body: ts.ConciseBody, sf: ts.SourceFile, label: string): ParsedFnBody {
+export function parseFnBlockBody(body: ts.ConciseBody, sf: ts.SourceFile | undefined, label: string): ParsedFnBody {
   if (!ts.isBlock(body)) return { locals: [], returnExpr: unwrap(body) };
   const locals: LocalBinding[] = [];
   const returnExpr = parseStatementsToExpr(body.statements, 0, locals, true, sf, label);

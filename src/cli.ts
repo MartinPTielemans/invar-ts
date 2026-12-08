@@ -138,7 +138,7 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6, kIn
       if (res.suggestedLemmas?.length) {
         console.log(`    ${c.cy}suggested helper(s):${c.r} ${res.suggestedLemmas.join(", ")}`);
       }
-      console.log(`    ${c.d}no counterexample within --max-depth ${maxDepth} (k-induction tried up to k=${Math.min(kInduction, maxDepth)}; spurious state may be reachable deeper — try raising --max-depth)${c.r}`);
+      console.log(`    ${c.d}no counterexample within --max-depth ${maxDepth} (k-induction tried up to k=${Math.min(kInduction, maxDepth)}; add a strengthening helper invariant or raise --max-depth if the spurious state may be reachable deeper)${c.r}`);
       if (res.houdiniStats) {
         console.log(`    ${c.d}synthesis: tried ${res.houdiniStats.candidatesTried} candidate(s), ${res.houdiniStats.surviving} inductive (${res.houdiniStats.rounds} round(s)), still not sufficient${c.r}`);
       }

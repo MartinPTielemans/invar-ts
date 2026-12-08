@@ -1158,6 +1158,31 @@ async function verifySingleFlow(
           }
           for (const e of qEnums) {
             if (!writtenSet.has(e.name)) continue;
+            const initSym0 = typeof e.initialLiteral === "string" ? e.initialLiteral : undefined;
+            const initIdx0 = initSym0 !== undefined ? enc.symbolIndex.get(initSym0) : undefined;
+            if (initSym0 !== undefined && initIdx0 !== undefined) {
+              pushCand({
+                label: `${prefix}.${name}.every((${v}) => ${v}.${e.name} === ${JSON.stringify(initSym0)})`,
+                preExpr: smtAnd(rowsPre.map((row) => `(= ${row[e.name]} ${smtInt(initIdx0)})`)),
+                postExpr: smtAnd(rowsPost.map((row) => `(= ${row[e.name]} ${smtInt(initIdx0)})`)),
+              });
+            }
+            // Global counter equals filtered row/actor count: s.x === actors.G.filter(a => a.e === sym).length
+            for (const sf of flow.fields) {
+              if (sf.kind !== "int" || !writtenState.has(sf.name)) continue;
+              for (const sym of (e.enumValues ?? []).slice(0, 5)) {
+                const sIdx = enc.symbolIndex.get(sym);
+                if (sIdx === undefined || famCount >= 142) continue;
+                const countPre = `(+ ${rowsPre.map((row) => `(ite (= ${row[e.name]} ${smtInt(sIdx)}) 1 0)`).join(" ")})`;
+                const countPost = `(+ ${rowsPost.map((row) => `(ite (= ${row[e.name]} ${smtInt(sIdx)}) 1 0)`).join(" ")})`;
+                pushCand({
+                  label: `s.${sf.name} === ${prefix}.${name}.filter((${v}) => ${v}.${e.name} === ${JSON.stringify(sym)}).length`,
+                  preExpr: `(= ${pre.s[sf.name]} ${countPre})`,
+                  postExpr: `(= ${post.s[sf.name]} ${countPost})`,
+                });
+                famCount++;
+              }
+            }
             // Per-row enum-to-counter-zero: r.e === sym || r.x === 0 and r.e !== sym || r.x === 0
             for (const x of qInts) {
               if (!writtenSet.has(x.name)) continue;
@@ -1354,20 +1379,20 @@ async function verifySingleFlow(
         }
 
         let scalarFullCount = 0;
-        const fBools = bools.slice(0, 10);
+        const fBools = bools.slice(0, 16);
         const fEnums = enums.slice(0, 6);
         const fInts = ints.slice(0, 6);
         for (const a of fBools) {
-          if (scalarFullCount >= 140) break;
+          if (scalarFullCount >= 240) break;
           pushCand({ label: `!${a.label}`, preExpr: `(not ${a.preVar})`, postExpr: `(not ${a.postVar})` });
           pushCand({ label: a.label, preExpr: a.preVar, postExpr: a.postVar });
           scalarFullCount += 2;
           const orderedB = [...fBools.filter((b) => b.owner === a.owner), ...fBools.filter((b) => b.owner !== a.owner)];
           for (const b of orderedB) {
-            if (a === b || scalarFullCount >= 110) continue;
+            if (a === b || scalarFullCount >= 210) continue;
             pushCand({ label: `!${a.label} || ${b.label}`, preExpr: `(=> ${a.preVar} ${b.preVar})`, postExpr: `(=> ${a.postVar} ${b.postVar})` });
             scalarFullCount++;
-            if (a.label < b.label && scalarFullCount < 110) {
+            if (a.label < b.label && scalarFullCount < 210) {
               pushCand({ label: `!${a.label} || !${b.label}`, preExpr: `(=> ${a.preVar} (not ${b.preVar}))`, postExpr: `(=> ${a.postVar} (not ${b.postVar}))` });
               pushCand({ label: `${a.label} || ${b.label}`, preExpr: `(or ${a.preVar} ${b.preVar})`, postExpr: `(or ${a.postVar} ${b.postVar})` });
               scalarFullCount += 2;
@@ -1383,23 +1408,36 @@ async function verifySingleFlow(
             const eqPre = `(= ${e.preVar} ${smtInt(sIdx)})`;
             const eqPost = `(= ${e.postVar} ${smtInt(sIdx)})`;
             for (const fl of orderedB) {
-              if (scalarFullCount >= 165) break;
+              if (scalarFullCount >= 270) break;
               pushCand({ label: `!${fl.label} || ${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(=> ${fl.preVar} (not ${eqPre}))`, postExpr: `(=> ${fl.postVar} (not ${eqPost}))` });
               pushCand({ label: `${fl.label} || ${e.label} !== ${JSON.stringify(sym)}`, preExpr: `(=> (not ${fl.preVar}) (not ${eqPre}))`, postExpr: `(=> (not ${fl.postVar}) (not ${eqPost}))` });
               pushCand({ label: `${e.label} !== ${JSON.stringify(sym)} || ${fl.label}`, preExpr: `(=> ${eqPre} ${fl.preVar})`, postExpr: `(=> ${eqPost} ${fl.postVar})` });
               scalarFullCount += 3;
             }
             for (const x of orderedI) {
-              if (scalarFullCount >= 195) break;
+              if (scalarFullCount >= 300) break;
               pushCand({ label: `${e.label} !== ${JSON.stringify(sym)} || ${x.label} === 0`, preExpr: `(=> ${eqPre} (= ${x.preVar} 0))`, postExpr: `(=> ${eqPost} (= ${x.postVar} 0))` });
               scalarFullCount++;
+            }
+            for (const e2 of fEnums) {
+              if (e2 === e || e2.owner !== e.owner || scalarFullCount >= 330) continue;
+              for (const sym2 of (e2.enumValues ?? []).slice(0, 5)) {
+                const s2Idx = enc.symbolIndex.get(sym2);
+                if (s2Idx === undefined || scalarFullCount >= 330) continue;
+                pushCand({
+                  label: `${e.label} !== ${JSON.stringify(sym)} || ${e2.label} === ${JSON.stringify(sym2)}`,
+                  preExpr: `(=> ${eqPre} (= ${e2.preVar} ${smtInt(s2Idx)}))`,
+                  postExpr: `(=> ${eqPost} (= ${e2.postVar} ${smtInt(s2Idx)}))`,
+                });
+                scalarFullCount++;
+              }
             }
           }
         }
         // Pairwise integer orderings (a <= b) and bool-switched linear param offsets (x === (fl ? p.a ± p.c : p.a))
         for (const a of fInts) {
           for (const b of fInts) {
-            if (a === b || scalarFullCount >= 220) continue;
+            if (a === b || scalarFullCount >= 360) continue;
             pushCand({ label: `${a.label} <= ${b.label}`, preExpr: `(<= ${a.preVar} ${b.preVar})`, postExpr: `(<= ${a.postVar} ${b.postVar})` });
             scalarFullCount++;
           }
@@ -1649,6 +1687,31 @@ async function verifySingleFlow(
           }
           for (const e of qEnums) {
             if (!writtenSet.has(e.name)) continue;
+            const initSym0 = typeof e.initialLiteral === "string" ? e.initialLiteral : undefined;
+            const initIdx0 = initSym0 !== undefined ? enc.symbolIndex.get(initSym0) : undefined;
+            if (initSym0 !== undefined && initIdx0 !== undefined) {
+              pushCand({
+                label: `${prefix}.${name}.every((${v}) => ${v}.${e.name} === ${JSON.stringify(initSym0)})`,
+                preExpr: smtAnd(rowsPre.map((row) => `(= ${row[e.name]} ${smtInt(initIdx0)})`)),
+                postExpr: smtAnd(rowsPost.map((row) => `(= ${row[e.name]} ${smtInt(initIdx0)})`)),
+              });
+            }
+            // Global counter equals filtered row/actor count: s.x === actors.G.filter(a => a.e === sym).length
+            for (const sf of flow.fields) {
+              if (sf.kind !== "int" || !writtenState.has(sf.name)) continue;
+              for (const sym of (e.enumValues ?? []).slice(0, 5)) {
+                const sIdx = enc.symbolIndex.get(sym);
+                if (sIdx === undefined || famCount >= 142) continue;
+                const countPre = `(+ ${rowsPre.map((row) => `(ite (= ${row[e.name]} ${smtInt(sIdx)}) 1 0)`).join(" ")})`;
+                const countPost = `(+ ${rowsPost.map((row) => `(ite (= ${row[e.name]} ${smtInt(sIdx)}) 1 0)`).join(" ")})`;
+                pushCand({
+                  label: `s.${sf.name} === ${prefix}.${name}.filter((${v}) => ${v}.${e.name} === ${JSON.stringify(sym)}).length`,
+                  preExpr: `(= ${pre.s[sf.name]} ${countPre})`,
+                  postExpr: `(= ${post.s[sf.name]} ${countPost})`,
+                });
+                famCount++;
+              }
+            }
             // Per-row enum-to-counter-zero: r.e === sym || r.x === 0 and r.e !== sym || r.x === 0
             for (const x of qInts) {
               if (!writtenSet.has(x.name)) continue;
@@ -2135,7 +2198,7 @@ async function verifySingleFlow(
           const orderedBools = [...bools.filter((b) => b.owner === a.owner), ...bools.filter((b) => b.owner !== a.owner)];
           if (a.rawVal === "true") {
             for (const b of orderedBools) {
-              if (a === b || famCount >= 32) continue;
+              if (a === b || famCount >= 96) continue;
               if (b.rawVal === "false") {
                 pushCand({ label: `!${a.label} || ${b.label}`, preExpr: `(=> ${a.preVar} ${b.preVar})`, postExpr: `(=> ${a.postVar} ${b.postVar})` });
                 famCount++;
@@ -2146,7 +2209,7 @@ async function verifySingleFlow(
             }
           } else if (a.rawVal === "false") {
             for (const b of orderedBools) {
-              if (a === b || famCount >= 32) continue;
+              if (a === b || famCount >= 96) continue;
               if (b.rawVal === "false" && a.label < b.label) {
                 pushCand({ label: `${a.label} || ${b.label}`, preExpr: `(or ${a.preVar} ${b.preVar})`, postExpr: `(or ${a.postVar} ${b.postVar})` });
                 famCount++;
@@ -2311,11 +2374,30 @@ async function verifySingleFlow(
             }
           }
           for (const e2 of enums) {
-            if (e2 === e || famCount >= 56) continue;
+            if (e2 === e || famCount >= 72) continue;
             const idx2 = parseSmtInt(e2.rawVal ?? "0");
+            const sym2W = enc.symbolTable[idx2];
+            if (e2.owner === e.owner && sym2W !== undefined) {
+              pushCand({
+                label: `${e.label} !== ${JSON.stringify(sym)} || ${e2.label} !== ${JSON.stringify(sym2W)}`,
+                preExpr: `(=> ${eqPre} (not (= ${e2.preVar} ${smtInt(idx2)})))`,
+                postExpr: `(=> ${eqPost} (not (= ${e2.postVar} ${smtInt(idx2)})))`,
+              });
+              famCount++;
+              for (const sym2 of (e2.enumValues ?? []).slice(0, 5)) {
+                const s2Idx = enc.symbolIndex.get(sym2);
+                if (s2Idx === undefined || s2Idx === idx2 || famCount >= 72) continue;
+                pushCand({
+                  label: `${e.label} !== ${JSON.stringify(sym)} || ${e2.label} === ${JSON.stringify(sym2)}`,
+                  preExpr: `(=> ${eqPre} (= ${e2.preVar} ${smtInt(s2Idx)}))`,
+                  postExpr: `(=> ${eqPost} (= ${e2.postVar} ${smtInt(s2Idx)}))`,
+                });
+                famCount++;
+              }
+            }
             if (idx === idx2) continue;
             for (const fl of bools) {
-              if (fl.rawVal !== "true" || famCount >= 56) continue;
+              if (fl.rawVal !== "true" || famCount >= 72) continue;
               pushCand({
                 label: `!${fl.label} || ${e.label} === ${e2.label}`,
                 preExpr: `(=> ${fl.preVar} (= ${e.preVar} ${e2.preVar}))`,

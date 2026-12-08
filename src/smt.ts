@@ -1,5 +1,6 @@
 import * as ts from "typescript";
 import {
+  parseFnBlockBody,
   unwrap,
   type ActionInstance,
   type CtxBindings,
@@ -64,23 +65,7 @@ export function parseSmtInt(raw: string): number {
 }
 
 function parseCallbackBody(cb: ts.ArrowFunction): { locals: LocalBinding[]; returnExpr: ts.Expression } {
-  if (!ts.isBlock(cb.body)) return { locals: [], returnExpr: unwrap(cb.body) };
-  const locals: LocalBinding[] = [];
-  for (const stmt of cb.body.statements) {
-    if (ts.isVariableStatement(stmt)) {
-      for (const decl of stmt.declarationList.declarations) {
-        if (!ts.isIdentifier(decl.name) || !decl.initializer) {
-          throw new Error(`Unsupported local in callback: ${decl.getText()}`);
-        }
-        locals.push({ name: decl.name.text, init: unwrap(decl.initializer) });
-      }
-    } else if (ts.isReturnStatement(stmt) && stmt.expression) {
-      return { locals, returnExpr: unwrap(stmt.expression) };
-    } else {
-      throw new Error(`Unsupported statement in callback: ${stmt.getText()}`);
-    }
-  }
-  throw new Error(`Missing return in callback: ${cb.getText()}`);
+  return parseFnBlockBody(cb.body, undefined, cb.getText());
 }
 
 export function createSmtEncoder(flow: ParsedFlow) {

@@ -1915,4 +1915,128 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       `expected actor-to-record FK auto-lemma, got ${JSON.stringify(repAFk.results[0].autoLemmas)}`,
     );
   });
+
+  test("v0.5.18: nested early-return if, callback if-blocks, counter===filter.length & state-to-enum synthesis", async () => {
+    // 1. Nested early-return `if` without else + early-return `if` inside `.filter(...)` callback
+    const nestedIfAndCbSrc = `
+      import { defineFlow } from "invar-ts";
+      export const NestedIfAndCbFlow = defineFlow({
+        name: "NestedIfAndCbFlow",
+        states: ["active"] as const,
+        params: { fixEnabled: { type: "bool" } },
+        records: {
+          members: { count: 2, initial: () => ({ active: true }) },
+        },
+        initial: () => ({ status: "active" as const, tag: "sub_b" as "sub_a" | "sub_b", clobbered: false }),
+        invariants: {
+          noClobber: ({ s }) => !s.clobbered,
+          atLeastOneActive: ({ records }) =>
+            records.members.filter((m) => {
+              if (!m.active) return false;
+              return true;
+            }).length >= 1,
+        },
+        transitions: (t) => ({
+          staleWebhook: t.on({
+            from: ["active"],
+            apply: ({ s, p }) => {
+              if (p.fixEnabled) {
+                if (s.tag !== "sub_a") {
+                  return { ...s };
+                }
+              }
+              return { ...s, clobbered: true };
+            },
+          }),
+          deactivate: t.on({
+            from: ["active"],
+            args: { uid: { type: "index", record: "members" } },
+            guard: ({ records, args }) =>
+              records.members.filter((m, idx) => {
+                if (idx === args.uid) return false;
+                return m.active;
+              }).length >= 1,
+            apply: ({ s }) => s,
+            applyRecords: { members: { at: ({ args }) => args.uid, update: () => ({ active: false }) } },
+          }),
+        }),
+      });
+    `;
+    const [repNestedBug] = await verifyFlowSource(nestedIfAndCbSrc, "nested-if.flow.ts", {
+      replay: false, assume: { fixEnabled: false },
+    });
+    assert.equal(repNestedBug.results[0].status, "violated");
+    assert.equal(repNestedBug.results[1].status, "proven");
+
+    const [repNestedFix] = await verifyFlowSource(nestedIfAndCbSrc, "nested-if.flow.ts", {
+      replay: false, assume: { fixEnabled: true },
+    });
+    assert.equal(repNestedFix.results[0].status, "proven");
+    assert.equal(repNestedFix.results[1].status, "proven");
+
+    // 2. Global counter === actors.G.filter(a => a.stage === "awaiting").length + sum bound
+    const rateLimitSrc = `
+      import { defineFlow } from "invar-ts";
+      type RStage = "idle" | "awaiting";
+      export const InflightRateLimitFlow = defineFlow({
+        name: "InflightRateLimitFlow",
+        states: ["active"] as const,
+        params: { limit: { type: "int", min: 1, max: 3 } },
+        actors: { req: { count: 3, initial: { stage: "idle" as RStage } } },
+        initial: () => ({ status: "active" as const, fails: 0, inflight: 0, evaluated: 0 }),
+        invariants: { withinLimit: ({ s, p }) => s.evaluated <= p.limit },
+        transitions: (t) => ({
+          start: t.on({
+            from: ["active"],
+            actor: "req",
+            guard: ({ s, p, actor }) => actor.stage === "idle" && s.fails + s.inflight < p.limit,
+            apply: ({ s }) => ({ ...s, inflight: s.inflight + 1 }),
+            applyActor: () => ({ stage: "awaiting" as RStage }),
+          }),
+          fail: t.on({
+            from: ["active"],
+            actor: "req",
+            guard: ({ actor }) => actor.stage === "awaiting",
+            apply: ({ s }) => ({ ...s, inflight: s.inflight - 1, fails: s.fails + 1, evaluated: s.evaluated + 1 }),
+            applyActor: () => ({ stage: "idle" as RStage }),
+          }),
+        }),
+      });
+    `;
+    const [repRate] = await verifyFlowSource(rateLimitSrc, "inflight-rate.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repRate.results[0].status, "proven");
+    assert.ok(
+      repRate.results[0].autoLemmas?.some((l) => l.includes("s.inflight === actors.req.filter(")),
+      `expected counter === filter.length auto-lemma, got ${JSON.stringify(repRate.results[0].autoLemmas)}`,
+    );
+
+    // 3. State-to-enum implication: s.status !== "ready" || s.policy === "bound"
+    const stateEnumSrc = `
+      import { defineFlow } from "invar-ts";
+      type Pol = "none" | "open" | "bound";
+      export const StateToEnumFlow = defineFlow({
+        name: "StateToEnumFlow",
+        states: ["init", "ready"] as const,
+        initial: () => ({ status: "init" as "init" | "ready", policy: "none" as Pol, bad: false }),
+        invariants: { noBad: ({ s }) => !s.bad },
+        transitions: (t) => ({
+          createBound: t.on({
+            from: ["init"],
+            to: "ready",
+            apply: ({ s }) => ({ ...s, policy: "bound" as Pol }),
+          }),
+          use: t.on({
+            from: ["ready"],
+            apply: ({ s }) => ({ ...s, bad: s.bad || s.policy !== "bound" }),
+          }),
+        }),
+      });
+    `;
+    const [repSE] = await verifyFlowSource(stateEnumSrc, "state-enum.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repSE.results[0].status, "proven");
+    assert.ok(
+      repSE.results[0].autoLemmas?.some((l) => l.includes('s.status !== "ready"') && l.includes('s.policy === "bound"')),
+      `expected state-to-enum auto-lemma, got ${JSON.stringify(repSE.results[0].autoLemmas)}`,
+    );
+  });
 });
