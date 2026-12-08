@@ -676,6 +676,15 @@ async function verifySingleFlow(
             if (hasFNz) addQ(`${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> (not ${row[b1.name]}) (= ${row[x.name]} 0))`, (row) => `(=> (not ${row[b1.name]}) (= ${row[x.name]} 0))`);
             const hasTNz = rowsPre.some((row) => beforeVals.get(row[b1.name]) === "true" && parseSmtInt(beforeVals.get(row[x.name]) ?? "0") !== 0);
             if (hasTNz) addQ(`!${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`);
+            for (const y of qInts) {
+              if (x.name >= y.name) continue;
+              const hasTNeq = rowsPre.some(
+                (row) => beforeVals.get(row[b1.name]) === "true" && parseSmtInt(beforeVals.get(row[x.name]) ?? "0") !== parseSmtInt(beforeVals.get(row[y.name]) ?? "0"),
+              );
+              if (hasTNeq) {
+                addQ(`!${v}.${b1.name} || ${v}.${x.name} === ${v}.${y.name}`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} ${row[y.name]}))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} ${row[y.name]}))`);
+              }
+            }
           }
           for (const e of qEnums) {
             if (!writtenSet.has(b1.name) && !writtenSet.has(e.name)) continue;
@@ -691,6 +700,26 @@ async function verifySingleFlow(
               const sym = enc.symbolTable[eIdx];
               if (sym !== undefined) {
                 addQ(`!${v}.${b1.name} || ${v}.${e.name} !== ${JSON.stringify(sym)}`, (row) => `(=> ${row[b1.name]} (not (= ${row[e.name]} ${smtInt(eIdx)})))`, (row) => `(=> ${row[b1.name]} (not (= ${row[e.name]} ${smtInt(eIdx)})))`);
+                for (const e2 of qEnums) {
+                  if (e2.name <= e.name) continue;
+                  const seenPairs = new Set<number>();
+                  for (const row of rowsPre) {
+                    if (beforeVals.get(row[b1.name]) === "true" && parseSmtInt(beforeVals.get(row[e.name]) ?? "-1") === eIdx) {
+                      const e2Idx = parseSmtInt(beforeVals.get(row[e2.name]) ?? "-1");
+                      if (e2Idx >= 0) seenPairs.add(e2Idx);
+                    }
+                  }
+                  for (const e2Idx of seenPairs) {
+                    const sym2 = enc.symbolTable[e2Idx];
+                    if (sym2 !== undefined) {
+                      addQ(
+                        `!${v}.${b1.name} || ${v}.${e.name} !== ${JSON.stringify(sym)} || ${v}.${e2.name} !== ${JSON.stringify(sym2)}`,
+                        (row) => `(=> (and ${row[b1.name]} (= ${row[e.name]} ${smtInt(eIdx)})) (not (= ${row[e2.name]} ${smtInt(e2Idx)})))`,
+                        (row) => `(=> (and ${row[b1.name]} (= ${row[e.name]} ${smtInt(eIdx)})) (not (= ${row[e2.name]} ${smtInt(e2Idx)})))`,
+                      );
+                    }
+                  }
+                }
               }
             }
             for (const eIdx of seenFalseSyms) {
@@ -997,13 +1026,21 @@ async function verifySingleFlow(
         assertions: [smtAnd([...provenPreExprs, ...active.map((c) => c.preExpr), invPre]), smtOr(actionTransExprs), `(not ${invPost})`],
       }]);
       if (checkTarget.status === "unsat") {
-        // Greedily minimize to only the lemmas required to prove inv
-        const minimal = [...active];
+        // Greedily minimize across ALL synthesized lemmas (prior CEGAR rounds + current active),
+        // dropping longest/most-complex clauses first so simpler 2-literal lemmas beat 3-literal ones.
+        const baseInvPreExprs = knownProvenInvs.map((pi) => enc.invariantExpr(pi, pre, pNames));
+        const poolMap = new Map<string, { label: string; preExpr: string }>();
+        for (const pe of synthPreExprs) {
+          const lbl = synthLabelMap.get(pe);
+          if (lbl) poolMap.set(pe, { label: lbl, preExpr: pe });
+        }
+        for (const c of active) poolMap.set(c.preExpr, { label: c.label, preExpr: c.preExpr });
+        const minimal = Array.from(poolMap.values()).sort((a, b) => a.label.length - b.label.length);
         for (let k = minimal.length - 1; k >= 0; k--) {
           const without = minimal.filter((_, j) => j !== k);
           const [r] = await backend.runBatch(sharedPreamble, [{
             decls: allArgDecls,
-            assertions: [smtAnd([...provenPreExprs, ...without.map((c) => c.preExpr), invPre]), smtOr(actionTransExprs), `(not ${invPost})`],
+            assertions: [smtAnd([...baseInvPreExprs, ...without.map((c) => c.preExpr), invPre]), smtOr(actionTransExprs), `(not ${invPost})`],
           }]);
           if (r.status === "unsat") minimal.splice(k, 1);
         }

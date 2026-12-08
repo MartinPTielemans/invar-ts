@@ -646,4 +646,54 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       `expected quantified auto-lemma, got ${JSON.stringify(rep.results[0].autoLemmas)}`,
     );
   });
+
+  test("v0.5.6: quantified bool-guarded int equality (!r.hasCred || r.credWs === r.ws) and minimal auto-lemmas", async () => {
+    const src = `
+      import { defineFlow } from "invar-ts";
+      export const QuantifiedIntEqFlow = defineFlow({
+        name: "QuantifiedIntEqFlow",
+        states: ["active"] as const,
+        records: {
+          bots: {
+            count: 3,
+            initial: (i) => ({ ws: i, hasCred: false, credWs: -1 }),
+          },
+        },
+        initial: () => ({ status: "active" as const, crossTenantLeak: false }),
+        invariants: {
+          noCrossTenantLeak: ({ s }) => !s.crossTenantLeak,
+        },
+        transitions: (t) => ({
+          attachSameWsCred: t.on({
+            from: ["active"],
+            args: { botId: { type: "index", record: "bots" }, ws: { type: "int", min: 0, max: 2 } },
+            guard: ({ records, args }) => records.bots[args.botId].ws === args.ws,
+            apply: ({ s }) => ({ ...s }),
+            applyRecords: {
+              bots: {
+                at: ({ args }) => args.botId,
+                update: ({ record, args }) => ({ ...record, hasCred: true, credWs: args.ws }),
+              },
+            },
+          }),
+          runBot: t.on({
+            from: ["active"],
+            args: { botId: { type: "index", record: "bots" } },
+            guard: ({ records, args }) => records.bots[args.botId].hasCred,
+            apply: ({ s, records, args }) => {
+              const b = records.bots[args.botId];
+              return { ...s, crossTenantLeak: b.credWs !== b.ws ? true : s.crossTenantLeak };
+            },
+          }),
+        }),
+      });
+    `;
+    const [rep] = await verifyFlowSource(src, "quantified-int-eq.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(rep.results[0].status, "proven");
+    assert.equal(rep.results[0].proofMethod, "houdini-synthesis");
+    assert.ok(
+      rep.results[0].autoLemmas?.some((l) => l.includes("records.bots.every(") && l.includes("===")),
+      `expected quantified int-eq auto-lemma, got ${JSON.stringify(rep.results[0].autoLemmas)}`,
+    );
+  });
 });
