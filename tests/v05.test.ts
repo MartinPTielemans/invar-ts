@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test, describe } from "node:test";
-import { shutdownZ3, verifyFlowSource } from "../dist/verifier.js";
+import { shutdownZ3, verifyFlowFiles, verifyFlowSource } from "../dist/verifier.js";
 
 after(async () => {
   await shutdownZ3();
@@ -1336,5 +1336,91 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       repP.results[0].autoLemmas?.includes("!p.ruleOn || !s.issued || s.hasRule"),
       `expected 3-lit bool-param auto-lemma, got ${JSON.stringify(repP.results[0].autoLemmas)}`,
     );
+  });
+
+  test("v0.5.14: unconditional quantified/FK int-eq synthesis, equality-over-inequality minimization, and counterexample arg shrinking", async () => {
+    // 1. Shuffled-prefix cross-table FK unconditional equality (r.fileObj !== r.team)
+    const shuffledFkSrc = `
+      import { defineFlow } from "invar-ts";
+      export const ShuffledFkEqFlow = defineFlow({
+        name: "ShuffledFkEqFlow",
+        states: ["active"] as const,
+        records: {
+          objects: { count: 2, initial: (i) => ({ prefixTeam: 1 - i }) },
+          documents: { count: 2, initial: (i) => ({ team: i, exists: false, fileObj: 1 - i }) },
+        },
+        initial: () => ({ status: "active" as const, crossTeamRead: false }),
+        invariants: {
+          noCrossTeamRead: ({ s }) => !s.crossTeamRead,
+        },
+        transitions: (t) => ({
+          createDoc: t.on({
+            from: ["active"],
+            args: { callerTeam: { type: "int", min: 0, max: 1 }, docId: { type: "index", record: "documents" }, objId: { type: "index", record: "objects" } },
+            guard: ({ records, args }) =>
+              records.documents[args.docId].team === args.callerTeam &&
+              !records.documents[args.docId].exists &&
+              records.objects[args.objId].prefixTeam === args.callerTeam,
+            apply: ({ s }) => s,
+            applyRecords: { documents: { at: ({ args }) => args.docId, update: ({ record, args }) => ({ ...record, exists: true, fileObj: args.objId }) } },
+          }),
+          downloadDoc: t.on({
+            from: ["active"],
+            args: { callerTeam: { type: "int", min: 0, max: 1 }, docId: { type: "index", record: "documents" }, objId: { type: "index", record: "objects" } },
+            guard: ({ records, args }) =>
+              records.documents[args.docId].exists &&
+              records.documents[args.docId].team === args.callerTeam &&
+              records.documents[args.docId].fileObj === args.objId,
+            apply: ({ s, records, args }) => ({
+              ...s,
+              crossTeamRead: s.crossTeamRead || records.objects[args.objId].prefixTeam !== args.callerTeam,
+            }),
+          }),
+        }),
+      });
+    `;
+    const [repFk] = await verifyFlowSource(shuffledFkSrc, "shuffled-fk-eq.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repFk.results[0].status, "proven");
+    assert.equal(repFk.results[0].proofMethod, "houdini-synthesis");
+    assert.ok(
+      repFk.results[0].autoLemmas?.length === 1 && repFk.results[0].autoLemmas[0].includes("==="),
+      `expected single FK equality auto-lemma, got ${JSON.stringify(repFk.results[0].autoLemmas)}`,
+    );
+
+    // 2. Counterexample arg shrinking via JS replay (irrelevant args shrink to canonical defaults)
+    const shrinkSrc = `
+      import { defineFlow } from "invar-ts";
+      export const ArgShrinkFlow = defineFlow({
+        name: "ArgShrinkFlow",
+        states: ["active"] as const,
+        initial: () => ({ status: "active" as const, leaked: false }),
+        invariants: {
+          noLeak: ({ s }) => !s.leaked,
+        },
+        transitions: (t) => ({
+          act: t.on({
+            from: ["active"],
+            args: {
+              phone: ["none", "victim"] as const,
+              email: ["none", "victim"] as const,
+              extra: { type: "bool" },
+            },
+            guard: ({ args }) => args.email === "victim",
+            apply: ({ s }) => ({ ...s, leaked: true }),
+          }),
+        }),
+      });
+    `;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "invar-v0514-"));
+    try {
+      const shrinkFile = path.join(tmpDir, "arg-shrink.flow.ts");
+      fs.writeFileSync(shrinkFile, shrinkSrc, "utf8");
+      const [repS] = await verifyFlowFiles([shrinkFile], { replay: true });
+      assert.equal(repS.results[0].status, "violated");
+      assert.equal(repS.results[0].replay?.status, "confirmed");
+      assert.deepEqual(repS.results[0].trace?.steps[0].args, { phone: "none", email: "victim", extra: false });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

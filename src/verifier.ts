@@ -307,6 +307,74 @@ export function replayTraceAgainstFlow(
   }
 }
 
+function shrinkCounterexampleArgs(
+  compiled: any,
+  flow: ParsedFlow,
+  invName: string,
+  trace: NonNullable<InvariantResult["trace"]>,
+): void {
+  if (trace.steps.length === 0) return;
+  const transByName = new Map(flow.transitions.map((t) => [t.name, t]));
+  const cloneSnap = (x: any): DecodedSnapshot => ({
+    s: { ...x.s },
+    actors: Object.keys(x.actors ?? {}).length > 0
+      ? Object.fromEntries(Object.entries(x.actors).map(([g, l]: [string, any]) => [g, l.map((r: any) => ({ ...r }))]))
+      : undefined,
+    records: Object.keys(x.records ?? {}).length > 0
+      ? Object.fromEntries(Object.entries(x.records).map(([r, l]: [string, any]) => [r, l.map((row: any) => ({ ...row }))]))
+      : undefined,
+  });
+
+  const runCandidate = (steps: TraceStep[]): TraceStep[] | null => {
+    try {
+      let inst = Object.keys(trace.params).length > 0 ? compiled.initUnchecked(trace.params) : compiled.initUnchecked();
+      const out: TraceStep[] = [];
+      for (let i = 0; i < steps.length; i++) {
+        const st = steps[i];
+        const actorIndex = st.actorLabel ? Number(st.actorLabel.split("#").pop()) : undefined;
+        const opts = st.args !== undefined || actorIndex !== undefined
+          ? { ...(st.args !== undefined ? { args: st.args } : {}), ...(actorIndex !== undefined ? { actorIndex } : {}) }
+          : undefined;
+        if (!(opts ? compiled.can(inst, st.action, opts) : compiled.can(inst, st.action))) return null;
+        inst = opts ? compiled.stepUnchecked(inst, st.action, opts) : compiled.stepUnchecked(inst, st.action);
+        const inv = compiled.checkInvariants(inst);
+        const violated = !inv.ok && inv.violated.includes(invName);
+        if (i < steps.length - 1 && violated) return null;
+        if (i === steps.length - 1 && !violated) return null;
+        out.push({ ...st, ...(st.args ? { args: { ...st.args } } : {}), snapshot: cloneSnap(inst) });
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  };
+
+  for (let i = 0; i < trace.steps.length; i++) {
+    const st = trace.steps[i];
+    if (!st.args) continue;
+    const t = transByName.get(st.action);
+    if (!t) continue;
+    for (const a of t.args) {
+      if (!(a.name in st.args)) continue;
+      let defVal: string | number | boolean | undefined;
+      if (a.kind === "enum") defVal = a.enumValues?.[0];
+      else if (a.kind === "bool") defVal = false;
+      else if (a.kind === "index") defVal = 0;
+      else if (a.kind === "int") {
+        defVal = a.min !== undefined && a.min > 0 ? a.min : a.max !== undefined && a.max < 0 ? a.max : 0;
+      }
+      if (defVal === undefined || st.args[a.name] === defVal) continue;
+      const trial = trace.steps.map((s, idx) =>
+        idx === i ? { ...s, args: { ...s.args, [a.name]: defVal } } : s,
+      );
+      const shrunk = runCandidate(trial);
+      if (shrunk) {
+        trace.steps.splice(0, trace.steps.length, ...shrunk);
+      }
+    }
+  }
+}
+
 async function tryLoadFlow(filePath: string, flowName: string): Promise<any | null> {
   const findExport = (mod: any) =>
     Object.values(mod).find((v: any) => v?.name === flowName && typeof v.stepUnchecked === "function") ?? null;
@@ -625,7 +693,10 @@ async function verifySingleFlow(
     const maybeReplay = async (invName: string, trace: NonNullable<InvariantResult["trace"]>) => {
       if (!shouldReplay) return undefined;
       if (cachedCompiled === undefined) cachedCompiled = await tryLoadFlow(flow.filePath, flow.name);
-      return cachedCompiled ? replayTraceAgainstFlow(cachedCompiled, invName, trace) : { status: "skipped" as const, reason: "Could not import flow module" };
+      if (!cachedCompiled) return { status: "skipped" as const, reason: "Could not import flow module" };
+      const res = replayTraceAgainstFlow(cachedCompiled, invName, trace);
+      if (res.status === "confirmed") shrinkCounterexampleArgs(cachedCompiled, flow, invName, trace);
+      return res;
     };
 
     const findCounterexample = async (inv: ParsedInvariant) => {
@@ -928,6 +999,12 @@ async function verifySingleFlow(
               addQ(`!${v}.${b1.name} || ${v}.${x.name} === 0`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`, (row) => `(=> ${row[b1.name]} (= ${row[x.name]} 0))`);
             }
           }
+          for (const x of qInts) {
+            for (const y of qInts) {
+              if (x.name >= y.name || (!writtenSet.has(x.name) && !writtenSet.has(y.name))) continue;
+              addQ(`${v}.${x.name} === ${v}.${y.name}`, (row) => `(= ${row[x.name]} ${row[y.name]})`, (row) => `(= ${row[x.name]} ${row[y.name]})`);
+            }
+          }
         };
         for (const r of flow.records) emitFullQuantified("records", r.name, r.fields, pre.records[r.name], post.records[r.name], writtenRec.get(r.name));
         for (const g of flow.actors) emitFullQuantified("actors", g.name, g.fields, pre.actors[g.name], post.actors[g.name], writtenActor.get(g.name));
@@ -951,7 +1028,20 @@ async function verifySingleFlow(
             const rowsPreB = pre.records[rB.name];
             const rowsPostB = post.records[rB.name];
             const bBools = rB.fields.filter((f) => f.kind === "bool").slice(0, 4);
+            const bInts = rB.fields.filter((f) => f.kind === "int").slice(0, 3);
             for (const fk of aInts) {
+              for (const xA of aInts) {
+                if (xA === fk || fkFullCount >= 32) continue;
+                for (const xB of bInts) {
+                  if (fkFullCount >= 32) break;
+                  pushCand({
+                    label: `records.${rA.name}.every((r) => records.${rB.name}[r.${fk.name}].${xB.name} === r.${xA.name})`,
+                    preExpr: smtAnd(rowsPreA.map((row) => `(= ${fkLookup(row[fk.name], rowsPreB, xB.name)} ${row[xA.name]})`)),
+                    postExpr: smtAnd(rowsPostA.map((row) => `(= ${fkLookup(row[fk.name], rowsPostB, xB.name)} ${row[xA.name]})`)),
+                  });
+                  fkFullCount++;
+                }
+              }
               for (const b1 of aBools) {
                 for (const b2 of bBools) {
                   if (fkFullCount >= 24) break;
@@ -1205,6 +1295,9 @@ async function verifySingleFlow(
           for (const x of qInts) {
             for (const y of qInts) {
               if (x === y || (!writtenSet.has(x.name) && !writtenSet.has(y.name))) continue;
+              if (x.name < y.name && rowsPre.some((row) => parseSmtInt(witnessVals.get(row[x.name]) ?? "0") !== parseSmtInt(witnessVals.get(row[y.name]) ?? "0"))) {
+                addQ(`${v}.${x.name} === ${v}.${y.name}`, (row) => `(= ${row[x.name]} ${row[y.name]})`, (row) => `(= ${row[x.name]} ${row[y.name]})`);
+              }
               if (rowsPre.some((row) => parseSmtInt(witnessVals.get(row[x.name]) ?? "0") > parseSmtInt(witnessVals.get(row[y.name]) ?? "0"))) {
                 addQ(`${v}.${x.name} <= ${v}.${y.name}`, (row) => `(<= ${row[x.name]} ${row[y.name]})`, (row) => `(<= ${row[x.name]} ${row[y.name]})`);
               }
@@ -1248,6 +1341,28 @@ async function verifySingleFlow(
             const bInts = rB.fields.filter((f) => f.kind === "int");
             const bEnums = rB.fields.filter((f) => f.kind === "enum");
             for (const fk of aInts) {
+              // Unconditional cross-table FK int equality: records.A.every((r) => records.B[r.fk].xB === r.xA)
+              for (const row of rowsPreA) {
+                if (fkWitnessCount >= 64) break;
+                const j = parseSmtInt(witnessVals.get(row[fk.name]) ?? "-1");
+                if (j < 0 || j >= rB.count) continue;
+                for (const xA of aInts) {
+                  if (xA === fk || fkWitnessCount >= 64) continue;
+                  const xAv = parseSmtInt(witnessVals.get(row[xA.name]) ?? "0");
+                  for (const xB of bInts) {
+                    if (fkWitnessCount >= 64) break;
+                    const xBv = parseSmtInt(witnessVals.get(rowsPreB[j][xB.name]) ?? "0");
+                    if (xAv !== xBv) {
+                      pushCand({
+                        label: `records.${rA.name}.every((r) => records.${rB.name}[r.${fk.name}].${xB.name} === r.${xA.name})`,
+                        preExpr: smtAnd(rowsPreA.map((rw) => `(= ${fkLookupW(rw[fk.name], rowsPreB, xB.name)} ${rw[xA.name]})`)),
+                        postExpr: smtAnd(rowsPostA.map((rw) => `(= ${fkLookupW(rw[fk.name], rowsPostB, xB.name)} ${rw[xA.name]})`)),
+                      });
+                      fkWitnessCount++;
+                    }
+                  }
+                }
+              }
               for (const b1 of aBools) {
                 for (const row of rowsPreA) {
                   if (fkWitnessCount >= 56) break;
@@ -1765,11 +1880,12 @@ async function verifySingleFlow(
         }
         for (const c of active) poolMap.set(c.preExpr, { label: c.label, preExpr: c.preExpr });
         const isQuant = (lbl: string) => lbl.includes(".every(");
+        const effLen = (lbl: string) => lbl.length - (lbl.includes(" === ") ? 4 : 0);
         const sortedPool = Array.from(poolMap.values()).sort((a, b) => {
           const qa = isQuant(a.label) ? 0 : 1;
           const qb = isQuant(b.label) ? 0 : 1;
           if (qa !== qb) return qa - qb;
-          return a.label.length - b.label.length;
+          return effLen(a.label) - effLen(b.label);
         });
         const minimalByInv = new Map<number, Array<{ label: string; preExpr: string }>>();
         for (const u of activeUserInvs) {
