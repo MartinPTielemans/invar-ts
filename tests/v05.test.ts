@@ -2370,4 +2370,74 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("v0.5.22: SSA let lowering across if/else, multi-actor default maxDepth=8, & CLI --expect-violated", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "invar-v0522-"));
+    try {
+      const flowFile = path.join(tmpDir, "ssa-let-and-depth.flow.ts");
+      const src = `
+        import { defineFlow } from "invar-ts";
+        export const SsaLetFlow = defineFlow({
+          name: "SsaLetFlow",
+          states: ["active"] as const,
+          params: { fixEnabled: { type: "bool" }, naiveFix: { type: "bool" } },
+          actors: { req: { count: 1, initial: { busy: false } } },
+          initial: () => ({ leaked: false, count: 0 }),
+          invariants: {
+            neverLeaked: ({ s }) => !s.leaked,
+          },
+          transitions: (t) => ({
+            rescope: t.on({
+              from: "active",
+              actor: "req",
+              args: { role: ["project_admin", "super_admin"] as const },
+              apply: ({ s, p, args }) => {
+                let redacted = false;
+                let bonus = 1;
+                if (p.fixEnabled) {
+                  redacted = true;
+                  bonus += 1;
+                } else if (p.naiveFix) {
+                  redacted = false;
+                }
+                const isLeaked = args.role === "project_admin" && !redacted;
+                return { ...s, leaked: s.leaked || isLeaked, count: s.count + bonus };
+              },
+            }),
+          }),
+        });
+      `;
+      fs.writeFileSync(flowFile, src, "utf8");
+
+      const [repBug] = await verifyFlowFiles([flowFile], {
+        replay: true,
+        assume: { fixEnabled: false, naiveFix: true },
+      });
+      assert.equal(repBug.maxDepth, 8, "multi-actor flows should default to maxDepth=8");
+      assert.equal(repBug.results[0].status, "violated");
+      assert.equal(repBug.results[0].replay?.status, "confirmed");
+
+      const [repFix] = await verifyFlowFiles([flowFile], {
+        replay: true,
+        assume: { fixEnabled: true, naiveFix: false },
+      });
+      assert.equal(repFix.results[0].status, "proven");
+
+      // CLI --expect-violated exits 0 when violated and 1 when proven
+      const cliPath = path.resolve(import.meta.dirname, "../dist/cli.js");
+      const okOut = execFileSync(process.execPath, [
+        cliPath, "verify", flowFile, "--assume", "fixEnabled=false,naiveFix=false", "--expect-violated",
+      ], { encoding: "utf8" });
+      assert.match(okOut, /--expect-violated satisfied/);
+      assert.match(okOut, /max-depth 8/);
+
+      assert.throws(() => {
+        execFileSync(process.execPath, [
+          cliPath, "verify", flowFile, "--assume", "fixEnabled=true,naiveFix=false", "--expect-violated",
+        ], { encoding: "utf8", stdio: "pipe" });
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -333,6 +333,110 @@ export function nodeText(n: ts.Node, sf?: ts.SourceFile): string {
   return SYNTHETIC_PRINTER.printNode(ts.EmitHint.Unspecified, n, sf ?? SYNTHETIC_SF);
 }
 
+function stmtHasReturn(stmt: ts.Statement): boolean {
+  if (ts.isReturnStatement(stmt)) return true;
+  if (ts.isBlock(stmt)) return stmt.statements.some(stmtHasReturn);
+  if (ts.isIfStatement(stmt)) {
+    return stmtHasReturn(stmt.thenStatement) || (stmt.elseStatement ? stmtHasReturn(stmt.elseStatement) : false);
+  }
+  return false;
+}
+
+function applySsaExpr(expr: ts.Expression, ssa: Map<string, string>): ts.Expression {
+  let out = expr;
+  for (const [orig, cur] of ssa.entries()) {
+    if (orig !== cur) out = renameFreeIdentifier(out, orig, cur);
+  }
+  return out;
+}
+
+function parseSimpleAssign(stmt: ts.Statement): { name: string; rhs: ts.Expression; op: ts.SyntaxKind } | null {
+  if (!ts.isExpressionStatement(stmt)) return null;
+  const e = unwrap(stmt.expression);
+  if (!ts.isBinaryExpression(e)) return null;
+  const op = e.operatorToken.kind;
+  if (
+    op !== ts.SyntaxKind.EqualsToken &&
+    op !== ts.SyntaxKind.PlusEqualsToken &&
+    op !== ts.SyntaxKind.MinusEqualsToken
+  ) {
+    return null;
+  }
+  const lhs = unwrap(e.left);
+  if (!ts.isIdentifier(lhs)) return null;
+  return { name: lhs.text, rhs: unwrap(e.right), op };
+}
+
+function runAssignOnlyBranch(
+  branch: ts.Statement,
+  ssa: Map<string, string>,
+  locals: LocalBinding[],
+  sf: ts.SourceFile | undefined,
+  label: string,
+): Map<string, string> {
+  const txt = (n: ts.Node) => nodeText(n, sf);
+  const stmts = ts.isBlock(branch) ? branch.statements : [branch];
+  for (let i = 0; i < stmts.length; i++) {
+    const stmt = stmts[i];
+    const assign = parseSimpleAssign(stmt);
+    if (assign && ssa.has(assign.name)) {
+      const rhsExpr =
+        assign.op === ts.SyntaxKind.EqualsToken
+          ? applySsaExpr(assign.rhs, ssa)
+          : ts.factory.createBinaryExpression(
+              ts.factory.createIdentifier(ssa.get(assign.name)!),
+              assign.op === ts.SyntaxKind.PlusEqualsToken ? ts.SyntaxKind.PlusToken : ts.SyntaxKind.MinusToken,
+              applySsaExpr(assign.rhs, ssa),
+            );
+      const fresh = `__ssa${locals.length}_${assign.name}`;
+      locals.push({ name: fresh, init: rhsExpr });
+      ssa.set(assign.name, fresh);
+      continue;
+    }
+    if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(d.name) || !d.initializer) throw new Error(`Unsupported local: ${txt(d)}`);
+        const dName = d.name.text;
+        const fresh = `__b${locals.length}_${dName}`;
+        locals.push({ name: fresh, init: applySsaExpr(unwrap(d.initializer), ssa) });
+        ssa.set(dName, fresh);
+      }
+      continue;
+    }
+    if (ts.isIfStatement(stmt) && !stmtHasReturn(stmt)) {
+      const condExpr = applySsaExpr(unwrap(stmt.expression), ssa);
+      const baseKeys = Array.from(ssa.keys());
+      const thenSsa = runAssignOnlyBranch(stmt.thenStatement, new Map(ssa), locals, sf, label);
+      const elseSsa = stmt.elseStatement
+        ? runAssignOnlyBranch(stmt.elseStatement, new Map(ssa), locals, sf, label)
+        : new Map(ssa);
+      for (const k of baseKeys) {
+        const tv = thenSsa.get(k)!;
+        const ev = elseSsa.get(k)!;
+        if (tv !== ev) {
+          const merged = `__ssa${locals.length}_${k}`;
+          locals.push({
+            name: merged,
+            init: ts.factory.createConditionalExpression(
+              condExpr,
+              ts.factory.createToken(ts.SyntaxKind.QuestionToken),
+              ts.factory.createIdentifier(tv),
+              ts.factory.createToken(ts.SyntaxKind.ColonToken),
+              ts.factory.createIdentifier(ev),
+            ),
+          });
+          ssa.set(k, merged);
+        }
+      }
+      continue;
+    }
+    throw new Error(
+      `Unsupported statement in proof block: ${txt(stmt)} (assign only declared let bindings inside non-returning if/else blocks, or use const + ternary / early-return if).`,
+    );
+  }
+  return ssa;
+}
+
 function parseStatementsToExpr(
   stmts: readonly ts.Statement[],
   startIdx: number,
@@ -341,24 +445,51 @@ function parseStatementsToExpr(
   sf: ts.SourceFile | undefined,
   label: string,
   continuation?: () => ts.Expression,
+  ssa: Map<string, string> = new Map(),
 ): ts.Expression {
   const txt = (n: ts.Node) => nodeText(n, sf);
-  const parseBranch = (branch: ts.Statement, cont?: () => ts.Expression): ts.Expression => {
+  const parseBranch = (branch: ts.Statement, branchSsa: Map<string, string>, cont?: () => ts.Expression): ts.Expression => {
     if (ts.isBlock(branch)) {
-      return parseStatementsToExpr(branch.statements, 0, locals, false, sf, label, cont);
+      return parseStatementsToExpr(branch.statements, 0, locals, false, sf, label, cont, branchSsa);
     }
     if (ts.isReturnStatement(branch) && branch.expression) {
-      return unwrap(branch.expression);
+      return applySsaExpr(unwrap(branch.expression), branchSsa);
     }
     if (ts.isIfStatement(branch)) {
-      return parseStatementsToExpr([branch], 0, locals, false, sf, label, cont);
+      return parseStatementsToExpr([branch], 0, locals, false, sf, label, cont, branchSsa);
     }
     throw new Error(`Unsupported statement in proof block: ${txt(branch)}`);
   };
 
   for (let i = startIdx; i < stmts.length; i++) {
     const stmt = stmts[i];
+    const assign = parseSimpleAssign(stmt);
+    if (assign && ssa.has(assign.name)) {
+      const rhsExpr =
+        assign.op === ts.SyntaxKind.EqualsToken
+          ? applySsaExpr(assign.rhs, ssa)
+          : ts.factory.createBinaryExpression(
+              ts.factory.createIdentifier(ssa.get(assign.name)!),
+              assign.op === ts.SyntaxKind.PlusEqualsToken ? ts.SyntaxKind.PlusToken : ts.SyntaxKind.MinusToken,
+              applySsaExpr(assign.rhs, ssa),
+            );
+      const fresh = `__ssa${locals.length}_${assign.name}`;
+      locals.push({ name: fresh, init: rhsExpr });
+      ssa.set(assign.name, fresh);
+      continue;
+    }
     if (ts.isVariableStatement(stmt)) {
+      const isLet = (stmt.declarationList.flags & ts.NodeFlags.Let) !== 0;
+      if (isLet) {
+        for (const d of stmt.declarationList.declarations) {
+          if (!ts.isIdentifier(d.name) || !d.initializer) throw new Error(`Unsupported local: ${txt(d)}`);
+          const dName = d.name.text;
+          const fresh = `__ssa${locals.length}_${dName}`;
+          locals.push({ name: fresh, init: applySsaExpr(unwrap(d.initializer), ssa) });
+          ssa.set(dName, fresh);
+        }
+        continue;
+      }
       if (!allowLocals) {
         // Branch-scoped const: alpha-rename to a fresh top-level local and substitute inside the rest of this branch.
         let rest: readonly ts.Statement[] = stmts.slice(i + 1);
@@ -368,7 +499,7 @@ function parseStatementsToExpr(
           if (!ts.isIdentifier(d.name) || !d.initializer) throw new Error(`Unsupported local: ${txt(d)}`);
           const dName = d.name.text;
           const fresh = `__b${locals.length}_${dName}`;
-          const initExpr = unwrap(d.initializer);
+          const initExpr = applySsaExpr(unwrap(d.initializer), ssa);
           locals.push({ name: fresh, init: initExpr });
           // Rename remaining declarations' initializers in this same VariableStatement
           for (let dj = di + 1; dj < decls.length; dj++) {
@@ -387,7 +518,7 @@ function parseStatementsToExpr(
           const blockWrapped = ts.factory.createBlock(rest);
           rest = renameFreeIdentifier(blockWrapped, dName, fresh).statements;
         }
-        return parseStatementsToExpr(rest, 0, locals, false, sf, label, continuation);
+        return parseStatementsToExpr(rest, 0, locals, false, sf, label, continuation, ssa);
       }
       for (const d of stmt.declarationList.declarations) {
         if (!ts.isIdentifier(d.name) || !d.initializer) throw new Error(`Unsupported local: ${txt(d)}`);
@@ -395,26 +526,54 @@ function parseStatementsToExpr(
         if (locals.some((l) => l.name === dName)) {
           throw new Error(`Duplicate local binding "${dName}" in proof block: ${label}`);
         }
-        locals.push({ name: dName, init: unwrap(d.initializer) });
+        locals.push({ name: dName, init: applySsaExpr(unwrap(d.initializer), ssa) });
       }
     } else if (ts.isReturnStatement(stmt) && stmt.expression) {
-      return unwrap(stmt.expression);
+      return applySsaExpr(unwrap(stmt.expression), ssa);
     } else if (ts.isIfStatement(stmt)) {
+      if (!stmtHasReturn(stmt) && ssa.size > 0) {
+        const condExpr = applySsaExpr(unwrap(stmt.expression), ssa);
+        const baseKeys = Array.from(ssa.keys());
+        const thenSsa = runAssignOnlyBranch(stmt.thenStatement, new Map(ssa), locals, sf, label);
+        const elseSsa = stmt.elseStatement
+          ? runAssignOnlyBranch(stmt.elseStatement, new Map(ssa), locals, sf, label)
+          : new Map(ssa);
+        for (const k of baseKeys) {
+          const tv = thenSsa.get(k)!;
+          const ev = elseSsa.get(k)!;
+          if (tv !== ev) {
+            const merged = `__ssa${locals.length}_${k}`;
+            locals.push({
+              name: merged,
+              init: ts.factory.createConditionalExpression(
+                condExpr,
+                ts.factory.createToken(ts.SyntaxKind.QuestionToken),
+                ts.factory.createIdentifier(tv),
+                ts.factory.createToken(ts.SyntaxKind.ColonToken),
+                ts.factory.createIdentifier(ev),
+              ),
+            });
+            ssa.set(k, merged);
+          }
+        }
+        continue;
+      }
       const restExpr =
         i + 1 < stmts.length
-          ? parseStatementsToExpr(stmts, i + 1, locals, allowLocals, sf, label, continuation)
+          ? parseStatementsToExpr(stmts, i + 1, locals, allowLocals, sf, label, continuation, new Map(ssa))
           : undefined;
       const restCont = (): ts.Expression => {
         if (restExpr) return restExpr;
         if (continuation) return continuation();
         throw new Error(`Missing return in proof block: ${label}`);
       };
-      const thenExpr = parseBranch(stmt.thenStatement, restCont);
+      const condExpr = applySsaExpr(unwrap(stmt.expression), ssa);
+      const thenExpr = parseBranch(stmt.thenStatement, new Map(ssa), restCont);
       const elseExpr = stmt.elseStatement
-        ? parseBranch(stmt.elseStatement, restCont)
+        ? parseBranch(stmt.elseStatement, new Map(ssa), restCont)
         : restCont();
       return ts.factory.createConditionalExpression(
-        unwrap(stmt.expression),
+        condExpr,
         ts.factory.createToken(ts.SyntaxKind.QuestionToken),
         thenExpr,
         ts.factory.createToken(ts.SyntaxKind.ColonToken),
@@ -422,7 +581,7 @@ function parseStatementsToExpr(
       );
     } else {
       throw new Error(
-        `Unsupported statement in proof block: ${txt(stmt)} (use const + ternary or early-return if instead of mutating let bindings).`,
+        `Unsupported statement in proof block: ${txt(stmt)} (use const + ternary, early-return if, or simple let assignments inside if/else).`,
       );
     }
   }

@@ -71,7 +71,8 @@ const fmtSnap = (snap: DecodedSnapshot, prev?: DecodedSnapshot, multiline = fals
 const fmtCall = (action: string, actor?: string, args?: Record<string, string | number | boolean>) =>
   `${actor ? `[${actor}] ` : ""}${action}(${args ? Object.entries(args).map(([k, v]) => `${k}=${typeof v === "string" ? JSON.stringify(v) : v}`).join(",") : ""})`;
 
-function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6, kInduction = 3) {
+function printReport(r: FlowVerificationReport, quiet = false, maxDepthOpt?: number, kInduction = 3) {
+  const maxDepth = r.maxDepth ?? maxDepthOpt ?? 6;
   const relRaw = path.relative(process.cwd(), r.filePath);
   const rel = relRaw.startsWith("..") ? path.basename(r.filePath) : relRaw;
   const assumedCount = Object.keys(r.assumedParams ?? {}).length;
@@ -90,6 +91,7 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6, kIn
     ...(r.actorSummary.length ? [`actors: ${r.actorSummary.join(", ")}`] : []),
     ...(r.recordSummary?.length ? [`records: ${r.recordSummary.join(", ")}`] : []),
     ...(r.excludedTransitions?.length ? [`excluding: ${r.excludedTransitions.join(", ")}`] : []),
+    `max-depth ${maxDepth}`,
     r.solver,
   ];
   console.log(`\n${c.b}${c.cy}▸ ${r.flowName}${c.r} ${c.d}(${rel} · ${meta.join(" · ")})${c.r}`);
@@ -145,7 +147,7 @@ function printReport(r: FlowVerificationReport, quiet = false, maxDepth = 6, kIn
       if (res.suggestedLemmas?.length) {
         console.log(`    ${c.cy}suggested helper(s):${c.r} ${res.suggestedLemmas.join(", ")}`);
       }
-      console.log(`    ${c.d}no counterexample within --max-depth ${maxDepth} (k-induction tried up to k=${Math.min(kInduction, maxDepth)}; add a strengthening helper invariant or raise --max-depth if the spurious state may be reachable deeper)${c.r}`);
+      console.log(`    ${c.y}⚠ NOT PROVEN — a real bug may still exist beyond --max-depth ${maxDepth}${c.r} ${c.d}(k-induction tried up to k=${Math.min(kInduction, maxDepth)}; re-run with --max-depth ${Math.max(12, maxDepth + 4)} or add a strengthening helper invariant)${c.r}`);
       if (res.houdiniStats) {
         console.log(`    ${c.d}synthesis: tried ${res.houdiniStats.candidatesTried} candidate(s), ${res.houdiniStats.surviving} inductive (${res.houdiniStats.rounds} round(s)), still not sufficient${c.r}`);
       }
@@ -278,7 +280,7 @@ function readGit(ref: string, rel: string): string | null {
   catch { return null; }
 }
 
-async function runWatch(files: string[], opts: { maxDepth: number; kInduction: number; checkReachability: boolean; replay: boolean; quiet?: boolean; assume?: Record<string, string | number | boolean>; excludeTransitions?: string[] }) {
+async function runWatch(files: string[], opts: { maxDepth?: number; kInduction: number; checkReachability: boolean; replay: boolean; quiet?: boolean; assume?: Record<string, string | number | boolean>; excludeTransitions?: string[] }) {
   const runOnce = async (trigger?: string) => {
     const t0 = performance.now();
     if (trigger) console.log(`\n${c.d}[${new Date().toLocaleTimeString()}] Changed ${path.relative(process.cwd(), trigger)} — re-verifying...${c.r}`);
@@ -313,11 +315,12 @@ async function main() {
     process.exit(0);
   }
   if (!raw.length || raw.includes("--help") || raw.includes("-h")) {
-    console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
+    console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, MCP server & PR guardrails for TypeScript\n\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--expect-violated] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--json|--markdown]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
     process.exit(0);
   }
 
-  let json = false, markdown = false, quiet = false, checkReachability = true, replay = true, writeSetup = false, printSkill = false, maxDepth = 6, kInduction = 3;
+  let json = false, markdown = false, quiet = false, checkReachability = true, replay = true, writeSetup = false, printSkill = false, expectViolated = false, kInduction = 3;
+  let maxDepth: number | undefined;
   let emitSmtDir: string | undefined;
   let emitTestsDir: string | undefined;
   let testRunner: TestRunner = "vitest";
@@ -346,6 +349,7 @@ async function main() {
     else if (a === "--quiet" || a === "-q") quiet = true;
     else if (a === "--no-reachability") checkReachability = false;
     else if (a === "--no-replay") replay = false;
+    else if (a === "--expect-violated") expectViolated = true;
     else if (a === "--write") writeSetup = true;
     else if (a === "--skill") printSkill = true;
     else if (a === "--assume") parseAssumePairs(raw[++i] ?? "");
@@ -443,7 +447,15 @@ async function main() {
     console.log("");
   }
 
-  const failed = reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable && !x.disabledByAssume && !x.disabledByExclude && !x.unreachableDueToExclude));
+  const failed = expectViolated
+    ? !reports.some((r) => r.results.some((x) => x.status === "violated")) ||
+      reports.some((r) => r.results.some((x) => x.replay?.status === "mismatch"))
+    : reports.some((r) => r.results.some((x) => x.status !== "proven") || r.reachability.some((x) => !x.reachable && !x.disabledByAssume && !x.disabledByExclude && !x.unreachableDueToExclude));
+  if (expectViolated && !json && !markdown) {
+    const violatedCount = reports.reduce((acc, r) => acc + r.results.filter((x) => x.status === "violated").length, 0);
+    if (!failed) console.log(`  ${c.g}✓ --expect-violated satisfied${c.r} ${c.d}(${violatedCount} violated invariant(s) reproduced)${c.r}\n`);
+    else console.log(`  ${c.red}✗ --expect-violated failed${c.r} ${c.d}(expected at least one violated invariant with valid replay)${c.r}\n`);
+  }
   await shutdownZ3();
   process.exit(failed ? 1 : 0);
 }

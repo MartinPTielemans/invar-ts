@@ -75,6 +75,7 @@ export interface FlowVerificationReport {
   exportName?: string;
   filePath: string;
   solver: "native-z3" | "wasm-z3";
+  maxDepth?: number;
   stateCount: number;
   paramCount: number;
   derivedCount: number;
@@ -633,7 +634,7 @@ export async function verifyFlowSourceWithBackend(
   filePath = "<inline>.flow.ts",
   options: VerifyOptions = {},
 ): Promise<FlowVerificationReport[]> {
-  const maxDepth = options.maxDepth ?? 6;
+  const explicitMaxDepth = options.maxDepth;
   const kInduction = options.kInduction ?? 3;
   const checkReachability = options.checkReachability ?? true;
   const shouldReplay = options.replay ?? false;
@@ -643,6 +644,7 @@ export async function verifyFlowSourceWithBackend(
   if (emitSmtDir) fs.mkdirSync(emitSmtDir, { recursive: true });
   const reports: FlowVerificationReport[] = [];
   for (const flow of parseFlowsFromSource(source, filePath)) {
+    const maxDepth = explicitMaxDepth ?? (flow.actors.length > 0 ? 8 : 6);
     reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir, assume, excludeTransitions }));
   }
   return reports;
@@ -660,7 +662,7 @@ export async function verifyFlowFiles(
   filePaths: string[],
   options: VerifyOptions = {},
 ): Promise<FlowVerificationReport[]> {
-  const maxDepth = options.maxDepth ?? 6;
+  const explicitMaxDepth = options.maxDepth;
   const kInduction = options.kInduction ?? 3;
   const checkReachability = options.checkReachability ?? true;
   const shouldReplay = options.replay ?? true;
@@ -673,6 +675,7 @@ export async function verifyFlowFiles(
   const reports: FlowVerificationReport[] = [];
   for (const filePath of filePaths) {
     for (const flow of parseFlowsFromFile(filePath)) {
+      const maxDepth = explicitMaxDepth ?? (flow.actors.length > 0 ? 8 : 6);
       reports.push(await verifySingleFlow(backend, flow, { maxDepth, kInduction, checkReachability, shouldReplay, emitSmtDir, assume, excludeTransitions }));
     }
   }
@@ -3213,7 +3216,7 @@ async function verifySingleFlow(
   }
 
   return {
-    flowName: flow.name, ...(flow.exportName ? { exportName: flow.exportName } : {}), filePath: flow.filePath, solver: backend.kind,
+    flowName: flow.name, ...(flow.exportName ? { exportName: flow.exportName } : {}), filePath: flow.filePath, solver: backend.kind, maxDepth,
     stateCount: flow.states.length, paramCount: flow.params.length, derivedCount: flow.derived.length,
     actorSummary: flow.actors.map((a) => `${a.name}×${a.count}`),
     recordSummary: flow.records.map((r) => `${r.name}×${r.count}`),
