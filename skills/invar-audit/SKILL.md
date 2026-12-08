@@ -59,6 +59,7 @@ Copy and adapt the closest bundled skeleton from `./templates/` (all use `enums`
 4. `templates/checkout-capture-ledger.flow.ts` — Checkout completion vs payment session amount drift and pre-capture approval webhooks.
 5. `templates/revocation-ordering-race.flow.ts` — Two-step revocation ordering (`rotate` vs `deleteAll`) racing concurrent token refresh/mint.
 6. `templates/invite-verification-proof.flow.ts` — Pre-accepted or API-created invitation status mistaken for mailbox ownership proof at sign-up.
+7. `templates/one-time-token-consume.flow.ts` — Non-atomic one-time-token / OTP / magic-link check-then-delete TOCTOU vs atomic `DELETE ... RETURNING`.
 
 ### Step 3 — Run Z3 (`invar_verify`)
 Call the `invar_verify` MCP tool (or `npx invar-ts verify <file.flow.ts> --max-depth 10`; pass `--quiet` for compact output with many lemmas):

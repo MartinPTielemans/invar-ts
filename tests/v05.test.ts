@@ -2733,4 +2733,155 @@ describe("invar-ts v0.5.0 — widening lower-bound inference, Houdini relational
       `expected bool-guarded epoch <= auto-lemma, got ${JSON.stringify(repCred.results[0].autoLemmas)}`,
     );
   });
+
+  test("v0.5.25: witness sentinel FK >= 0 + FK enum inequality, stage-gated 3-term sum bound, & dynamic-pointer ownership Houdini templates", async () => {
+    // 1. Sentinel FK >= 0 paired with cross-table FK enum inequality (!r.alive || records.sessions[r.sid].state !== "revoked")
+    const fkEnumSrc = `
+      import { defineFlow } from "invar-ts";
+      export const SentinelFkEnumFlow = defineFlow({
+        name: "SentinelFkEnumFlow",
+        states: ["active"] as const,
+        records: {
+          sessions: { count: 2, initial: () => ({ state: "empty" as "empty" | "active" | "revoked" }) },
+          tokens: { count: 2, initial: () => ({ alive: false, sid: -1 }) },
+        },
+        initial: () => ({ badUse: false }),
+        invariants: { noBadUse: ({ s }) => !s.badUse },
+        transitions: (t) => ({
+          login: t.on({
+            from: "active",
+            args: { sIdx: { type: "index", record: "sessions" } },
+            guard: ({ records, args }) => records.sessions[args.sIdx].state === "empty",
+            applyRecords: { sessions: { at: ({ args }) => args.sIdx, update: () => ({ state: "active" as const }) } },
+          }),
+          mintTok: t.on({
+            from: "active",
+            args: { sIdx: { type: "index", record: "sessions" }, tIdx: { type: "index", record: "tokens" } },
+            guard: ({ records, args }) => records.sessions[args.sIdx].state === "active" && !records.tokens[args.tIdx].alive,
+            applyRecords: { tokens: { at: ({ args }) => args.tIdx, update: ({ args }) => ({ alive: true, sid: args.sIdx }) } },
+          }),
+          revoke: t.on({
+            from: "active",
+            args: { sIdx: { type: "index", record: "sessions" } },
+            guard: ({ records, args }) => records.sessions[args.sIdx].state === "active",
+            applyRecords: {
+              sessions: { at: ({ args }) => args.sIdx, update: () => ({ state: "revoked" as const }) },
+              tokens: { where: ({ record, args }) => record.alive && record.sid === args.sIdx, update: ({ record }) => ({ ...record, alive: false }) },
+            },
+          }),
+          useTok: t.on({
+            from: "active",
+            args: { tIdx: { type: "index", record: "tokens" } },
+            guard: ({ records, args }) => records.tokens[args.tIdx].alive,
+            apply: ({ s, records, args }) => {
+              const sid = records.tokens[args.tIdx].sid;
+              return { ...s, badUse: s.badUse || (sid >= 0 && records.sessions[sid].state === "revoked") };
+            },
+          }),
+        }),
+      });
+    `;
+    const [repFkEnum] = await verifyFlowSource(fkEnumSrc, "sentinel-fk-enum.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repFkEnum.results[0].status, "proven");
+    assert.ok(
+      repFkEnum.results[0].autoLemmas?.some((l) => l.includes('records.sessions[r.sid].state !== "revoked"')),
+      `expected cross-table FK enum auto-lemma, got ${JSON.stringify(repFkEnum.results[0].autoLemmas)}`,
+    );
+
+    // 2. Stage-gated 3-term linear sum bound (actors.upload.every(a => a.stage !== "completing" || s.used + a.size < p.quota))
+    const stageSumSrc = `
+      import { defineFlow } from "invar-ts";
+      export const StageSumQuotaFlow = defineFlow({
+        name: "StageSumQuotaFlow",
+        states: ["active"] as const,
+        params: { quota: { type: "int", min: 2, max: 5 } },
+        actors: { upload: { count: 2, initial: { stage: "idle" as "idle" | "completing", size: 0 } } },
+        initial: () => ({ used: 0, lockHolder: -1 }),
+        invariants: { withinQuota: ({ s, p }) => s.used < p.quota },
+        transitions: (t) => ({
+          begin: t.on({
+            from: "active",
+            actor: "upload",
+            args: { size: { type: "int", min: 1, max: 4 } },
+            guard: ({ s, p, actor, args }) => actor.stage === "idle" && s.lockHolder === -1 && s.used + args.size < p.quota,
+            apply: ({ s, actorIndex }) => ({ ...s, lockHolder: actorIndex }),
+            applyActor: ({ args }) => ({ stage: "completing" as const, size: args.size }),
+          }),
+          commit: t.on({
+            from: "active",
+            actor: "upload",
+            guard: ({ actor }) => actor.stage === "completing",
+            apply: ({ s, actor, actorIndex }) => ({
+              ...s,
+              used: s.used + actor.size,
+              lockHolder: s.lockHolder === actorIndex ? -1 : s.lockHolder,
+            }),
+            applyActor: () => ({ stage: "idle" as const, size: 0 }),
+          }),
+        }),
+      });
+    `;
+    const [repStageSum] = await verifyFlowSource(stageSumSrc, "stage-sum-quota.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repStageSum.results[0].status, "proven");
+    assert.ok(
+      repStageSum.results[0].autoLemmas?.some((l) => l.includes('a.stage !== "completing" || s.used + a.size < p.quota')),
+      `expected stage-gated 3-term sum auto-lemma, got ${JSON.stringify(repStageSum.results[0].autoLemmas)}`,
+    );
+
+    // 3. Cross-record dynamic-pointer ownership equality (records.accounts.every((r, i) => !r.knowsKey || records.channels[s.ch].owner === i))
+    const dynOwnerSrc = `
+      import { defineFlow } from "invar-ts";
+      export const DynPointerOwnerFlow = defineFlow({
+        name: "DynPointerOwnerFlow",
+        states: ["active"] as const,
+        records: {
+          accounts: { count: 2, initial: (i) => ({ knowsKey: i === 0 }) },
+          channels: { count: 2, initial: (i) => ({ owner: i }) },
+        },
+        initial: () => ({ ch: 0, badBroadcast: false }),
+        invariants: { noBadBroadcast: ({ s }) => !s.badBroadcast },
+        transitions: (t) => ({
+          moveVideo: t.on({
+            from: "active",
+            args: { nextCh: { type: "index", record: "channels" } },
+            apply: ({ s, args }) => ({ ...s, ch: args.nextCh }),
+            applyRecords: {
+              accounts: {
+                all: true,
+                update: ({ index, records, args }) => ({ knowsKey: index === records.channels[args.nextCh].owner }),
+              },
+            },
+          }),
+          transferChannel: t.on({
+            from: "active",
+            args: { ch: { type: "index", record: "channels" }, nextOwner: { type: "index", record: "accounts" } },
+            applyRecords: {
+              channels: { at: ({ args }) => args.ch, update: ({ args }) => ({ owner: args.nextOwner }) },
+              accounts: {
+                all: true,
+                update: ({ index, s, record, args }) => ({
+                  knowsKey: args.ch === s.ch ? index === args.nextOwner : record.knowsKey,
+                }),
+              },
+            },
+          }),
+          broadcast: t.on({
+            from: "active",
+            args: { who: { type: "index", record: "accounts" } },
+            guard: ({ records, args }) => records.accounts[args.who].knowsKey,
+            apply: ({ s, records, args }) => ({
+              ...s,
+              badBroadcast: s.badBroadcast || args.who !== records.channels[s.ch].owner,
+            }),
+          }),
+        }),
+      });
+    `;
+    const [repDyn] = await verifyFlowSource(dynOwnerSrc, "dyn-pointer-owner.flow.ts", { replay: false, kInduction: 1 });
+    assert.equal(repDyn.results[0].status, "proven");
+    assert.ok(
+      repDyn.results[0].autoLemmas?.some((l) => l.includes("records.channels[s.ch].owner === i")),
+      `expected dynamic-pointer ownership auto-lemma, got ${JSON.stringify(repDyn.results[0].autoLemmas)}`,
+    );
+  });
 });

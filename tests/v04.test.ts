@@ -210,11 +210,12 @@ describe("invar-ts v0.4 — starter audit templates, differential check, and set
     "checkout-capture-ledger.flow.ts",
     "revocation-ordering-race.flow.ts",
     "invite-verification-proof.flow.ts",
+    "one-time-token-consume.flow.ts",
   ].map((f) => path.join(templatesDir, f));
 
-  it("verifies all 6 starter audit templates catch their bugs with confirmed JS replay and zero dead transitions", async () => {
+  it("verifies all 7 starter audit templates catch their bugs with confirmed JS replay and zero dead transitions", async () => {
     const reports = await verifyFlowFiles(templateFiles, { maxDepth: 6, replay: true });
-    assert.equal(reports.length, 6);
+    assert.equal(reports.length, 7);
     for (const r of reports) {
       assert.ok(r.reachability.every((x) => x.reachable), `Dead transition in ${r.flowName}`);
       const violated = r.results.filter((x) => x.status === "violated");
@@ -269,6 +270,7 @@ describe("invar-ts v0.4 — starter audit templates, differential check, and set
           "checkout-capture-ledger.flow.ts",
           "revocation-ordering-race.flow.ts",
           "invite-verification-proof.flow.ts",
+          "one-time-token-consume.flow.ts",
         ]) {
           assert.ok(
             fs.existsSync(path.join(tmp, dir, "skills", "invar-audit", "templates", f)),
