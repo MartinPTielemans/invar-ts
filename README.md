@@ -20,7 +20,8 @@ Unit tests check a few examples. TypeScript checks static shapes. Neither catche
 
 `invar-ts` compiles `defineFlow(...)` directly from the TypeScript AST to SMT-LIB2 and verifies it with Z3 (native `z3` in ~2 ms, with automatic bundled WASM fallback):
 
-* **Single source of truth** — run the verified flow in prod (`init`, `hydrate`, `tryStep`, `allowedTransitions`) or bind it to existing services with `invar-ts/test` conformance checks and AST symbol `source:` anchors.
+* **Single source of truth** — import real production guard/apply functions across files, bind flows once to your DB with `bindStore({ load, save, transaction })`, or verify persisted rows with `defineLaws()` + `wrapDbWithInvariantChecks()`.
+* **Bypass & drift protection** — `invar check-bypasses` catches direct DB writes (Drizzle/Prisma/Kysely/Knex) to protected tables/columns outside verified transitions, and AST symbol `source:` anchors catch handler drift.
 * **Unbounded proofs** — 1-induction, automatic `k`-induction, Houdini lemma synthesis, and Z3 Spacer (CHC/PDR), plus automatic anti-vacuity (flags dead transitions) and real JS runtime replay on every counterexample.
 * **PR & agent guardrails** — semantic `invar diff main` (fails CI if a PR weakens or deletes an invariant), SARIF 2.1.0 Code Scanning output, reusable GitHub Action, and a built-in stdio MCP server (`invar setup`).
 
@@ -124,8 +125,11 @@ Install native Z3 (`brew install z3` / `apt-get install z3`) for millisecond pro
 
 ## Keeping Specs & Code in Sync
 
+* **Cross-file pure imports:** Reference real exported functions (`guard: canCapture, apply: applyCapture`) straight from `./billing.ts` inside `defineFlow(...)` — Z3 compiles and verifies the production function body directly.
+* **Persistence bindings (`bindStore`):** Bind a flow once (`const payments = PaymentLedger.bindStore({ load, save, transaction })`) so handlers become a 1-liner `await payments.exec(id, "capture", { args: { amount } })`.
+* **Write-path bypass detection (`check-bypasses`):** Declare `protects: { table: "payments", columns: ["status", "capturedAmount"] }` (or `defineLaws(...)`) and run `npx invar-ts check-bypasses` to catch any direct Drizzle/Prisma/Kysely/Knex write that mutates protected columns outside a verified transition.
+* **Live test-DB invariant hook (`invar-ts/test`):** Wrap your test DB client once with `wrapDbWithInvariantChecks(db, { laws, readRows })` so every existing Vitest / `node:test` test asserts your Law Book after every real SQL write.
 * **AST symbol anchors:** Tag flows/transitions with `source: "src/billing/payment.ts#PaymentService.capture"`, stamp SHA-256 hashes with `npx invar-ts check-anchors --stamp`, and fail CI (`--check-anchors`) only when the anchored symbol itself changes.
-* **Runtime conformance (`invar-ts/test`):** Bind your real service/DB tests to the proven spec with `createConformanceTracker`, `replayAgainstImpl`, and `fuzzAgainstImpl` — or export runnable Vitest / `node:test` counterexample tests via `--emit-tests`.
 
 ---
 
@@ -144,9 +148,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 24 }
-      - uses: MartinPTielemans/invar-ts@v0.7.0
+      - uses: MartinPTielemans/invar-ts@v0.8.0
         with:
           check-anchors: "true"
+          check-bypasses: "true"
           sarif-file: "invar.sarif" # optional GitHub Code Scanning upload
 ```
 
@@ -164,7 +169,8 @@ npx invar-ts setup [claude|cursor|codex|t3|all] --write
 
 ```bash
 npx invar-ts init [template] [--list] [--dir flows] [--ci] [--agent all]
-npx invar-ts verify [files...] [--check-anchors] [--k-induction N] [--sarif [file]] [--emit-tests <dir>] [--json|--markdown]
+npx invar-ts verify [files...] [--check-anchors] [--check-bypasses] [--protect table[:cols]] [--k-induction N] [--sarif [file]] [--emit-tests <dir>] [--json|--markdown]
+npx invar-ts check-bypasses [files...] [--protect table[:col1,col2]] [--cwd <dir>] [--json|--markdown]
 npx invar-ts check-anchors [files...] [--stamp]
 npx invar-ts diff <git-ref|base.flow.ts> [files...|head.flow.ts] [--json|--markdown]
 npx invar-ts watch [files...]

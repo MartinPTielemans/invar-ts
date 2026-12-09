@@ -173,6 +173,11 @@ export interface TransitionBuilder<
     def: TransitionDef<State, S, P, A, R, D, M, ActorKey>,
   ): TransitionDef<State, S, P, A, R, D, M, ActorKey>;
 }
+export interface FlowProtectionSpec {
+  readonly table: string;
+  readonly columns?: readonly string[];
+  readonly allowedFiles?: readonly string[];
+}
 export interface FlowConfig<
   S extends string,
   State extends FlowStateBase<S>,
@@ -186,6 +191,8 @@ export interface FlowConfig<
   name: string;
   /** Optional source code anchor for drift checking (e.g. "src/oms/cancelOrder.ts#L1-L220"). */
   source?: string;
+  /** Optional DB table/column protection spec checked by `invar check-bypasses`. */
+  protects?: FlowProtectionSpec | readonly FlowProtectionSpec[];
   states: readonly S[];
   enums?: Record<string, readonly string[]>;
   params?: P;
@@ -264,6 +271,72 @@ export interface HydrateOptions {
   verifyInvariants?: boolean;
 }
 
+export type BoundExecFailureReason = TryStepFailureReason | "not_found" | "hydrated_invariant_violated";
+
+export type BoundExecResult<
+  State,
+  P extends ParamsSchema,
+  A extends ActorsSchema,
+  R extends RecordsSchema,
+  D extends DerivedValues,
+  InvKey extends string,
+  Saved = void,
+> =
+  | {
+      readonly ok: true;
+      readonly next: FlowInstanceState<State, P, A, R>;
+      readonly derived: ResolvedDerived<D>;
+      readonly saved: Saved;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: BoundExecFailureReason;
+      readonly message: string;
+      readonly violated?: readonly InvKey[];
+    };
+
+export interface FlowStoreAdapter<
+  Id,
+  State,
+  P extends ParamsSchema,
+  A extends ActorsSchema,
+  R extends RecordsSchema,
+  Saved = void,
+  Tx = undefined,
+> {
+  /** Load persisted state for `id`. Return `null`/`undefined` when the record does not exist. */
+  load: (id: Id, tx: Tx) => Promise<HydrateInput<State, P, A, R> | null | undefined> | HydrateInput<State, P, A, R> | null | undefined;
+  /** Persist the verified next state returned by the Z3-proven transition. */
+  save: (id: Id, next: FlowInstanceState<State, P, A, R>, tx: Tx) => Promise<Saved> | Saved;
+  /** Optional atomic transaction wrapper (e.g. `(fn) => db.transaction(fn)`). */
+  transaction?: <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>;
+  /** Verify invariants on loaded state before stepping (default: true). */
+  verifyOnLoad?: boolean;
+}
+
+export interface BoundFlowStore<
+  Id,
+  State,
+  P extends ParamsSchema,
+  A extends ActorsSchema,
+  R extends RecordsSchema,
+  D extends DerivedValues,
+  InvKey extends string,
+  Transitions extends Record<string, TransitionDef<State, any, P, A, R, D, any, any>>,
+  Saved = void,
+> {
+  exec<K extends keyof Transitions>(
+    id: Id,
+    action: K,
+    ...opts: OptArgs<Transitions[K]>
+  ): Promise<BoundExecResult<State, P, A, R, D, InvKey, Saved>>;
+  execOrThrow<K extends keyof Transitions>(
+    id: Id,
+    action: K,
+    ...opts: OptArgs<Transitions[K]>
+  ): Promise<{ readonly next: FlowInstanceState<State, P, A, R>; readonly derived: ResolvedDerived<D>; readonly saved: Saved }>;
+}
+
 export interface CompiledFlow<
   S extends string,
   State extends FlowStateBase<S>,
@@ -276,6 +349,7 @@ export interface CompiledFlow<
 > {
   readonly name: string;
   readonly source?: string;
+  readonly protects?: readonly FlowProtectionSpec[];
   readonly states: readonly S[];
   readonly params?: P;
   readonly actors?: A;
@@ -285,6 +359,10 @@ export interface CompiledFlow<
   initUnchecked(...args: keyof P extends never ? [] : [params: ResolvedParams<P>]): FlowInstanceState<State, P, A, R>;
   /** Reconstruct a typed flow instance from persisted/DB state so proven transitions can run directly in production handlers. */
   hydrate(input: HydrateInput<State, P, A, R>, opts?: HydrateOptions): FlowInstanceState<State, P, A, R>;
+  /** Bind this verified flow once to a persistence store (`load` / `save` / optional `transaction`) so handlers execute proven transitions in one line. */
+  bindStore<Id, Saved = void, Tx = undefined>(
+    adapter: FlowStoreAdapter<Id, State, P, A, R, Saved, Tx>,
+  ): BoundFlowStore<Id, State, P, A, R, D, InvKey, Transitions, Saved>;
   derive(inst: FlowInstanceState<State, P, A, R>): ResolvedDerived<D>;
   can<K extends keyof Transitions>(inst: FlowInstanceState<State, P, A, R>, action: K, ...opts: OptArgs<Transitions[K]>): boolean;
   /** Return transition names currently allowed from `inst` (checks `from` and, for argless transitions, `guard`). */
@@ -579,9 +657,85 @@ export function defineFlow<
     return res.next;
   }
 
+  const normalizedProtects = config.protects
+    ? Array.isArray(config.protects)
+      ? config.protects
+      : [config.protects]
+    : undefined;
+
+  function tryStep<K extends keyof Transitions>(
+    inst: FlowInstanceState<State, P, A, R>,
+    action: K,
+    ...opts: OptArgs<Transitions[K]>
+  ): TryStepResult<State, P, A, R, D, InvKey> {
+    const res = tryApplyRaw(inst, action, opts[0] as any);
+    if (!res.ok) return res;
+    const inv = checkInvariants(res.next);
+    if (!inv.ok) {
+      return {
+        ok: false,
+        reason: "invariant_violated",
+        message: `[${config.name}] Invariant violation after "${String(action)}": ${inv.violated.join(", ")}`,
+        violated: inv.violated,
+      };
+    }
+    return { ok: true, next: res.next, derived: derive(res.next) };
+  }
+
+  function bindStore<Id, Saved = void, Tx = undefined>(
+    adapter: FlowStoreAdapter<Id, State, P, A, R, Saved, Tx>,
+  ): BoundFlowStore<Id, State, P, A, R, D, InvKey, Transitions, Saved> {
+    const runInTx = <T>(fn: (tx: Tx) => Promise<T>): Promise<T> =>
+      adapter.transaction ? adapter.transaction(fn) : fn(undefined as Tx);
+
+    async function exec<K extends keyof Transitions>(
+      id: Id,
+      action: K,
+      ...opts: OptArgs<Transitions[K]>
+    ): Promise<BoundExecResult<State, P, A, R, D, InvKey, Saved>> {
+      return runInTx(async (tx) => {
+        const loaded = await adapter.load(id, tx);
+        if (!loaded) {
+          return {
+            ok: false,
+            reason: "not_found",
+            message: `[${config.name}] Record "${String(id)}" not found`,
+          };
+        }
+        let inst: FlowInstanceState<State, P, A, R>;
+        try {
+          inst = hydrate(loaded, { verifyInvariants: adapter.verifyOnLoad ?? true });
+        } catch (err) {
+          return {
+            ok: false,
+            reason: "hydrated_invariant_violated",
+            message: err instanceof Error ? err.message : String(err),
+          };
+        }
+        const stepRes = tryStep(inst, action, ...opts);
+        if (!stepRes.ok) return stepRes;
+        const saved = await adapter.save(id, stepRes.next, tx);
+        return { ok: true, next: stepRes.next, derived: stepRes.derived, saved };
+      });
+    }
+
+    async function execOrThrow<K extends keyof Transitions>(
+      id: Id,
+      action: K,
+      ...opts: OptArgs<Transitions[K]>
+    ) {
+      const res = await exec(id, action, ...opts);
+      if (!res.ok) throw new Error(res.message);
+      return { next: res.next, derived: res.derived, saved: res.saved };
+    }
+
+    return { exec, execOrThrow };
+  }
+
   return {
     name: config.name,
     ...(config.source ? { source: config.source } : {}),
+    ...(normalizedProtects ? { protects: normalizedProtects } : {}),
     states: config.states,
     ...(config.params ? { params: config.params } : {}),
     ...(config.actors ? { actors: config.actors } : {}),
@@ -595,6 +749,7 @@ export function defineFlow<
       return inst;
     },
     hydrate,
+    bindStore,
     derive,
     can(inst, action, ...opts) {
       const t = transitions[action];
@@ -646,20 +801,7 @@ export function defineFlow<
       if (!inv.ok) throw new Error(`[${config.name}] Invariant violation after "${String(action)}": ${inv.violated.join(", ")}`);
       return next;
     },
-    tryStep(inst, action, ...opts) {
-      const res = tryApplyRaw(inst, action, opts[0] as any);
-      if (!res.ok) return res;
-      const inv = checkInvariants(res.next);
-      if (!inv.ok) {
-        return {
-          ok: false,
-          reason: "invariant_violated",
-          message: `[${config.name}] Invariant violation after "${String(action)}": ${inv.violated.join(", ")}`,
-          violated: inv.violated,
-        };
-      }
-      return { ok: true, next: res.next, derived: derive(res.next) };
-    },
+    tryStep,
     checkInvariants,
   };
 }

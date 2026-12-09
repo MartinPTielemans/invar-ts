@@ -28,6 +28,10 @@ inputs:
     description: "Check source: anchors declared in *.flow.ts files for AST symbol/hash drift."
     required: false
     default: "true"
+  check-bypasses:
+    description: "Scan TypeScript files for direct DB writes bypassing protected flow/law tables."
+    required: false
+    default: "true"
   sarif-file:
     description: "Optional path to write a SARIF 2.1.0 report (for GitHub Code Scanning upload-sarif)."
     required: false
@@ -65,6 +69,7 @@ runs:
         INPUT_BASE_REF: ${{ inputs.base-ref }}
         INPUT_K_INDUCTION: ${{ inputs.k-induction }}
         INPUT_CHECK_ANCHORS: ${{ inputs.check-anchors }}
+        INPUT_CHECK_BYPASSES: ${{ inputs.check-bypasses }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
         PR_BASE: ${{ github.event.pull_request.base.ref }}
       run: |
@@ -72,6 +77,9 @@ runs:
         EXTRA_FLAGS=()
         if [ "$INPUT_CHECK_ANCHORS" = "true" ]; then
           EXTRA_FLAGS+=(--check-anchors)
+        fi
+        if [ "$INPUT_CHECK_BYPASSES" = "true" ]; then
+          EXTRA_FLAGS+=(--check-bypasses)
         fi
         if [ -n "$INPUT_SARIF_FILE" ]; then
           EXTRA_FLAGS+=(--sarif "$INPUT_SARIF_FILE")

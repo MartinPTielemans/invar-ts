@@ -5,6 +5,9 @@ export {
   type ArgFieldType,
   type ArgsSchema,
   type BoolArgSpec,
+  type BoundExecFailureReason,
+  type BoundExecResult,
+  type BoundFlowStore,
   type BoundedIntArgSpec,
   type CompiledFlow,
   type DerivedCtx,
@@ -13,7 +16,9 @@ export {
   type EnumArgSpec,
   type FlowConfig,
   type FlowInstanceState,
+  type FlowProtectionSpec,
   type FlowStateBase,
+  type FlowStoreAdapter,
   type HydrateInput,
   type HydrateOptions,
   type IndexArgSpec,
@@ -36,6 +41,19 @@ export {
   type TryStepFailureReason,
   type TryStepResult,
 } from "./flow.js";
+export {
+  createDbInvariantGuard,
+  defineLaws,
+  LawViolationError,
+  wrapDbWithInvariantChecks,
+  type CompiledLawBook,
+  type DbInvariantGuard,
+  type DbInvariantGuardOptions,
+  type LawBookConfig,
+  type LawBookTables,
+  type RowLawFn,
+  type TableLawSpec,
+} from "./laws.js";
 export {
   assertTraceConforms,
   ConformanceError,
@@ -85,3 +103,14 @@ export {
   type InitResult,
 } from "./init.js";
 export { formatVerifySarif, type SarifOptions } from "./sarif.js";
+export {
+  checkBypasses,
+  discoverLawFiles,
+  parseProtectFlagSpec,
+  parseProtectionRulesFromLawFile,
+  type BypassCheckReport,
+  type BypassCheckSite,
+  type CheckBypassesOptions,
+  type ProtectionRule,
+  type WiredTransitionCall,
+} from "./bypasses.js";

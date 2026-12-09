@@ -7,7 +7,7 @@ export interface FlowStarterTemplate {
     readonly source: string;
 }
 export declare const STARTER_TEMPLATES: readonly FlowStarterTemplate[];
-export declare const GITHUB_WORKFLOW_TEMPLATE = "name: Formal Invariants\non:\n  pull_request:\n  push:\n    branches: [main]\n\npermissions:\n  contents: read\n  pull-requests: write\n\njobs:\n  invar:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-node@v4\n        with:\n          node-version: 24\n      - uses: MartinPTielemans/invar-ts@v0.7.2\n        with:\n          check-anchors: \"true\"\n";
+export declare const GITHUB_WORKFLOW_TEMPLATE = "name: Formal Invariants\non:\n  pull_request:\n  push:\n    branches: [main]\n\npermissions:\n  contents: read\n  pull-requests: write\n\njobs:\n  invar:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-node@v4\n        with:\n          node-version: 24\n      - uses: MartinPTielemans/invar-ts@v0.8.0\n        with:\n          check-anchors: \"true\"\n          check-bypasses: \"true\"\n";
 export interface InitOptions {
     readonly cwd: string;
     readonly template?: string;

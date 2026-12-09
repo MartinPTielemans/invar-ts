@@ -39,3 +39,27 @@ export {
   type GenerateTestOptions,
   type TestRunner,
 } from "./codegen.js";
+export {
+  createDbInvariantGuard,
+  defineLaws,
+  LawViolationError,
+  wrapDbWithInvariantChecks,
+  type CompiledLawBook,
+  type DbInvariantGuard,
+  type DbInvariantGuardOptions,
+  type LawBookConfig,
+  type LawBookTables,
+  type RowLawFn,
+  type TableLawSpec,
+} from "./laws.js";
+export {
+  checkBypasses,
+  discoverLawFiles,
+  parseProtectFlagSpec,
+  parseProtectionRulesFromLawFile,
+  type BypassCheckReport,
+  type BypassCheckSite,
+  type CheckBypassesOptions,
+  type ProtectionRule,
+  type WiredTransitionCall,
+} from "./bypasses.js";

@@ -227,8 +227,9 @@ const nodeShimPlugin = {
             export function mkdirSync() {}
             export function realpathSync(p) { return p; }
             export function existsSync() { return false; }
+            export function statSync() { return { isFile: () => false }; }
             export function rmSync() {}
-            export default { readFileSync, writeFileSync, mkdirSync, realpathSync, existsSync, rmSync };
+            export default { readFileSync, writeFileSync, mkdirSync, realpathSync, existsSync, statSync, rmSync };
           `,
           loader: "js",
         };

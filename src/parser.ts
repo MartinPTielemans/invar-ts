@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import * as ts from "typescript";
 
 export type FieldKind = "state" | "enum" | "int" | "bool";
@@ -101,9 +102,15 @@ export interface ActionInstance {
   actorIndex?: number;
   label: string;
 }
+export interface FlowProtectionSpec {
+  table: string;
+  columns?: string[];
+  allowedFiles?: string[];
+}
 export interface ParsedFlow {
   name: string;
   sourceAnchor?: string;
+  protects?: FlowProtectionSpec[];
   exportName?: string;
   filePath: string;
   sourceFile?: ts.SourceFile;
@@ -154,11 +161,22 @@ function asArr(expr: ts.Expression | undefined, label: string): ts.ArrayLiteralE
   return e;
 }
 
-function asArrow(expr: ts.Expression | undefined, label: string): ts.ArrowFunction {
+interface ResolvedFnRef {
+  fn: ts.ArrowFunction | ts.FunctionDeclaration | ts.FunctionExpression;
+  sf: ts.SourceFile;
+}
+
+function asFn(
+  expr: ts.Expression | undefined,
+  label: string,
+  sf: ts.SourceFile,
+  fnRefs?: Map<string, ResolvedFnRef>,
+): ResolvedFnRef {
   if (!expr) throw new Error(`Missing ${label}`);
   const e = unwrap(expr);
-  if (!ts.isArrowFunction(e)) throw new Error(`${label} must be an arrow function`);
-  return e;
+  if (ts.isArrowFunction(e) || ts.isFunctionExpression(e)) return { fn: e, sf };
+  if (ts.isIdentifier(e) && fnRefs?.has(e.text)) return fnRefs.get(e.text)!;
+  throw new Error(`${formatNodeLoc(e, sf, sf.fileName)}${label} must be an arrow function or reference a pure function`);
 }
 
 function objProps(obj: ts.ObjectLiteralExpression, label = "object"): Map<string, ts.Expression> {
@@ -602,7 +620,8 @@ export function parseFnBlockBody(body: ts.ConciseBody, sf: ts.SourceFile | undef
   return { locals, returnExpr };
 }
 
-function parseFnBody(fn: ts.ArrowFunction, sf: ts.SourceFile): ParsedFnBody {
+function parseFnBody(fn: ts.ArrowFunction | ts.FunctionDeclaration | ts.FunctionExpression, sf: ts.SourceFile): ParsedFnBody {
+  if (!fn.body) throw new Error(`Missing function body: ${fn.getText(sf)}`);
   return parseFnBlockBody(fn.body, sf, fn.getText(sf));
 }
 
@@ -644,7 +663,7 @@ function tryLit(expr: ts.Expression, consts?: Record<string, string | number | b
   try { return parseLit(expr, consts); } catch { return undefined; }
 }
 
-function parseBindings(fn: ts.ArrowFunction, sf: ts.SourceFile): CtxBindings {
+function parseBindings(fn: ts.ArrowFunction | ts.FunctionDeclaration | ts.FunctionExpression, sf: ts.SourceFile): CtxBindings {
   const b: CtxBindings = {};
   const first = fn.parameters[0];
   if (!first) return b;
@@ -973,6 +992,133 @@ function finalizeEnumFieldValues(
   return field.enumValues.length !== prevSize;
 }
 
+function resolveRelativeModuleFile(fromFilePath: string, specifier: string): string | null {
+  if (!specifier.startsWith(".") || !fromFilePath || fromFilePath.startsWith("<")) return null;
+  const baseDir = path.dirname(fromFilePath);
+  const stripped = specifier.replace(/\.(?:m?js|cjs)$/, "");
+  const candidates = [
+    path.resolve(baseDir, specifier),
+    path.resolve(baseDir, `${stripped}.ts`),
+    path.resolve(baseDir, `${stripped}.tsx`),
+    path.resolve(baseDir, `${stripped}.mts`),
+    path.resolve(baseDir, stripped, "index.ts"),
+    path.resolve(baseDir, stripped, "index.tsx"),
+  ];
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+    } catch {
+      // Browser shims / unreadable path: skip cleanly
+    }
+  }
+  return null;
+}
+
+function collectModuleDecls(
+  sf: ts.SourceFile,
+  consts: Record<string, string | number | boolean>,
+  helpers: Record<string, ParsedHelper>,
+  typeAliases: Record<string, string[]>,
+  fnRefs: Map<string, ResolvedFnRef>,
+  onlyExported = false,
+): void {
+  const isExported = (stmt: ts.Statement): boolean => {
+    if (!onlyExported) return true;
+    const mods = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) : undefined;
+    return Boolean(mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
+  };
+  for (const stmt of sf.statements) {
+    if (!isExported(stmt)) continue;
+    if (ts.isTypeAliasDeclaration(stmt)) {
+      const vals = extractEnumFromTypeNode(stmt.type, typeAliases);
+      if (vals && vals.length > 0) typeAliases[stmt.name.text] = vals;
+    } else if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.initializer) {
+          const lit = tryLit(decl.initializer, consts);
+          if (lit !== undefined) {
+            consts[decl.name.text] = lit;
+          } else {
+            const init = unwrap(decl.initializer);
+            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+              fnRefs.set(decl.name.text, { fn: init, sf });
+              if (init.parameters.every((p) => ts.isIdentifier(p.name))) {
+                try {
+                  helpers[decl.name.text] = {
+                    name: decl.name.text,
+                    params: init.parameters.map((p) => (p.name as ts.Identifier).text),
+                    fnBody: parseFnBody(init, sf),
+                  };
+                } catch {
+                  // Non-pure helper arrow function (still usable via fnRefs if it takes ctx destructuring)
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+      fnRefs.set(stmt.name.text, { fn: stmt, sf });
+      if (stmt.parameters.every((p) => ts.isIdentifier(p.name))) {
+        try {
+          helpers[stmt.name.text] = {
+            name: stmt.name.text,
+            params: stmt.parameters.map((p) => (p.name as ts.Identifier).text),
+            fnBody: parseFnBlockBody(stmt.body, sf, stmt.name.text),
+          };
+        } catch {
+          // Non-pure function declaration
+        }
+      }
+    }
+  }
+}
+
+function collectRelativeImports(
+  sf: ts.SourceFile,
+  filePath: string,
+  consts: Record<string, string | number | boolean>,
+  helpers: Record<string, ParsedHelper>,
+  typeAliases: Record<string, string[]>,
+  fnRefs: Map<string, ResolvedFnRef>,
+  visited = new Set<string>(),
+  depth = 0,
+): void {
+  if (depth > 2) return;
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    const spec = stmt.moduleSpecifier.text;
+    const resolved = resolveRelativeModuleFile(filePath, spec);
+    if (!resolved || visited.has(resolved)) continue;
+    visited.add(resolved);
+    let modSource: string;
+    try {
+      modSource = fs.readFileSync(resolved, "utf8");
+    } catch {
+      continue;
+    }
+    const modSf = ts.createSourceFile(resolved, modSource, ts.ScriptTarget.Latest, true);
+    const modConsts: Record<string, string | number | boolean> = {};
+    const modHelpers: Record<string, ParsedHelper> = {};
+    const modTypes: Record<string, string[]> = {};
+    const modFns = new Map<string, ResolvedFnRef>();
+    collectRelativeImports(modSf, resolved, modConsts, modHelpers, modTypes, modFns, visited, depth + 1);
+    collectModuleDecls(modSf, modConsts, modHelpers, modTypes, modFns, true);
+
+    const named = stmt.importClause?.namedBindings;
+    if (named && ts.isNamedImports(named)) {
+      for (const el of named.elements) {
+        const exportedName = (el.propertyName ?? el.name).text;
+        const localName = el.name.text;
+        if (exportedName in modConsts) consts[localName] = modConsts[exportedName];
+        if (exportedName in modTypes) typeAliases[localName] = modTypes[exportedName];
+        if (exportedName in modHelpers) helpers[localName] = { ...modHelpers[exportedName], name: localName };
+        if (modFns.has(exportedName)) fnRefs.set(localName, modFns.get(exportedName)!);
+      }
+    }
+  }
+}
+
 export function parseFlowsFromSource(sourceText: string, filePath: string): ParsedFlow[] {
   const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
   const parseDiags = (sf as unknown as { parseDiagnostics?: ts.Diagnostic[] }).parseDiagnostics;
@@ -985,44 +1131,9 @@ export function parseFlowsFromSource(sourceText: string, filePath: string): Pars
   const consts: Record<string, string | number | boolean> = {};
   const helpers: Record<string, ParsedHelper> = {};
   const typeAliases: Record<string, string[]> = {};
-  for (const stmt of sf.statements) {
-    if (ts.isTypeAliasDeclaration(stmt)) {
-      const vals = extractEnumFromTypeNode(stmt.type, typeAliases);
-      if (vals && vals.length > 0) typeAliases[stmt.name.text] = vals;
-    } else if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
-      for (const decl of stmt.declarationList.declarations) {
-        if (ts.isIdentifier(decl.name) && decl.initializer) {
-          const lit = tryLit(decl.initializer, consts);
-          if (lit !== undefined) {
-            consts[decl.name.text] = lit;
-          } else {
-            const init = unwrap(decl.initializer);
-            if (ts.isArrowFunction(init) && init.parameters.every((p) => ts.isIdentifier(p.name))) {
-              try {
-                helpers[decl.name.text] = {
-                  name: decl.name.text,
-                  params: init.parameters.map((p) => (p.name as ts.Identifier).text),
-                  fnBody: parseFnBody(init, sf),
-                };
-              } catch {
-                // Non-pure helper arrow function (not usable in proof expressions)
-              }
-            }
-          }
-        }
-      }
-    } else if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body && stmt.parameters.every((p) => ts.isIdentifier(p.name))) {
-      try {
-        helpers[stmt.name.text] = {
-          name: stmt.name.text,
-          params: stmt.parameters.map((p) => (p.name as ts.Identifier).text),
-          fnBody: parseFnBlockBody(stmt.body, sf, stmt.name.text),
-        };
-      } catch {
-        // Non-pure function declaration
-      }
-    }
-  }
+  const fnRefs = new Map<string, ResolvedFnRef>();
+  collectRelativeImports(sf, filePath, consts, helpers, typeAliases, fnRefs);
+  collectModuleDecls(sf, consts, helpers, typeAliases, fnRefs, false);
   const flows: ParsedFlow[] = [];
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node)) {
@@ -1040,7 +1151,7 @@ export function parseFlowsFromSource(sourceText: string, filePath: string): Pars
             ? node.parent.name.text
             : undefined;
         try {
-          flows.push(parseFlowObj(arg, filePath, sf, consts, helpers, typeAliases, exportName));
+          flows.push(parseFlowObj(arg, filePath, sf, consts, helpers, typeAliases, fnRefs, exportName));
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (msg.startsWith(`${filePath}:`)) throw err;
@@ -1059,7 +1170,7 @@ export function parseFlowsFromFile(filePath: string): ParsedFlow[] {
 }
 
 const VALID_FLOW_KEYS = new Set([
-  "name", "source", "states", "enums", "params", "paramConstraints",
+  "name", "source", "protects", "states", "enums", "params", "paramConstraints",
   "actors", "records", "initial", "derived", "invariants", "transitions",
 ]);
 const VALID_TRANSITION_KEYS = new Set([
@@ -1087,6 +1198,7 @@ function parseFlowObj(
   consts: Record<string, string | number | boolean>,
   helpers: Record<string, ParsedHelper>,
   typeAliases: Record<string, string[]>,
+  fnRefs: Map<string, ResolvedFnRef>,
   exportName?: string,
 ): ParsedFlow {
   const props = objProps(obj, "defineFlow(...)");
@@ -1222,10 +1334,10 @@ function parseFlowObj(
   const initialParamName = ts.isArrowFunction(initRaw) ? initRaw.parameters[0]?.name.getText(sf) : undefined;
   let paramConstraint: ParsedFlow["paramConstraint"];
   if (props.has("paramConstraints")) {
-    const fn = asArrow(props.get("paramConstraints")!, `[${name}].paramConstraints`);
-    const pName = fn.parameters[0]?.name.getText(sf) ?? "p";
-    const fnBody = parseFnBody(fn, sf);
-    paramConstraint = { paramName: pName, fnBody, source: exprSource(fnBody.returnExpr, fn.body, sf) };
+    const { fn, sf: fnSf } = asFn(props.get("paramConstraints")!, `[${name}].paramConstraints`, sf, fnRefs);
+    const pName = fn.parameters[0]?.name.getText(fnSf) ?? "p";
+    const fnBody = parseFnBody(fn, fnSf);
+    paramConstraint = { paramName: pName, fnBody, source: exprSource(fnBody.returnExpr, fn.body!, fnSf) };
   }
   const initObj = ts.isArrowFunction(initRaw)
     ? asObj(parseFnBody(initRaw, sf).returnExpr, "initial()")
@@ -1266,16 +1378,16 @@ function parseFlowObj(
   const derived: ParsedDerived[] = [];
   if (props.has("derived")) {
     for (const [dName, fnExpr] of objProps(asObj(props.get("derived"), "derived"))) {
-      const fn = asArrow(fnExpr, `derived.${dName}`);
-      derived.push({ name: dName, bindings: parseBindings(fn, sf), fnBody: parseFnBody(fn, sf), source: fn.body.getText(sf).replace(/\s+/g, " ") });
+      const { fn, sf: fnSf } = asFn(fnExpr, `derived.${dName}`, sf, fnRefs);
+      derived.push({ name: dName, bindings: parseBindings(fn, fnSf), fnBody: parseFnBody(fn, fnSf), source: fn.body!.getText(fnSf).replace(/\s+/g, " ") });
     }
   }
 
   const invariants: ParsedInvariant[] = [];
   for (const [iName, fnExpr] of objProps(asObj(props.get("invariants"), "invariants"))) {
-    const fn = asArrow(fnExpr, `invariants.${iName}`);
-    const fnBody = parseFnBody(fn, sf);
-    invariants.push({ name: iName, bindings: parseBindings(fn, sf), fnBody, source: exprSource(fnBody.returnExpr, fn.body, sf) });
+    const { fn, sf: fnSf } = asFn(fnExpr, `invariants.${iName}`, sf, fnRefs);
+    const fnBody = parseFnBody(fn, fnSf);
+    invariants.push({ name: iName, bindings: parseBindings(fn, fnSf), fnBody, source: exprSource(fnBody.returnExpr, fn.body!, fnSf) });
   }
 
   const transRaw = unwrap(props.get("transitions")!);
@@ -1319,16 +1431,16 @@ function parseFlowObj(
 
     const guard = tp.has("guard")
       ? (() => {
-          const fn = asArrow(tp.get("guard"), `${tName}.guard`);
-          return { bindings: parseBindings(fn, sf), fnBody: parseFnBody(fn, sf) };
+          const { fn, sf: fnSf } = asFn(tp.get("guard"), `${tName}.guard`, sf, fnRefs);
+          return { bindings: parseBindings(fn, fnSf), fnBody: parseFnBody(fn, fnSf) };
         })()
       : undefined;
 
     const apply = tp.has("apply")
       ? (() => {
-          const applyFn = asArrow(tp.get("apply"), `${tName}.apply`);
-          const bindings = parseBindings(applyFn, sf);
-          const applyParsed = parseFnBody(applyFn, sf);
+          const { fn: applyFn, sf: fnSf } = asFn(tp.get("apply"), `${tName}.apply`, sf, fnRefs);
+          const bindings = parseBindings(applyFn, fnSf);
+          const applyParsed = parseFnBody(applyFn, fnSf);
           const updates = parseUpdateBody(applyParsed.returnExpr, bindings.s, "s", `${tName}.apply`);
           return { bindings, locals: applyParsed.locals, updates };
         })()
@@ -1336,9 +1448,9 @@ function parseFlowObj(
 
     const applyActor = tp.has("applyActor")
       ? (() => {
-          const fn = asArrow(tp.get("applyActor"), `${tName}.applyActor`);
-          const bindings = parseBindings(fn, sf);
-          const parsed = parseFnBody(fn, sf);
+          const { fn, sf: fnSf } = asFn(tp.get("applyActor"), `${tName}.applyActor`, sf, fnRefs);
+          const bindings = parseBindings(fn, fnSf);
+          const parsed = parseFnBody(fn, fnSf);
           const updates = parseUpdateBody(parsed.returnExpr, bindings.actor, "actor", `${tName}.applyActor`);
           return { bindings, locals: parsed.locals, updates };
         })()
@@ -1357,22 +1469,22 @@ function parseFlowObj(
             if (modeCount !== 1) {
               throw new Error(`${tName}.applyRecords.${rName} must specify exactly one of "at", "where", or "all: true".`);
             }
-            const updFn = asArrow(rp.get("update"), `${tName}.applyRecords.${rName}.update`);
-            const updBindings = parseBindings(updFn, sf);
-            const updParsed = parseFnBody(updFn, sf);
+            const { fn: updFn, sf: updSf } = asFn(rp.get("update"), `${tName}.applyRecords.${rName}.update`, sf, fnRefs);
+            const updBindings = parseBindings(updFn, updSf);
+            const updParsed = parseFnBody(updFn, updSf);
             const updates = parseUpdateBody(updParsed.returnExpr, updBindings.record, "record", `${tName}.applyRecords.${rName}.update`);
             if (hasAt) {
-              const atFn = asArrow(rp.get("at"), `${tName}.applyRecords.${rName}.at`);
+              const { fn: atFn, sf: atSf } = asFn(rp.get("at"), `${tName}.applyRecords.${rName}.at`, sf, fnRefs);
               out[rName] = {
                 mode: "at",
-                at: { bindings: parseBindings(atFn, sf), fnBody: parseFnBody(atFn, sf) },
+                at: { bindings: parseBindings(atFn, atSf), fnBody: parseFnBody(atFn, atSf) },
                 update: { bindings: updBindings, locals: updParsed.locals, updates },
               };
             } else if (hasWhere) {
-              const whereFn = asArrow(rp.get("where"), `${tName}.applyRecords.${rName}.where`);
+              const { fn: whereFn, sf: whereSf } = asFn(rp.get("where"), `${tName}.applyRecords.${rName}.where`, sf, fnRefs);
               out[rName] = {
                 mode: "where",
-                where: { bindings: parseBindings(whereFn, sf), fnBody: parseFnBody(whereFn, sf) },
+                where: { bindings: parseBindings(whereFn, whereSf), fnBody: parseFnBody(whereFn, whereSf) },
                 update: { bindings: updBindings, locals: updParsed.locals, updates },
               };
             } else {
@@ -1433,9 +1545,28 @@ function parseFlowObj(
   }
 
   const flowSourceAnchor = props.has("source") ? String(parseLit(props.get("source")!, consts, sf, filePath)) : undefined;
+  let protects: FlowProtectionSpec[] | undefined;
+  if (props.has("protects")) {
+    const parseOneProtect = (expr: ts.Expression): FlowProtectionSpec => {
+      const pp = objProps(asObj(expr, `[${name}].protects`), `[${name}].protects`);
+      const table = String(parseLit(pp.get("table")!, consts, sf, filePath));
+      const columns = pp.has("columns")
+        ? asArr(pp.get("columns"), `[${name}].protects.columns`).elements.map((e) => String(parseLit(e, consts, sf, filePath)))
+        : undefined;
+      const allowedFiles = pp.has("allowedFiles")
+        ? asArr(pp.get("allowedFiles"), `[${name}].protects.allowedFiles`).elements.map((e) => String(parseLit(e, consts, sf, filePath)))
+        : undefined;
+      return { table, ...(columns ? { columns } : {}), ...(allowedFiles ? { allowedFiles } : {}) };
+    };
+    const rawProt = unwrap(props.get("protects")!);
+    protects = ts.isArrayLiteralExpression(rawProt)
+      ? rawProt.elements.map((el) => parseOneProtect(el))
+      : [parseOneProtect(rawProt)];
+  }
   return {
     name,
     ...(flowSourceAnchor ? { sourceAnchor: flowSourceAnchor } : {}),
+    ...(protects ? { protects } : {}),
     ...(exportName ? { exportName } : {}),
     filePath,
     sourceFile: sf,

@@ -739,9 +739,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - uses: MartinPTielemans/invar-ts@v0.7.2
+      - uses: MartinPTielemans/invar-ts@v0.8.0
         with:
           check-anchors: "true"
+          check-bypasses: "true"
 `;
 export function getStarterTemplate(id) {
     return STARTER_TEMPLATES.find((t) => t.id === id);

@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import type { AnchorCheckReport } from "./anchors.js";
+import type { BypassCheckReport } from "./bypasses.js";
 import type { FlowVerificationReport } from "./verifier.js";
 
 export interface SarifOptions {
@@ -51,6 +52,12 @@ const SARIF_RULES: SarifRule[] = [
     shortDescription: { text: "Anchored source code drifted, symbol is missing, or line range is invalid." },
     defaultConfiguration: { level: "error" },
   },
+  {
+    id: "invar/unguarded-write-bypass",
+    name: "UnguardedWriteBypass",
+    shortDescription: { text: "Direct database mutation to a protected table/column bypassed verified flow transitions." },
+    defaultConfiguration: { level: "error" },
+  },
 ];
 
 function toSarifUri(filePath: string, cwd: string): string {
@@ -77,9 +84,10 @@ export function formatVerifySarif(
   reports: FlowVerificationReport[],
   anchorReport?: AnchorCheckReport,
   options?: SarifOptions,
+  bypassReport?: BypassCheckReport,
 ): Record<string, unknown> {
   const cwd = options?.cwd ? path.resolve(options.cwd) : process.cwd();
-  const version = options?.version ?? "0.7.2";
+  const version = options?.version ?? "0.8.0";
   const results: SarifResult[] = [];
 
   for (const r of reports) {
@@ -137,6 +145,28 @@ export function formatVerifySarif(
           text: `[${item.flowName} · ${item.owner}] ${item.message ?? item.status}`,
         },
         locations: [{ physicalLocation: { artifactLocation: { uri: targetUri }, region } }],
+      });
+    }
+  }
+
+  if (bypassReport) {
+    for (const site of bypassReport.items) {
+      if (site.status !== "bypass") continue;
+      const fnLabel = site.enclosingFunction ? ` in ${site.enclosingFunction}()` : "";
+      results.push({
+        ruleId: "invar/unguarded-write-bypass",
+        level: "error",
+        message: {
+          text: `[${site.owner}] ${site.reason}${fnLabel}`,
+        },
+        locations: [
+          {
+            physicalLocation: {
+              artifactLocation: { uri: toSarifUri(site.filePath, cwd) },
+              region: { startLine: site.line },
+            },
+          },
+        ],
       });
     }
   }

@@ -120,9 +120,15 @@ export interface ActionInstance {
     actorIndex?: number;
     label: string;
 }
+export interface FlowProtectionSpec {
+    table: string;
+    columns?: string[];
+    allowedFiles?: string[];
+}
 export interface ParsedFlow {
     name: string;
     sourceAnchor?: string;
+    protects?: FlowProtectionSpec[];
     exportName?: string;
     filePath: string;
     sourceFile?: ts.SourceFile;

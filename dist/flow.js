@@ -254,9 +254,68 @@ export function defineFlow(config) {
             throw new Error(res.message);
         return res.next;
     }
+    const normalizedProtects = config.protects
+        ? Array.isArray(config.protects)
+            ? config.protects
+            : [config.protects]
+        : undefined;
+    function tryStep(inst, action, ...opts) {
+        const res = tryApplyRaw(inst, action, opts[0]);
+        if (!res.ok)
+            return res;
+        const inv = checkInvariants(res.next);
+        if (!inv.ok) {
+            return {
+                ok: false,
+                reason: "invariant_violated",
+                message: `[${config.name}] Invariant violation after "${String(action)}": ${inv.violated.join(", ")}`,
+                violated: inv.violated,
+            };
+        }
+        return { ok: true, next: res.next, derived: derive(res.next) };
+    }
+    function bindStore(adapter) {
+        const runInTx = (fn) => adapter.transaction ? adapter.transaction(fn) : fn(undefined);
+        async function exec(id, action, ...opts) {
+            return runInTx(async (tx) => {
+                const loaded = await adapter.load(id, tx);
+                if (!loaded) {
+                    return {
+                        ok: false,
+                        reason: "not_found",
+                        message: `[${config.name}] Record "${String(id)}" not found`,
+                    };
+                }
+                let inst;
+                try {
+                    inst = hydrate(loaded, { verifyInvariants: adapter.verifyOnLoad ?? true });
+                }
+                catch (err) {
+                    return {
+                        ok: false,
+                        reason: "hydrated_invariant_violated",
+                        message: err instanceof Error ? err.message : String(err),
+                    };
+                }
+                const stepRes = tryStep(inst, action, ...opts);
+                if (!stepRes.ok)
+                    return stepRes;
+                const saved = await adapter.save(id, stepRes.next, tx);
+                return { ok: true, next: stepRes.next, derived: stepRes.derived, saved };
+            });
+        }
+        async function execOrThrow(id, action, ...opts) {
+            const res = await exec(id, action, ...opts);
+            if (!res.ok)
+                throw new Error(res.message);
+            return { next: res.next, derived: res.derived, saved: res.saved };
+        }
+        return { exec, execOrThrow };
+    }
     return {
         name: config.name,
         ...(config.source ? { source: config.source } : {}),
+        ...(normalizedProtects ? { protects: normalizedProtects } : {}),
         states: config.states,
         ...(config.params ? { params: config.params } : {}),
         ...(config.actors ? { actors: config.actors } : {}),
@@ -271,6 +330,7 @@ export function defineFlow(config) {
             return inst;
         },
         hydrate,
+        bindStore,
         derive,
         can(inst, action, ...opts) {
             const t = transitions[action];
@@ -336,21 +396,7 @@ export function defineFlow(config) {
                 throw new Error(`[${config.name}] Invariant violation after "${String(action)}": ${inv.violated.join(", ")}`);
             return next;
         },
-        tryStep(inst, action, ...opts) {
-            const res = tryApplyRaw(inst, action, opts[0]);
-            if (!res.ok)
-                return res;
-            const inv = checkInvariants(res.next);
-            if (!inv.ok) {
-                return {
-                    ok: false,
-                    reason: "invariant_violated",
-                    message: `[${config.name}] Invariant violation after "${String(action)}": ${inv.violated.join(", ")}`,
-                    violated: inv.violated,
-                };
-            }
-            return { ok: true, next: res.next, derived: derive(res.next) };
-        },
+        tryStep,
         checkInvariants,
     };
 }

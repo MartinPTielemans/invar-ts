@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
+import { checkBypasses, parseProtectFlagSpec } from "./bypasses.js";
 import { parseFlowsFromFile } from "./parser.js";
 import { generateCounterexampleTest, writeCounterexampleTests } from "./codegen.js";
 import { diffFlowFiles, diffFlowSources, shutdownZ3, verifyFlowFiles, verifyFlowSource } from "./verifier.js";
@@ -75,6 +76,18 @@ const TOOLS = [
                 outDir: { type: "string", description: "Optional output directory to write *.counterexample.test.ts files into." },
                 maxDepth: { type: "number", description: "Max BMC depth (default 6)." },
                 cwd: { type: "string" },
+            },
+        },
+    },
+    {
+        name: "invar_check_bypasses",
+        description: "Scan a TypeScript workspace for direct database writes (Drizzle/Prisma/Kysely/Knex) to protected tables/columns that bypass verified invar-ts flow transitions or bindStore.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                cwd: { type: "string", description: "Workspace directory to scan (defaults to process.cwd())." },
+                files: { type: "array", items: { type: "string" }, description: "Optional *.flow.ts files declaring protects rules." },
+                protect: { type: "array", items: { type: "string" }, description: "Optional extra rules in table[:col1,col2] format (e.g. 'milestones:status')." },
             },
         },
     },
@@ -157,6 +170,15 @@ async function handleToolCall(name, args = {}) {
             .filter((x) => x !== null);
         const writtenFiles = outDir ? writeCounterexampleTests(reports, outDir, { runner }) : [];
         return { ok: true, count: generated.length, writtenFiles, tests: generated };
+    }
+    if (name === "invar_check_bypasses") {
+        const flowFiles = Array.isArray(args.files) && args.files.length > 0
+            ? args.files.map((f) => path.resolve(cwd, f))
+            : discoverFlowFiles(cwd);
+        const extraRules = Array.isArray(args.protect)
+            ? args.protect.map((s) => parseProtectFlagSpec(String(s)))
+            : [];
+        return checkBypasses({ cwd, flowFiles, extraRules });
     }
     throw new Error(`Unknown tool: ${name}`);
 }
