@@ -16,6 +16,12 @@ The core idea: **LLMs are great at faithful local transcription; Z3 is great at 
 
 ## The CEGAR Audit Loop
 
+### Step 0 — Fast Static Recon (`invar status` / `invar_status`)
+Before manually grepping a large repo, run a zero-config static scan (`invar_status` MCP tool or `npx invar-ts status <dir> --json --no-z3`):
+- Runs in ~1–4s on 500–1,500 files across Drizzle, Prisma, Convex, Kysely, Knex, Supabase, and raw/Effect SQL.
+- Surfaces concrete hot leads (`stale-guard-write`, `unchecked-cas`, `lost-update-counter`, `duplicate-insert-race`, `writer-width`, `split-commit`, `retry-unsafe-effect`, `ownership-outlier`) plus `OPAQUE` / `HandleEscape` blind spots.
+- Treat every static finding as a **lead to verify against exact source lines** (never assume it is a bug without reading the code and enclosing transaction/middleware), then feed the highest-value multi-step subsystem into the Z3 CEGAR loop below.
+
 ### Step 1 — Scope One High-Value Subsystem
 Pick one cohesive stateful boundary (2–8 endpoints/workflows sharing state):
 - **Auth & sessions:** login, refresh, logout, password reset, ban/revoke, 2FA/backup codes, OAuth/SSO linking, API-key scope/role lifecycle.
