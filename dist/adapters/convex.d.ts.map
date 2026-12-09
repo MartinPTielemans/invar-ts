@@ -1,0 +1,1 @@
+{"version":3,"file":"convex.d.ts","sourceRoot":"","sources":["../../src/adapters/convex.ts"],"names":[],"mappings":"AAAA;;;;;;GAMG;AAEH,OAAO,EAAE,MAAM,YAAY,CAAC;AAK5B,OAAO,KAAK,EAAE,WAAW,EAAiB,SAAS,EAA+B,MAAM,YAAY,CAAC;AAkLrG,2GAA2G;AAC3G,wBAAgB,cAAc,CAAC,EAAE,EAAE,EAAE,CAAC,UAAU,EAAE,GAAG,EAAE,SAAS,GAAG,MAAM,GAAG,SAAS,CAyBpF;AAkID,eAAO,MAAM,aAAa,EAAE,WAwG3B,CAAC"}

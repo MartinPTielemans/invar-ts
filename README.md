@@ -1,33 +1,77 @@
 # invar-ts
 
-**Formal invariants for TypeScript codebases, proven by Z3 in milliseconds.**
+**Zero-ceremony formal invariants for TypeScript codebases — verify the code you already wrote.**
 
-Define critical app flows (payment ledgers, concurrent row locks, job leases, org permissions, OAuth state) once in pure TypeScript. Run that exact flow in production with `hydrate()` / `tryStep()`, and mathematically prove its invariants across **every input, unbounded steps, and concurrent actors** on every PR.
+`invar-ts` analyzes your real TypeScript handlers, schemas, and database writes directly (Drizzle, Prisma, Convex, Kysely, Knex, Supabase, raw SQL, or custom repositories) with **no runtime gates inside your handlers**. It ships with zero-config universal safety checks (Layer 1), declarative entity rules proved via CFG + Owicki-Gries interference-freedom + Z3 (Layer 2), and pure-model protocol verification (`defineFlow`).
 
 **[Try the live Z3 WASM Playground →](https://martinptielemans.github.io/invar-ts/)** (runs 100% client-side in your browser)
 
 ```bash
 npm i -D invar-ts
-npx invar-ts init payment-ledger --ci --agent all
-npx invar-ts verify
+npx invar-ts status                  # Zero-config Layer 1 safety scan across your repo
+npx invar-ts infer --write           # Draft invar.rules.ts from your schema + observed writes
+npx invar-ts verify --update-baseline # Ratchet existing repos without blocking adoption
+npx invar-ts verify --baseline       # Fail CI only on new violations or tier regressions
 ```
 
 ---
 
-## Why
+## Two-Layer Verification (Zero Handler Ceremony)
 
-Unit tests check a few examples. TypeScript checks static shapes. Neither catches multi-step math errors, concurrent read-check-write races, or subtle guard regressions — especially in AI-edited PRs.
+### Layer 1 — Zero-Config Universal Safety Checks
 
-`invar-ts` compiles `defineFlow(...)` directly from the TypeScript AST to SMT-LIB2 and verifies it with Z3 (native `z3` in ~2 ms, with automatic bundled WASM fallback):
+Run `npx invar-ts status` on any supported TypeScript repo with zero configuration. A stack-agnostic core classifier derives read/guard atomicity from real dialect semantics (Postgres RC/RR/SSI, MySQL InnoDB RR, local SQLite + sync-driver `async` tx splits, Cloudflare D1 statements/batches, Convex OCC mutations vs. non-atomic actions, Supabase RLS vs. `service_role`):
 
-* **Single source of truth** — import real production guard/apply functions across files, bind flows once to your DB with `bindStore({ load, save, transaction })`, or verify persisted rows with `defineLaws()` + `wrapDbWithInvariantChecks()`.
-* **Bypass & drift protection** — `invar check-bypasses` catches direct DB writes (Drizzle/Prisma/Kysely/Knex) to protected tables/columns outside verified transitions, and AST symbol `source:` anchors catch handler drift.
-* **Unbounded proofs** — 1-induction, automatic `k`-induction, Houdini lemma synthesis, and Z3 Spacer (CHC/PDR), plus automatic anti-vacuity (flags dead transitions) and real JS runtime replay on every counterexample.
-* **PR & agent guardrails** — semantic `invar diff main` (fails CI if a PR weakens or deletes an invariant), SARIF 2.1.0 Code Scanning output, reusable GitHub Action, and a built-in stdio MCP server (`invar setup`).
+* **`stale-guard-write`** — catches read → `if` check → `await` → unguarded write races (automatically silent inside Convex serializable mutations, Postgres `FOR UPDATE` / `REPEATABLE READ`, and SQL CAS `.where(...)`).
+* **`writer-width`** — catches literal state transitions from wildcard or negated guards (e.g. `status !== "paid"` → `"paid"`).
+* **`unchecked-cas`** — catches SQL compare-and-set updates whose `.returning()` / affected-row count is ignored before downstream writes or side effects.
+* **`lost-update-counter`** — catches `row.count + 1` read-modify-write races across non-atomic reads.
+* **`duplicate-insert-race`** — catches check-then-insert without a covering unique constraint (+ conflict re-read) or atomic OCC existence check.
+* **`split-commit`** — catches torn multi-write commits across non-atomic boundaries (e.g. D1 statements or Convex action chains).
+* **`retry-unsafe-effect`** — catches external writes (`fetch`, email, Stripe, storage) inside transactions/retryable scopes or without a prior reservation write.
+* **`ownership-outlier`** *(advisory, capped at `warn`)* — flags public entrypoints missing the ownership/auth guard their peers enforce (RLS-aware for Supabase).
+
+### Layer 2 — Clean Business Rules (`invar.rules.ts`)
+
+Declare domain invariants once over real entities and types — **zero handler imports, zero `hydrate()`/`tryStep()` boilerplate**:
+
+```ts
+// invar.rules.ts
+import { defineRules, entity, lifecycle, row, frozen, unique, scoped } from "invar-ts";
+
+export default defineRules(
+  entity("invoices",
+    lifecycle({
+      field: "status",
+      initial: ["issued"],
+      moves: { issued: ["paid", "void"], paid: ["void"] },
+      assertAtomic: true,
+    }),
+    row({
+      paidHasTimestamp: (r: { status: string; paidAt: Date | null }) =>
+        r.status !== "paid" || r.paidAt !== null,
+    }),
+    frozen(["invoiceNumber", "subtotalMinor", "vatMinor", "totalMinor", "artifactSha256"]),
+    unique(["studioId", "idempotencyKey"]),
+    scoped({ by: "studioId" }),
+  ),
+);
+```
+
+Every write site gets an honest proof tier under a strict total preorder — **`VIOLATED < OPAQUE = UNCHECKED < SEQUENTIAL < RUNTIME < PROVEN`** — rolled up by weakest link, with explicit `// invar-allow <rule>: <reason>` waivers, Assumptions headers, and `OPAQUE` labels on dynamic spreads or raw SQL (never a fake green checkmark).
 
 ---
 
-## Example: Payment Ledger (Modeled After Medusa)
+## Stack-Agnostic Architecture & Runtime Hooks
+
+* **Zero runtime ORM dependencies:** Built-in auto-detected recognizers for **Drizzle, Prisma (`schema.prisma`), Convex, Kysely, Knex, Supabase, and raw SQL**, plus entrypoint recognizers (TanStack Start `createServerFn`, Next.js routes/actions, Hono/Express, tRPC, Convex) and declarative `defineMatcher(...)` for custom repositories.
+* **Lightweight runtime test hooks (`invar-ts/runtime`):** Structurally typed with zero `typescript` or ORM imports (safe in edge / Cloudflare Worker bundles): `wrapStoreWithInvariantChecks`, `wrapDrizzleWithInvariantChecks`, `createPrismaInvariantExtension`, and `wrapConvexDbWithInvariantChecks` (targeted `db.get` checks — never `.collect()`).
+
+---
+
+## Pure Protocol Modeling (`defineFlow`)
+
+For multi-actor algorithms, distributed leases, or ledger math before/alongside implementation, `defineFlow(...)` proves unbounded invariants using Z3 1-induction, `k`-induction, Houdini lemma synthesis, and Z3 Spacer (CHC/PDR), with automatic anti-vacuity reachability and real JS runtime counterexample replay:
 
 ```ts
 import { defineFlow } from "invar-ts";
@@ -72,109 +116,26 @@ export const PaymentLedger = defineFlow({
 });
 ```
 
-Run it directly on persisted DB rows in production:
-
-```ts
-const inst = PaymentLedger.hydrate({
-  p: { authorizedAmount: row.authorizedAmount },
-  s: { status: row.status, capturedAmount: row.capturedAmount, refundedAmount: row.refundedAmount },
-});
-const res = PaymentLedger.tryStep(inst, "capture", { args: { amount: 12000 } });
-if (!res.ok) return { error: res.reason, message: res.message };
-await db.save(res.next.s);
-```
-
-Prove it in CI or live on save (`npx invar-ts watch`):
-
-```text
-▸ Medusa · Payment Ledger (3 states · 3 transitions · 1 symbolic param · native-z3)
-  ✓ PROVEN  capturedWithinAuthorized (∀ params/inputs, ∞ steps · 1ms)
-  ✓ PROVEN  refundedWithinCaptured   (∀ params/inputs, ∞ steps · 1ms)
-  ✓ PROVEN  canceledNeverCaptured    (∀ params/inputs, ∞ steps · 1ms)
-  ✓ ANTI-VACUITY  All 3 transitions verified reachable from init
-  6/6 invariants proven (2ms)
-```
-
----
-
-## Catching Concurrent Races
-
-Declare `actors: { worker: { count: 2, initial: ... } }` and write each transition once. Without Medusa's `SELECT ... FOR UPDATE` row lock, Z3 finds the exact 4-step interleaving and replays it through the real JS runtime:
-
-```text
-▸ Medusa · Concurrent Capture (No Row Lock) (actors: worker×2 · native-z3)
-  ✗ VIOLATED  capturedWithinAuthorized (17ms)
-    Counterexample with params { authorizedAmount=1 }:
-      1. [worker#1] readCapturedTotal(amount=1) → capturedAmount=0
-      2. [worker#0] readCapturedTotal(amount=1) → capturedAmount=0
-      3. [worker#0] commitCapture()             → capturedAmount=1
-      4. [worker#1] commitCapture()             → capturedAmount=2 ← BREAKS capturedWithinAuthorized
-    ✓ replay confirmed (re-executed through real JS runtime; exact match)
-```
-
-| Flow | Modeled From | Solver | Time |
-|---|---|---|---:|
-| Payment Capture & Refund Ledger (6 invariants) | `medusajs/medusa` | native Z3 | **~2 ms** |
-| Concurrent Capture `FOR UPDATE` Lock (2 actors) | `medusajs/medusa` | native Z3 | **~2 ms** |
-| Semantic PR Invariant Diff (`invar diff`) | `medusajs/medusa` | native Z3 | **~2 ms** |
-| Worker Job Lease & Fencing Tokens (2 actors, 3-induction) | `taskforcesh/bullmq` | native Z3 | **~45 ms** |
-
 Install native Z3 (`brew install z3` / `apt-get install z3`) for millisecond proofs; otherwise `invar-ts` falls back automatically to bundled `z3-solver` WASM.
 
 ---
 
-## Keeping Specs & Code in Sync
+## CI, MCP & CLI Quick Reference
 
-* **Cross-file pure imports:** Reference real exported functions (`guard: canCapture, apply: applyCapture`) straight from `./billing.ts` inside `defineFlow(...)` — Z3 compiles and verifies the production function body directly.
-* **Persistence bindings (`bindStore`):** Bind a flow once (`const payments = PaymentLedger.bindStore({ load, save, transaction })`) so handlers become a 1-liner `await payments.exec(id, "capture", { args: { amount } })`.
-* **Write-path bypass detection (`check-bypasses`):** Declare `protects: { table: "payments", columns: ["status", "capturedAmount"] }` (or `defineLaws(...)`) and run `npx invar-ts check-bypasses` to catch any direct Drizzle/Prisma/Kysely/Knex write that mutates protected columns outside a verified transition.
-* **Live test-DB invariant hook (`invar-ts/test`):** Wrap your test DB client once with `wrapDbWithInvariantChecks(db, { laws, readRows })` so every existing Vitest / `node:test` test asserts your Law Book after every real SQL write.
-* **AST symbol anchors:** Tag flows/transitions with `source: "src/billing/payment.ts#PaymentService.capture"`, stamp SHA-256 hashes with `npx invar-ts check-anchors --stamp`, and fail CI (`--check-anchors`) only when the anchored symbol itself changes.
-
----
-
-## CI, GitHub Action & Agent Setup
-
-Drop into `.github/workflows/invar.yml` (or scaffold with `npx invar-ts init --ci`):
-
-```yaml
-name: Formal Invariants
-on: [pull_request]
-permissions: { contents: read, pull-requests: write }
-jobs:
-  invar:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 24 }
-      - uses: MartinPTielemans/invar-ts@v0.8.0
-        with:
-          check-anchors: "true"
-          check-bypasses: "true"
-          sarif-file: "invar.sarif" # optional GitHub Code Scanning upload
-```
-
-`invar diff main` checks logical implication with Z3 (`≡ EQUIVALENT`, `↑ STRENGTHENED`, `⚠ WEAKENED`, `⚠ REMOVED`) so PRs can't quietly loosen invariants.
-
-Wire up the stdio MCP server and bundled skill for Claude Code, Cursor, Codex, or T3 Code:
+Wire up the stdio MCP server (`invar_status`, `invar_rules`, `invar_infer`, `invar_verify`, `invar_diff`, `invar_list_flows`, `invar_generate_test`, `invar_check_bypasses`) and bundled skill for Claude Code, Cursor, Codex, or T3 Code:
 
 ```bash
 npx invar-ts setup [claude|cursor|codex|t3|all] --write
 ```
 
----
-
-## CLI Quick Reference
-
 ```bash
-npx invar-ts init [template] [--list] [--dir flows] [--ci] [--agent all]
-npx invar-ts verify [files...] [--check-anchors] [--check-bypasses] [--protect table[:cols]] [--k-induction N] [--sarif [file]] [--emit-tests <dir>] [--json|--markdown]
-npx invar-ts check-bypasses [files...] [--protect table[:col1,col2]] [--cwd <dir>] [--json|--markdown]
-npx invar-ts check-anchors [files...] [--stamp]
+npx invar-ts status [dir] [--by rule|entity|handler] [--opaque] [--rules <file>] [--no-z3] [--sarif [file]] [--json]
+npx invar-ts rules [dir] [--rules <file>] [--json]
+npx invar-ts infer [dir] [entity.field] [--write [file]] [--json]
+npx invar-ts verify [dir | *.flow.ts...] [--rules <file>] [--baseline [file]] [--update-baseline [file]] [--strict] [--sarif [file]] [--json]
+npx invar-ts diff --baseline <file> [dir] [--json]
 npx invar-ts diff <git-ref|base.flow.ts> [files...|head.flow.ts] [--json|--markdown]
-npx invar-ts watch [files...]
-npx invar-ts setup [claude|cursor|codex|t3|all] [--write]
+npx invar-ts init [template] [--list] [--dir flows] [--ci] [--agent all]
 npx invar-ts mcp
 ```
 

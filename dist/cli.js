@@ -7,8 +7,10 @@ import { checkBypasses, parseProtectFlagSpec } from "./bypasses.js";
 import { writeCounterexampleTests } from "./codegen.js";
 import { runInit, STARTER_TEMPLATES } from "./init.js";
 import { discoverFlowFiles, runMcpServer } from "./mcp.js";
+import { createBaseline, diffAgainstBaseline, diffFails, formatDiff as formatBaselineDiff, formatRules, formatSarifV09, formatStatus, formatVerify, readBaseline, writeBaseline, } from "./report/index.js";
 import { formatVerifySarif } from "./sarif.js";
 import { formatSetupSummary, readBundledSkill, runSetup } from "./setup.js";
+import { discoverRulesFile, renderInferredRulesTs, runProjectAnalysis } from "./v09-runner.js";
 import { diffFlowFiles, diffFlowSources, shutdownZ3, verifyFlowFiles, } from "./verifier.js";
 const useColor = Boolean(process.stdout.isTTY) && !("NO_COLOR" in process.env) && process.env.FORCE_COLOR !== "0";
 const c = useColor
@@ -372,10 +374,20 @@ async function main() {
         process.exit(0);
     }
     if (!raw.length || raw.includes("--help") || raw.includes("-h")) {
-        console.log(`\n${c.b}invar-ts${c.r} — Compile-time formal invariants, bypass detection, MCP server & PR guardrails for TypeScript\n\n  invar init [template] [--list] [--dir <dir>] [--ci] [--agent [claude|cursor|codex|t3|all]] [--force] [--json]\n  invar verify|check [files...] [--max-depth N] [--k-induction N] [--no-spacer] [--spacer-timeout MS] [--check-anchors] [--check-bypasses] [--protect table[:col1,col2]] [--cwd <dir>] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--expect-violated] [--no-reachability] [--no-replay] [--quiet|-q] [--emit-smt <dir>] [--emit-tests <dir>] [--test-runner vitest|node] [--sarif [file]] [--json|--markdown]\n  invar check-bypasses [files...] [--protect table[:col1,col2]] [--cwd <dir>] [--json|--markdown]\n  invar check-anchors [files...] [--stamp|--update] [--hash-length N] [--cwd <dir>] [--json]\n  invar stamp-anchors [files...] [--hash-length N] [--cwd <dir>] [--json]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--assume k=v[,k2=v2]] [--exclude t1[,t2]] [--quiet|-q]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
+        console.log(`\n${c.b}invar-ts${c.r} — Zero-ceremony formal invariants, stack-agnostic static & Z3 verification, MCP server & CI guardrails\n\n  invar status [dir] [--by rule|entity|handler] [--opaque] [--rules <file>] [--no-z3] [--include-tests] [--sarif [file]] [--json]\n  invar rules [dir] [--rules <file>] [--no-z3] [--json]\n  invar infer [dir] [entity.field] [--write [file]] [--no-z3] [--json]\n  invar verify [dir | files...] [--rules <file>] [--baseline [file]] [--update-baseline [file]] [--strict] [--no-z3] [--sarif [file]] [--json|--markdown]\n  invar diff --baseline <file> [dir] [--rules <file>] [--no-z3] [--json]\n  invar diff <base.flow.ts> <head.flow.ts> [--json|--markdown]\n  invar diff <git-ref> [files...] [--json|--markdown]\n  invar init [template] [--list] [--dir <dir>] [--ci] [--agent [claude|cursor|codex|t3|all]] [--force] [--json]\n  invar check-bypasses [files...] [--protect table[:col1,col2]] [--cwd <dir>] [--json|--markdown]\n  invar check-anchors [files...] [--stamp|--update] [--hash-length N] [--cwd <dir>] [--json]\n  invar watch [files...] [--max-depth N] [--k-induction N] [--quiet|-q]\n  invar setup [claude|cursor|codex|t3|all] [--write] [--skill]\n  invar mcp\n`);
         process.exit(0);
     }
     let json = false, markdown = false, quiet = false, checkReachability = true, replay = true, spacer = true, checkAnchorsFlag = false, checkBypassesFlag = false, stampAnchorsFlag = false, writeSetup = false, printSkill = false, expectViolated = false, kInduction = 3;
+    let statusBy = "rule";
+    let opaqueOnly = false;
+    let strictMode = false;
+    let noZ3 = false;
+    let includeTests = false;
+    let rulesFileOpt;
+    let baselineFileOpt;
+    let updateBaselineFileOpt;
+    let inferWritePath;
+    const onlyRules = [];
     const protectRules = [];
     let initList = false, initCi = false, initForce = false;
     let initDir;
@@ -444,8 +456,70 @@ async function main() {
             anchorCwd = path.resolve(process.cwd(), raw[++i]);
         else if (a === "--expect-violated")
             expectViolated = true;
-        else if (a === "--write")
+        else if (a === "--opaque")
+            opaqueOnly = true;
+        else if (a === "--strict")
+            strictMode = true;
+        else if (a === "--no-z3")
+            noZ3 = true;
+        else if (a === "--include-tests")
+            includeTests = true;
+        else if (a === "--by") {
+            const val = raw[++i];
+            if (val !== "rule" && val !== "entity" && val !== "handler") {
+                console.error(`Invalid --by "${val}". Expected rule, entity, or handler.`);
+                process.exit(1);
+            }
+            statusBy = val;
+        }
+        else if (a.startsWith("--by=")) {
+            const val = a.slice("--by=".length);
+            if (val !== "rule" && val !== "entity" && val !== "handler") {
+                console.error(`Invalid --by "${val}". Expected rule, entity, or handler.`);
+                process.exit(1);
+            }
+            statusBy = val;
+        }
+        else if (a === "--rules")
+            rulesFileOpt = raw[++i];
+        else if (a.startsWith("--rules="))
+            rulesFileOpt = a.slice("--rules=".length);
+        else if (a === "--only")
+            onlyRules.push(...(raw[++i] ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+        else if (a.startsWith("--only="))
+            onlyRules.push(...a.slice("--only=".length).split(",").map((s) => s.trim()).filter(Boolean));
+        else if (a === "--baseline") {
+            const next = raw[i + 1];
+            if (next && !next.startsWith("-") && (next.endsWith(".json") || fs.existsSync(next))) {
+                baselineFileOpt = next;
+                i++;
+            }
+            else {
+                baselineFileOpt = "invar.baseline.json";
+            }
+        }
+        else if (a.startsWith("--baseline="))
+            baselineFileOpt = a.slice("--baseline=".length) || "invar.baseline.json";
+        else if (a === "--update-baseline") {
+            const next = raw[i + 1];
+            if (next && !next.startsWith("-") && next.endsWith(".json")) {
+                updateBaselineFileOpt = next;
+                i++;
+            }
+            else {
+                updateBaselineFileOpt = "invar.baseline.json";
+            }
+        }
+        else if (a.startsWith("--update-baseline="))
+            updateBaselineFileOpt = a.slice("--update-baseline=".length) || "invar.baseline.json";
+        else if (a === "--write") {
             writeSetup = true;
+            const next = raw[i + 1];
+            if (next && !next.startsWith("-") && next.endsWith(".ts")) {
+                inferWritePath = next;
+                i++;
+            }
+        }
         else if (a === "--skill")
             printSkill = true;
         else if (a === "--list")
@@ -531,6 +605,85 @@ async function main() {
         await runMcpServer();
         return;
     }
+    const resolveProjectDir = (arg) => arg && fs.existsSync(path.resolve(arg)) && fs.statSync(path.resolve(arg)).isDirectory()
+        ? path.resolve(arg)
+        : anchorCwd ?? process.cwd();
+    if (cmd === "status" || cmd === "rules" || cmd === "infer") {
+        const firstIsDir = Boolean(rest[0] && fs.existsSync(path.resolve(rest[0])) && fs.statSync(path.resolve(rest[0])).isDirectory());
+        const targetDir = firstIsDir ? path.resolve(rest[0]) : anchorCwd ?? process.cwd();
+        const targetFilter = firstIsDir ? rest[1] : rest[0];
+        const analysis = await runProjectAnalysis({
+            rootDir: targetDir,
+            rulesFile: rulesFileOpt,
+            includeTests,
+            noZ3,
+            only: onlyRules.length ? onlyRules : undefined,
+        });
+        if (cmd === "infer") {
+            let inferred = analysis.inferred;
+            if (targetFilter) {
+                const [ent, field] = targetFilter.split(".");
+                inferred = {
+                    entities: inferred.entities
+                        .filter((e) => e.entity === ent)
+                        .map((e) => ({
+                        ...e,
+                        lifecycles: field ? e.lifecycles.filter((l) => l.field === field) : e.lifecycles,
+                    })),
+                    ungoverned: inferred.ungoverned.filter((u) => u.entity === ent && (!field || u.field === field)),
+                };
+            }
+            const rendered = renderInferredRulesTs(inferred, { includeGoverned: Boolean(targetFilter) });
+            if (writeSetup) {
+                const outFile = path.resolve(targetDir, inferWritePath ?? "invar.rules.ts");
+                fs.mkdirSync(path.dirname(outFile), { recursive: true });
+                fs.writeFileSync(outFile, rendered, "utf8");
+                if (json)
+                    console.log(JSON.stringify({ ok: true, file: outFile, inferred }, null, 2));
+                else
+                    console.log(`\n${c.g}✓ Wrote inferred rules to ${path.relative(process.cwd(), outFile) || outFile}${c.r}\n`);
+            }
+            else if (json) {
+                console.log(JSON.stringify({ inferred, source: rendered }, null, 2));
+            }
+            else {
+                process.stdout.write(rendered);
+            }
+            await shutdownZ3();
+            return;
+        }
+        if (sarifEnabled) {
+            const sarifJson = `${formatSarifV09(analysis.report, { toolVersion: pkgVersion })}\n`;
+            if (sarifFile) {
+                fs.mkdirSync(path.dirname(sarifFile), { recursive: true });
+                fs.writeFileSync(sarifFile, sarifJson, "utf8");
+            }
+            else if (!json) {
+                console.log(sarifJson);
+            }
+        }
+        if (json) {
+            console.log(JSON.stringify({ ...analysis.report, ...(analysis.constantHydrates.length ? { constantHydrates: analysis.constantHydrates } : {}) }, null, 2));
+        }
+        else if (!sarifEnabled || sarifFile) {
+            const text = cmd === "rules"
+                ? formatRules(analysis.report, { color: useColor })
+                : formatStatus(analysis.report, { color: useColor, by: statusBy, opaque: opaqueOnly });
+            console.log(`\n${text}`);
+            if (analysis.constantHydrates.length > 0) {
+                console.log(`\n${c.y}Legacy constant-hydrate lint (${analysis.constantHydrates.length}):${c.r}`);
+                for (const h of analysis.constantHydrates) {
+                    console.log(`  ${c.y}⚠${c.r} ${h.file}:${h.line} — ${h.message}`);
+                }
+            }
+            if (sarifFile) {
+                console.log(`\n  ${c.cy}⎙ SARIF${c.r}  Wrote SARIF 2.1.0 report to ${c.d}${path.relative(process.cwd(), sarifFile) || sarifFile}${c.r}`);
+            }
+            console.log("");
+        }
+        await shutdownZ3();
+        return;
+    }
     if (cmd === "init") {
         if (initList) {
             if (json) {
@@ -591,6 +744,23 @@ async function main() {
         return;
     }
     if (cmd === "diff") {
+        if (baselineFileOpt) {
+            const targetDir = resolveProjectDir(rest[0]);
+            const basePath = path.resolve(targetDir, baselineFileOpt);
+            const baseline = readBaseline(basePath);
+            if (!baseline) {
+                console.error(`Baseline file not found: ${basePath}`);
+                process.exit(1);
+            }
+            const analysis = await runProjectAnalysis({ rootDir: targetDir, rulesFile: rulesFileOpt, includeTests, noZ3, only: onlyRules.length ? onlyRules : undefined });
+            const diff = diffAgainstBaseline(analysis.report, baseline);
+            if (json)
+                console.log(JSON.stringify({ diff, report: analysis.report }, null, 2));
+            else
+                console.log(`\n${formatBaselineDiff(diff, analysis.report, { color: useColor })}\n`);
+            await shutdownZ3();
+            process.exit(diffFails(diff, strictMode ? "warn" : "error") ? 1 : 0);
+        }
         if (assumeOpt) {
             console.error(`--assume is not supported by "invar diff" (diff compares invariant predicates symbolically).`);
             process.exit(1);
@@ -714,6 +884,65 @@ async function main() {
         process.exit(ar.ok ? 0 : 1);
     }
     const fileArgs = cmd === "verify" || cmd === "check" || cmd === "watch" ? rest : pos;
+    const isV09Verify = (cmd === "verify" || cmd === "check") &&
+        (Boolean(rulesFileOpt || baselineFileOpt || updateBaselineFileOpt || strictMode || noZ3 || opaqueOnly || onlyRules.length) ||
+            (fileArgs.length === 1 && fs.existsSync(path.resolve(fileArgs[0])) && fs.statSync(path.resolve(fileArgs[0])).isDirectory()) ||
+            (fileArgs.length === 0 && (Boolean(discoverRulesFile(anchorCwd ?? process.cwd())) || discoverFlowFiles(anchorCwd ?? process.cwd()).length === 0)));
+    if (isV09Verify) {
+        const targetDir = resolveProjectDir(fileArgs[0]);
+        const analysis = await runProjectAnalysis({
+            rootDir: targetDir,
+            rulesFile: rulesFileOpt,
+            includeTests,
+            noZ3,
+            only: onlyRules.length ? onlyRules : undefined,
+        });
+        if (updateBaselineFileOpt) {
+            const outPath = path.resolve(targetDir, updateBaselineFileOpt);
+            const b = createBaseline(analysis.report);
+            writeBaseline(outPath, b);
+            if (json)
+                console.log(JSON.stringify({ ok: true, baselineFile: outPath, count: b.entries.length }, null, 2));
+            else
+                console.log(`\n${c.g}✓ Wrote baseline (${b.entries.length} entries) to ${path.relative(process.cwd(), outPath) || outPath}${c.r}\n`);
+            await shutdownZ3();
+            process.exit(0);
+        }
+        if (sarifEnabled) {
+            const sarifJson = `${formatSarifV09(analysis.report, { toolVersion: pkgVersion })}\n`;
+            if (sarifFile) {
+                fs.mkdirSync(path.dirname(sarifFile), { recursive: true });
+                fs.writeFileSync(sarifFile, sarifJson, "utf8");
+            }
+            else if (!json) {
+                console.log(sarifJson);
+            }
+        }
+        if (baselineFileOpt) {
+            const basePath = path.resolve(targetDir, baselineFileOpt);
+            const baseline = readBaseline(basePath);
+            if (!baseline) {
+                console.error(`Baseline file not found: ${basePath}. Run "invar verify --update-baseline ${baselineFileOpt}" first.`);
+                process.exit(1);
+            }
+            const diff = diffAgainstBaseline(analysis.report, baseline);
+            if (json)
+                console.log(JSON.stringify({ diff, report: analysis.report }, null, 2));
+            else if (!sarifEnabled || sarifFile)
+                console.log(`\n${formatBaselineDiff(diff, analysis.report, { color: useColor })}\n`);
+            await shutdownZ3();
+            process.exit(diffFails(diff, strictMode ? "warn" : "error") ? 1 : 0);
+        }
+        if (json)
+            console.log(JSON.stringify(analysis.report, null, 2));
+        else if (!sarifEnabled || sarifFile)
+            console.log(`\n${formatVerify(analysis.report, undefined, { color: useColor })}\n`);
+        const failedV09 = strictMode
+            ? analysis.report.summary.errors > 0 || analysis.report.summary.warnings > 0 || analysis.report.summary.opaqueWrites > 0
+            : analysis.report.summary.errors > 0;
+        await shutdownZ3();
+        process.exit(failedV09 ? 1 : 0);
+    }
     const files = fileArgs.length ? fileArgs.map((p) => path.resolve(p)) : discoverFlowFiles(process.cwd());
     if (!files.length) {
         console.error("No *.flow.ts files found.");

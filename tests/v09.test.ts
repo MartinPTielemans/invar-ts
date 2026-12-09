@@ -1,0 +1,375 @@
+/**
+ * v0.9.0 End-to-End & Soundness Tests:
+ * - Owicki-Gries interference-freedom (atomicGuards(W') only, self-interference, multi-source, delete/insert, TypeBoundedOpaque)
+ * - Z3 row() Hoare preservation + opaqueVars cone soundness
+ * - Baseline ratchet + diff + SARIF 2.1.0 + CLI + MCP + Runtime hooks
+ */
+
+import test, { describe } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  IR_VERSION,
+  StoreInvariantError,
+  analyzeFacts,
+  createBaseline,
+  createPrismaInvariantExtension,
+  defineRules,
+  diffAgainstBaseline,
+  diffFails,
+  entity,
+  frozen,
+  inferRules,
+  lifecycle,
+  renderInferredRulesTs,
+  row,
+  toSarifV09,
+  weakestProofTier,
+  wrapConvexDbWithInvariantChecks,
+  wrapStoreWithInvariantChecks,
+  type FactsIR,
+} from "../dist/index.js";
+import { shutdownSolver } from "../dist/solver.js";
+
+const ROOT = path.resolve(import.meta.dirname, "..");
+
+describe("v0.9.0 Soundness — Owicki-Gries, Multi-Source Guards, Z3 opaqueVars", () => {
+  test("lattice total preorder tie-breaks OPAQUE before UNCHECKED", () => {
+    assert.equal(weakestProofTier(["PROVEN", "SEQUENTIAL"]), "SEQUENTIAL");
+    assert.equal(weakestProofTier(["UNCHECKED", "OPAQUE"]), "OPAQUE");
+    assert.equal(weakestProofTier(["OPAQUE", "UNCHECKED"]), "OPAQUE");
+    assert.equal(weakestProofTier(["PROVEN", "RUNTIME", "VIOLATED"]), "VIOLATED");
+  });
+
+  test("Owicki-Gries rejects stale guard on interfering writer W' (atomicGuards(W') only!)", async () => {
+    // Opus/Fable/Grok Round 5 counterexample:
+    // W: stale read status==="open" → patch notes
+    // W': stale read status==="draft" → patch status="archived" (no SQL WHERE!)
+    // W' has a stale guard contradictory to W's guard — MUST NOT make {g ∧ atomicGuards(W')} W' {g} vacuous!
+    const facts: FactsIR = {
+      irVersion: IR_VERSION,
+      rootDir: "/v",
+      filesScanned: 1,
+      assumptions: { adapters: ["drizzle"], entrypoints: [], dialect: "postgres", defaults: [], notes: [] },
+      entities: {
+        orders: {
+          name: "orders", identity: ["id"], references: [], uniqueness: [],
+          enumFields: { status: ["archived", "draft", "open"] }, nullableFields: [],
+        },
+      },
+      scopes: [
+        {
+          id: "sW", handler: "addNote", file: "src/orders.ts", atomicity: "tx", isolation: "read_committed", writeConflict: "none",
+          span: "interactive_tx", authModel: "app", entryBlock: "b0",
+          blocks: [{ id: "b0", steps: [{ kind: "read", id: "rW" }, { kind: "write", id: "wW" }], succs: [] }],
+          sourceSpan: { file: "src/orders.ts", line: 1, col: 1 },
+        },
+        {
+          id: "sP", handler: "archiveDraft", file: "src/orders.ts", atomicity: "tx", isolation: "read_committed", writeConflict: "none",
+          span: "interactive_tx", authModel: "app", entryBlock: "b0",
+          blocks: [{ id: "b0", steps: [{ kind: "read", id: "rP" }, { kind: "write", id: "wP" }], succs: [] }],
+          sourceSpan: { file: "src/orders.ts", line: 10, col: 1 },
+        },
+      ],
+      reads: [
+        { id: "rW", entity: "orders", scopeId: "sW", blockId: "b0", predicates: [], identityPredicates: [], fieldsRead: ["status"], span: { file: "src/orders.ts", line: 2, col: 1 } },
+        { id: "rP", entity: "orders", scopeId: "sP", blockId: "b0", predicates: [], identityPredicates: [], fieldsRead: ["status"], span: { file: "src/orders.ts", line: 11, col: 1 } },
+      ],
+      writes: [
+        {
+          id: "wW", op: "patch", entity: "orders", scopeId: "sW", blockId: "b0", handler: "addNote",
+          fields: [{ path: "notes", value: { kind: "literal", value: "ok" } }],
+          guards: [{
+            predicate: { kind: "binary", op: "===", left: { kind: "field", path: "status", readId: "rW", entity: "orders" }, right: { kind: "literal", value: "open" } },
+            sources: [{ kind: "read", readId: "rW" }],
+            form: "if_throw",
+          }],
+          identityPredicates: [], onNoMatch: "returns_empty", ackUse: "ignored", span: { file: "src/orders.ts", line: 4, col: 1 },
+        },
+        {
+          id: "wP", op: "patch", entity: "orders", scopeId: "sP", blockId: "b0", handler: "archiveDraft",
+          fields: [{ path: "status", value: { kind: "literal", value: "archived" } }],
+          guards: [{
+            predicate: { kind: "binary", op: "===", left: { kind: "field", path: "status", readId: "rP", entity: "orders" }, right: { kind: "literal", value: "draft" } },
+            sources: [{ kind: "read", readId: "rP" }],
+            form: "if_throw",
+          }],
+          identityPredicates: [], onNoMatch: "returns_empty", ackUse: "ignored", span: { file: "src/orders.ts", line: 13, col: 1 },
+        },
+      ],
+      invokes: [], externals: [], entrypoints: [], handleEscapes: [],
+    };
+    const rep = await analyzeFacts(facts);
+    const derivedW = rep.derivedWrites.find((d) => d.writeId === "wW");
+    assert.ok(derivedW);
+    assert.equal(derivedW.guards[0].classification, "stale", "stale guard on W' must NOT allow upgrading W to stable");
+    assert.ok(rep.diagnostics.some((d) => d.ruleId === "stale-guard-write" && d.writeId === "wW"));
+  });
+
+  test("Owicki-Gries upgrades terminal/absorbing guard to stable when all writers preserve it via atomic guards", async () => {
+    const facts: FactsIR = {
+      irVersion: IR_VERSION,
+      rootDir: "/v",
+      filesScanned: 1,
+      assumptions: { adapters: ["drizzle"], entrypoints: [], dialect: "postgres", defaults: [], notes: [] },
+      entities: {
+        orders: {
+          name: "orders", identity: ["id"], references: [], uniqueness: [],
+          enumFields: { status: ["open", "paid"] }, nullableFields: [],
+        },
+      },
+      scopes: [
+        {
+          id: "s1", handler: "addReceiptNote", file: "src/orders.ts", atomicity: "none", isolation: "none", writeConflict: "none",
+          span: "statement", authModel: "app", entryBlock: "b0",
+          blocks: [{ id: "b0", steps: [{ kind: "read", id: "r1" }, { kind: "write", id: "w1" }], succs: [] }],
+          sourceSpan: { file: "src/orders.ts", line: 1, col: 1 },
+        },
+        {
+          id: "s2", handler: "pay", file: "src/orders.ts", atomicity: "none", isolation: "none", writeConflict: "none",
+          span: "statement", authModel: "app", entryBlock: "b0",
+          blocks: [{ id: "b0", steps: [{ kind: "write", id: "w2" }], succs: [] }],
+          sourceSpan: { file: "src/orders.ts", line: 10, col: 1 },
+        },
+      ],
+      reads: [{ id: "r1", entity: "orders", scopeId: "s1", blockId: "b0", predicates: [], identityPredicates: [], fieldsRead: ["status"], span: { file: "src/orders.ts", line: 2, col: 1 } }],
+      writes: [
+        {
+          id: "w1", op: "patch", entity: "orders", scopeId: "s1", blockId: "b0", handler: "addReceiptNote",
+          fields: [{ path: "receiptNote", value: { kind: "literal", value: "sent" } }],
+          guards: [{
+            predicate: { kind: "binary", op: "===", left: { kind: "field", path: "status", readId: "r1", entity: "orders" }, right: { kind: "literal", value: "paid" } },
+            sources: [{ kind: "read", readId: "r1" }],
+            form: "if_throw",
+          }],
+          identityPredicates: [], onNoMatch: "returns_empty", ackUse: "ignored", span: { file: "src/orders.ts", line: 4, col: 1 },
+        },
+        {
+          id: "w2", op: "patch", entity: "orders", scopeId: "s2", blockId: "b0", handler: "pay",
+          fields: [{ path: "status", value: { kind: "literal", value: "paid" } }],
+          guards: [{
+            predicate: { kind: "binary", op: "===", left: { kind: "field", path: "status" }, right: { kind: "literal", value: "open" } },
+            sources: [{ kind: "statement" }],
+            form: "where",
+          }],
+          identityPredicates: [], onNoMatch: "returns_empty", ackUse: "returned", span: { file: "src/orders.ts", line: 12, col: 1 },
+        },
+      ],
+      invokes: [], externals: [], entrypoints: [], handleEscapes: [],
+    };
+    const rep = await analyzeFacts(facts);
+    const d1 = rep.derivedWrites.find((d) => d.writeId === "w1");
+    assert.equal(d1?.guards[0].classification, "stable", "absorbing terminal status guard upgrades to stable");
+    assert.equal(rep.diagnostics.some((d) => d.ruleId === "stale-guard-write" && d.writeId === "w1"), false, "stable guard suppresses stale-guard-write");
+  });
+
+  test("Z3 row() Hoare preservation + opaqueVars soundness: concrete bug = VIOLATED, opaque-only sat = OPAQUE, valid = PROVEN", async () => {
+    const facts: FactsIR = {
+      irVersion: IR_VERSION,
+      rootDir: "/v",
+      filesScanned: 1,
+      assumptions: { adapters: ["drizzle"], entrypoints: [], dialect: "d1", defaults: [], notes: [] },
+      entities: {
+        invoices: {
+          name: "invoices", identity: ["id"], references: [], uniqueness: [],
+          enumFields: { status: ["issued", "paid"] }, nullableFields: ["paidAt"],
+        },
+      },
+      scopes: [
+        {
+          id: "s1", handler: "goodPay", file: "src/inv.ts", atomicity: "none", isolation: "none", writeConflict: "none",
+          span: "statement", authModel: "app", entryBlock: "b0",
+          blocks: [{ id: "b0", steps: [{ kind: "write", id: "wGood" }], succs: [] }],
+          sourceSpan: { file: "src/inv.ts", line: 1, col: 1 },
+        },
+        {
+          id: "s2", handler: "badPay", file: "src/inv.ts", atomicity: "none", isolation: "none", writeConflict: "none",
+          span: "statement", authModel: "app", entryBlock: "b0",
+          blocks: [{ id: "b0", steps: [{ kind: "write", id: "wBad" }], succs: [] }],
+          sourceSpan: { file: "src/inv.ts", line: 10, col: 1 },
+        },
+        {
+          id: "s3", handler: "opaquePay", file: "src/inv.ts", atomicity: "none", isolation: "none", writeConflict: "none",
+          span: "statement", authModel: "app", entryBlock: "b0",
+          blocks: [{ id: "b0", steps: [{ kind: "write", id: "wOpaque" }], succs: [] }],
+          sourceSpan: { file: "src/inv.ts", line: 20, col: 1 },
+        },
+      ],
+      reads: [],
+      writes: [
+        {
+          id: "wGood", op: "patch", entity: "invoices", scopeId: "s1", blockId: "b0", handler: "goodPay",
+          fields: [
+            { path: "status", value: { kind: "literal", value: "paid" } },
+            { path: "paidAt", value: { kind: "var", name: "now", nonNull: true, valueType: "date" } },
+          ],
+          guards: [{ predicate: { kind: "binary", op: "===", left: { kind: "field", path: "status" }, right: { kind: "literal", value: "issued" } }, sources: [{ kind: "statement" }], form: "where" }],
+          identityPredicates: [], onNoMatch: "returns_empty", ackUse: "returned", span: { file: "src/inv.ts", line: 2, col: 1 },
+        },
+        {
+          id: "wBad", op: "patch", entity: "invoices", scopeId: "s2", blockId: "b0", handler: "badPay",
+          fields: [
+            { path: "status", value: { kind: "literal", value: "paid" } },
+            { path: "paidAt", value: { kind: "null" } },
+          ],
+          guards: [{ predicate: { kind: "binary", op: "===", left: { kind: "field", path: "status" }, right: { kind: "literal", value: "issued" } }, sources: [{ kind: "statement" }], form: "where" }],
+          identityPredicates: [], onNoMatch: "returns_empty", ackUse: "returned", span: { file: "src/inv.ts", line: 12, col: 1 },
+        },
+        {
+          id: "wOpaque", op: "patch", entity: "invoices", scopeId: "s3", blockId: "b0", handler: "opaquePay",
+          fields: [
+            { path: "status", value: { kind: "literal", value: "paid" } },
+            { path: "paidAt", value: { kind: "opaque", possibleKeys: "unbounded", reason: "dynamic helper" } },
+          ],
+          guards: [{ predicate: { kind: "binary", op: "===", left: { kind: "field", path: "status" }, right: { kind: "literal", value: "issued" } }, sources: [{ kind: "statement" }], form: "where" }],
+          identityPredicates: [], onNoMatch: "returns_empty", ackUse: "returned", span: { file: "src/inv.ts", line: 22, col: 1 },
+        },
+      ],
+      invokes: [], externals: [], entrypoints: [], handleEscapes: [],
+    };
+    const rules = defineRules(
+      entity(
+        "invoices",
+        row({ paidHasTimestamp: (r: { status: string; paidAt: Date | null; totalMinor?: number }) => r.status !== "paid" || r.paidAt !== null }),
+        frozen(["totalMinor"]),
+      ),
+    );
+    const rep = await analyzeFacts(facts, rules);
+    const rowRollup = rep.layer2.find((r) => r.kind === "row");
+    assert.ok(rowRollup);
+    assert.equal(rowRollup.sites.find((s) => s.writeId === "wGood")?.tier, "PROVEN");
+    assert.equal(rowRollup.sites.find((s) => s.writeId === "wBad")?.tier, "VIOLATED");
+    assert.equal(rowRollup.sites.find((s) => s.writeId === "wOpaque")?.tier, "OPAQUE");
+  });
+
+  test("Baseline ratchet, SARIF 2.1.0, inferRules, and runtime hooks (Drizzle/Prisma/Convex)", async () => {
+    const facts: FactsIR = {
+      irVersion: IR_VERSION,
+      rootDir: "/v",
+      filesScanned: 1,
+      assumptions: { adapters: ["drizzle"], entrypoints: [], dialect: "d1", defaults: [], notes: [] },
+      entities: { orders: { name: "orders", identity: ["id"], references: [], uniqueness: [], enumFields: { status: ["open", "paid"] }, nullableFields: [] } },
+      scopes: [{
+        id: "s1", handler: "pay", file: "src/pay.ts", atomicity: "none", isolation: "none", writeConflict: "none",
+        span: "statement", authModel: "app", entryBlock: "b0",
+        blocks: [{ id: "b0", steps: [{ kind: "write", id: "w1" }], succs: [] }],
+        sourceSpan: { file: "src/pay.ts", line: 1, col: 1 },
+      }],
+      reads: [],
+      writes: [{
+        id: "w1", op: "patch", entity: "orders", scopeId: "s1", blockId: "b0", handler: "pay",
+        fields: [{ path: "status", value: { kind: "literal", value: "paid" } }],
+        guards: [], identityPredicates: [], onNoMatch: "returns_empty", ackUse: "ignored",
+        span: { file: "src/pay.ts", line: 2, col: 1 },
+      }],
+      invokes: [], externals: [], entrypoints: [], handleEscapes: [],
+    };
+    const rep = await analyzeFacts(facts, undefined, { solver: "none" });
+    const base = createBaseline(rep);
+    assert.equal(base.irVersion, IR_VERSION);
+    const diff = diffAgainstBaseline(rep, base);
+    assert.equal(diffFails(diff), false);
+
+    const sarif = toSarifV09(rep, { toolVersion: "0.9.0" }) as { version: string; runs: unknown[] };
+    assert.equal(sarif.version, "2.1.0");
+    assert.equal(sarif.runs.length, 1);
+
+    const inferred = inferRules(facts);
+    const tsCode = renderInferredRulesTs(inferred);
+    assert.match(tsCode, /defineRules/);
+
+    // Runtime hooks: generic store + Prisma $extends + Convex db.get-only wrapper
+    const docs = new Map<string, Record<string, unknown>>([["1", { id: "1", total: 100 }]]);
+    const fakeConvex = {
+      async get(id: unknown) { return docs.get(String(id)) ?? null; },
+      async insert(table: string, val: Record<string, unknown>) { docs.set("2", { id: "2", ...val }); return "2"; },
+      async patch(id: unknown, val: Record<string, unknown>) { docs.set(String(id), { ...docs.get(String(id)), ...val }); },
+      async replace(id: unknown, val: Record<string, unknown>) { docs.set(String(id), { id: String(id), ...val }); },
+      async delete(id: unknown) { docs.delete(String(id)); },
+    };
+    const checkedConvex = wrapConvexDbWithInvariantChecks(fakeConvex, {
+      rules: { invoices: { rows: { positive: (r) => Number(r.total) > 0 } } },
+      resolveEntity: () => "invoices",
+    });
+    await checkedConvex.insert("invoices", { total: 50 });
+    await assert.rejects(() => checkedConvex.patch("2", { total: -5 }), StoreInvariantError);
+
+    const ext = createPrismaInvariantExtension({
+      rules: { invoices: { rows: { positive: (r) => Number(r.total) > 0 } } },
+      readEntity: () => [{ id: "1", total: -1 }],
+    });
+    await assert.rejects(
+      () => ext.query.$allModels.$allOperations({ model: "invoices", operation: "update", args: {}, query: async () => ({ id: "1" }) }),
+      StoreInvariantError,
+    );
+
+    const rawStore = { async update() { return { ok: true }; } };
+    const checkedStore = wrapStoreWithInvariantChecks(rawStore, {
+      rules: { invoices: { rows: { positive: (r) => Number(r.total) > 0 } } },
+      readEntity: () => [{ id: "1", total: 10 }],
+    });
+    await checkedStore.update();
+  });
+
+  test("CLI (status, infer, verify --update-baseline/--baseline) and MCP (invar_status, invar_infer)", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "invar-v09-cli-"));
+    try {
+      fs.writeFileSync(path.join(tmp, "wrangler.toml"), `[[d1_databases]]\nbinding = "DB"\n`);
+      fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmp, "src/schema.ts"),
+        `import { sqliteTable, text, integer } from "drizzle-orm/sqlite-core";\nexport const items = sqliteTable("items", { id: text("id").primaryKey(), status: text("status").notNull(), count: integer("count").notNull() });\n`,
+      );
+      fs.writeFileSync(
+        path.join(tmp, "src/ops.ts"),
+        `import { eq } from "drizzle-orm";\nimport type { DrizzleD1Database } from "drizzle-orm/d1";\nimport { items } from "./schema.js";\nexport async function bump(db: DrizzleD1Database, id: string) {\n  const [r] = await db.select().from(items).where(eq(items.id, id));\n  if (!r) return;\n  await db.update(items).set({ count: r.count + 1 }).where(eq(items.id, id));\n}\n`,
+      );
+
+      const cli = path.join(ROOT, "dist/cli.js");
+      const statusOut = JSON.parse(execFileSync("node", [cli, "status", tmp, "--json", "--no-z3"], { encoding: "utf8" }));
+      assert.equal(statusOut.irVersion, IR_VERSION);
+      assert.ok(statusOut.diagnostics.some((d: any) => d.ruleId === "lost-update-counter"));
+
+      // Baseline update + verify pass
+      execFileSync("node", [cli, "verify", tmp, "--update-baseline", "invar.baseline.json", "--no-z3"], { encoding: "utf8" });
+      assert.ok(fs.existsSync(path.join(tmp, "invar.baseline.json")));
+      const verifyRes = execFileSync("node", [cli, "verify", tmp, "--baseline", "invar.baseline.json", "--no-z3"], { encoding: "utf8" });
+      assert.match(verifyRes, /0 new/);
+
+      // MCP invar_status call
+      const proc = spawn("node", [cli, "mcp"], { stdio: ["pipe", "pipe", "pipe"] });
+      const rpc = (id: number, method: string, params: unknown) =>
+        new Promise<any>((resolve) => {
+          const onData = (buf: Buffer) => {
+            for (const line of buf.toString("utf8").split("\n")) {
+              if (!line.trim()) continue;
+              const msg = JSON.parse(line);
+              if (msg.id === id) {
+                proc.stdout.off("data", onData);
+                resolve(msg);
+              }
+            }
+          };
+          proc.stdout.on("data", onData);
+          proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+        });
+      try {
+        await rpc(1, "initialize", { protocolVersion: "2024-11-05" });
+        const mcpStatus = await rpc(2, "tools/call", { name: "invar_status", arguments: { cwd: tmp, noZ3: true } });
+        const payload = JSON.parse(mcpStatus.result.content[0].text);
+        assert.equal(payload.report.irVersion, IR_VERSION);
+      } finally {
+        proc.kill();
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+test.after(async () => {
+  await shutdownSolver();
+});

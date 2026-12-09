@@ -134,7 +134,7 @@ describe("invar-ts v0.2: k-induction, bounded collections, and MCP server", () =
       const list = await rpc(2, "tools/list");
       assert.deepEqual(
         list.result.tools.map((t: any) => t.name),
-        ["invar_verify", "invar_diff", "invar_list_flows", "invar_generate_test", "invar_check_bypasses"],
+        ["invar_verify", "invar_diff", "invar_list_flows", "invar_generate_test", "invar_check_bypasses", "invar_status", "invar_rules", "invar_infer"],
       );
 
       const discovered = await rpc(3, "tools/call", { name: "invar_list_flows", arguments: { cwd: path.join(ROOT, "examples") } });

@@ -114,3 +114,58 @@ export {
   type ProtectionRule,
   type WiredTransitionCall,
 } from "./bypasses.js";
+
+// v0.9.0 — Stack-agnostic IR, extraction, adapters, analysis, prover, Layer 1/2 rules, runtime hooks & reporting
+export * from "./ir/index.js";
+export {
+  createStoreInvariantGuard,
+  StoreInvariantError,
+  wrapStoreWithInvariantChecks,
+  wrapDrizzleWithInvariantChecks,
+  createPrismaInvariantExtension,
+  wrapConvexDbWithInvariantChecks,
+  type RowPredicateFn,
+  type AuditFn as RuntimeAuditFn,
+  type RuntimeEntityRules,
+  type RuntimeRulesMap,
+  type StoreInvariantGuardOptions,
+  type StoreInvariantGuard,
+  type ConvexDbWriterLike,
+} from "./runtime/index.js";
+export * from "./rules/index.js";
+export * from "./report/index.js";
+export {
+  classifyFacts,
+  classifyGuard,
+  classifyRead,
+  classifySource,
+  toDerivedWrites,
+  buildFactsIndex,
+  type ClassifierResult,
+} from "./analysis/index.js";
+export {
+  extractFacts,
+  loadRulesSpec,
+  rulesSpecFromSource,
+  loadInvarConfig,
+  configFromSource,
+  detectConstantHydrates,
+  constantHydratesInSource,
+  type ExtractFactsOptions,
+  type ConstantHydrateWarning,
+} from "./extract/index.js";
+export {
+  DIALECT_DEFAULTS,
+  defineMatcher,
+  drizzleAdapter,
+  kyselyAdapter,
+  knexAdapter,
+  prismaAdapter,
+  convexAdapter,
+  supabaseAdapter,
+  rawSqlAdapter,
+  DEFAULT_ADAPTERS,
+  DEFAULT_ENTRYPOINT_RECOGNIZERS,
+  type DataAdapter,
+  type EntrypointRecognizer,
+} from "./adapters/index.js";

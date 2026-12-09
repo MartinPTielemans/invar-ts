@@ -5,6 +5,7 @@ import * as readline from "node:readline";
 import { checkBypasses, parseProtectFlagSpec } from "./bypasses.js";
 import { parseFlowsFromFile } from "./parser.js";
 import { generateCounterexampleTest, writeCounterexampleTests, type TestRunner } from "./codegen.js";
+import { renderInferredRulesTs, runProjectAnalysis } from "./v09-runner.js";
 import { diffFlowFiles, diffFlowSources, shutdownZ3, verifyFlowFiles, verifyFlowSource } from "./verifier.js";
 
 const IGNORE = new Set(["node_modules", ".git", "dist", "build", ".next", ".turbo", ".claude", ".cursor", ".agents"]);
@@ -92,6 +93,46 @@ const TOOLS = [
         cwd: { type: "string", description: "Workspace directory to scan (defaults to process.cwd())." },
         files: { type: "array", items: { type: "string" }, description: "Optional *.flow.ts files declaring protects rules." },
         protect: { type: "array", items: { type: "string" }, description: "Optional extra rules in table[:col1,col2] format (e.g. 'milestones:status')." },
+      },
+    },
+  },
+  {
+    name: "invar_status",
+    description:
+      "Run stack-agnostic v0.9 static + Z3 invariant analysis across a TypeScript repository (Drizzle, Prisma, Convex, Kysely, Supabase, raw SQL). Returns Layer 1 universal findings, Layer 2 rule rollups, opaque sites, handle escapes, and assumptions.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: { type: "string", description: "Repository root directory (defaults to process.cwd())." },
+        rulesFile: { type: "string", description: "Optional path to invar.rules.ts." },
+        noZ3: { type: "boolean", description: "Skip Z3 obligations (faster structural check)." },
+        includeTests: { type: "boolean", description: "Include test/seed files." },
+      },
+    },
+  },
+  {
+    name: "invar_rules",
+    description:
+      "List active Layer 1 + Layer 2 invariant rules, per-site proof tiers (PROVEN/SEQUENTIAL/RUNTIME/OPAQUE/UNCHECKED/VIOLATED), and weakest-link rollups for a TypeScript repository.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: { type: "string", description: "Repository root directory (defaults to process.cwd())." },
+        rulesFile: { type: "string", description: "Optional path to invar.rules.ts." },
+        noZ3: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "invar_infer",
+    description:
+      "Infer candidate Layer 2 lifecycle, frozen, unique, and scoped rules from schema enums and observed writes in a TypeScript repository, returning both structured data and a ready-to-paste invar.rules.ts draft.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: { type: "string", description: "Repository root directory (defaults to process.cwd())." },
+        entityField: { type: "string", description: "Optional entity or entity.field filter (e.g. 'milestones.status')." },
+        noZ3: { type: "boolean" },
       },
     },
   },
@@ -198,6 +239,45 @@ async function handleToolCall(name: string, args: Record<string, any> = {}) {
     return checkBypasses({ cwd, flowFiles, extraRules });
   }
 
+  if (name === "invar_status" || name === "invar_rules") {
+    const res = await runProjectAnalysis({
+      rootDir: cwd,
+      rulesFile: typeof args.rulesFile === "string" ? args.rulesFile : undefined,
+      noZ3: Boolean(args.noZ3),
+      includeTests: Boolean(args.includeTests),
+    });
+    return {
+      ok: res.report.summary.errors === 0,
+      report: res.report,
+      ...(res.constantHydrates.length ? { constantHydrates: res.constantHydrates } : {}),
+    };
+  }
+
+  if (name === "invar_infer") {
+    const res = await runProjectAnalysis({
+      rootDir: cwd,
+      noZ3: Boolean(args.noZ3),
+    });
+    let inferred = res.inferred;
+    if (typeof args.entityField === "string" && args.entityField.trim()) {
+      const [ent, field] = args.entityField.trim().split(".");
+      inferred = {
+        entities: inferred.entities
+          .filter((e) => e.entity === ent)
+          .map((e) => ({
+            ...e,
+            lifecycles: field ? e.lifecycles.filter((l) => l.field === field) : e.lifecycles,
+          })),
+        ungoverned: inferred.ungoverned.filter((u) => u.entity === ent && (!field || u.field === field)),
+      };
+    }
+    return {
+      ok: true,
+      inferred,
+      source: renderInferredRulesTs(inferred, { includeGoverned: Boolean(args.entityField) }),
+    };
+  }
+
   throw new Error(`Unknown tool: ${name}`);
 }
 
@@ -220,7 +300,7 @@ export async function runMcpServer(): Promise<void> {
           result: {
             protocolVersion: req.params?.protocolVersion ?? "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "invar-ts", version: "0.3.2" },
+            serverInfo: { name: "invar-ts", version: "0.9.0" },
           },
         });
       } else if (req.method === "ping") {
