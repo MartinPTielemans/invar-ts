@@ -624,9 +624,13 @@ export class ValueNormalizer {
 
   private taintStack = new Set<ts.Node>();
   private taintActiveNodes = new Set<ts.Node>();
+  private taintDeclCache = new Map<ts.Node, readonly GuardSource[]>();
+  private taintNodeCache = new Map<ts.Node, readonly GuardSource[]>();
 
   taint(node: ts.Node): GuardSource[] {
-    if (this.taintActiveNodes.has(node) || this.taintActiveNodes.size > 32) return [];
+    const cached = this.taintNodeCache.get(node);
+    if (cached !== undefined) return [...cached];
+    if (this.taintActiveNodes.has(node) || this.taintActiveNodes.size > 24) return [];
     this.taintActiveNodes.add(node);
     const out: GuardSource[] = [];
     const append = (items: readonly GuardSource[]) => {
@@ -682,36 +686,45 @@ export class ValueNormalizer {
     };
     try {
       visit(node);
-      return out;
+      const deduped = out.length > 1 ? canonicalizeSources(out) : out;
+      this.taintNodeCache.set(node, deduped);
+      return [...deduped];
     } finally {
       this.taintActiveNodes.delete(node);
     }
   }
 
   private taintDecl(decl: ts.Node, depth: number): GuardSource[] {
+    const cached = this.taintDeclCache.get(decl);
+    if (cached !== undefined) return [...cached];
     if (depth > MAX_DEPTH || this.taintStack.size >= MAX_DEPTH || this.taintStack.has(decl)) return [];
     this.taintStack.add(decl);
     try {
       const out: GuardSource[] = [];
+      const append = (items: readonly GuardSource[]) => {
+        for (const item of items) out.push(item);
+      };
       if (ts.isVariableDeclaration(decl)) {
         // Module-level (or imported) constants are time-invariant: no sources.
-        if (decl.initializer) out.push(...this.taint(decl.initializer));
-        if (!isConstDeclaration(decl) && ts.isIdentifier(decl.name)) out.push(...this.assignmentTaint(decl));
+        if (decl.initializer) append(this.taint(decl.initializer));
+        if (!isConstDeclaration(decl) && ts.isIdentifier(decl.name)) append(this.assignmentTaint(decl));
       } else if (ts.isBindingElement(decl)) {
         let cur: ts.Node = decl;
         while (ts.isBindingElement(cur)) cur = cur.parent.parent;
-        if (ts.isVariableDeclaration(cur) && cur.initializer) out.push(...this.taint(cur.initializer));
+        if (ts.isVariableDeclaration(cur) && cur.initializer) append(this.taint(cur.initializer));
         else if (ts.isParameter(cur)) {
           const param = this.params.get(cur);
           if (param !== undefined) out.push({ kind: "param", name: param });
-          else out.push(...this.callbackParamTaint(cur));
+          else append(this.callbackParamTaint(cur));
         }
       } else if (ts.isParameter(decl)) {
         const param = this.params.get(decl);
         if (param !== undefined) out.push({ kind: "param", name: param });
-        else out.push(...this.callbackParamTaint(decl));
+        else append(this.callbackParamTaint(decl));
       }
-      return out;
+      const deduped = out.length > 1 ? canonicalizeSources(out) : out;
+      this.taintDeclCache.set(decl, deduped);
+      return [...deduped];
     } finally {
       this.taintStack.delete(decl);
     }
@@ -721,14 +734,17 @@ export class ValueNormalizer {
     const out: GuardSource[] = [];
     const body = this.fnBody ?? decl.getSourceFile();
     const visit = (n: ts.Node): void => {
+      if (isFunctionLike(n) && n !== body) return;
       if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
         const l = unwrapExpr(n.left);
-        if (ts.isIdentifier(l) && this.declOf(l) === decl) out.push(...this.taint(n.right));
+        if (ts.isIdentifier(l) && this.declOf(l) === decl) {
+          for (const item of this.taint(n.right)) out.push(item);
+        }
       }
       ts.forEachChild(n, visit);
     };
     visit(body);
-    return out;
+    return out.length > 1 ? canonicalizeSources(out) : out;
   }
 
   /** Parameter of an inline callback (`xs.map(x => ...)`): taint of the iterated receiver. */

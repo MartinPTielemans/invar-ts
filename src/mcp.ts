@@ -300,7 +300,7 @@ export async function runMcpServer(): Promise<void> {
           result: {
             protocolVersion: req.params?.protocolVersion ?? "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "invar-ts", version: "0.9.1" },
+            serverInfo: { name: "invar-ts", version: "0.9.2" },
           },
         });
       } else if (req.method === "ping") {

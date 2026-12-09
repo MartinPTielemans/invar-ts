@@ -89,12 +89,56 @@ function listFilesFor(loaded, files) {
         return out.sort();
     };
 }
-/** Top-level function-like nodes of a source file (not nested inside another function body). */
+/**
+ * Top-level function-like nodes of a source file, plus deferred service/repo method definitions
+ * nested inside factory bodies (e.g. Effect `Effect.fn("...")(fn)`, `SqlSchema.*({ execute: fn })`,
+ * and `const method = (...) => ...` inside `Effect.gen(function* () { ... })` factories).
+ */
 function topLevelFunctions(sf) {
     const out = [];
+    const seen = new Set();
+    const add = (n) => {
+        if (!seen.has(n)) {
+            seen.add(n);
+            out.push(n);
+        }
+    };
+    const collectNestedServiceMethods = (body) => {
+        const scan = (n) => {
+            if (isFunctionLike(n) && n.body) {
+                const p = n.parent;
+                // `const fn = (...) => ...` inside a service factory
+                if (p && ts.isVariableDeclaration(p) && p.initializer === n) {
+                    add(n);
+                    return;
+                }
+                // `SqlSchema.void({ execute: (x) => sql\`...\` })` or returned service object `{ method: (...) => ... }`
+                if (p && ts.isPropertyAssignment(p) && p.initializer === n) {
+                    const propName = p.name.getText();
+                    if (propName === "execute" || (p.parent && ts.isObjectLiteralExpression(p.parent) && p.parent.parent && ts.isReturnStatement(p.parent.parent))) {
+                        add(n);
+                        return;
+                    }
+                }
+                // `Effect.fn("name")(function* () { ... })` or `Effect.fnUntraced(function* () { ... })`
+                if (p && ts.isCallExpression(p) && p.arguments.includes(n)) {
+                    const ce = ts.isCallExpression(p.expression) ? p.expression.expression : p.expression;
+                    const nm = ce.getText();
+                    if (/(^|\.)(fn|fnUntraced|fnRegular)$/.test(nm)) {
+                        add(n);
+                        return;
+                    }
+                }
+                return;
+            }
+            ts.forEachChild(n, scan);
+        };
+        scan(body);
+    };
     const visit = (n) => {
         if (isFunctionLike(n) && n.body) {
-            out.push(n);
+            add(n);
+            collectNestedServiceMethods(n.body);
             return;
         }
         ts.forEachChild(n, visit);

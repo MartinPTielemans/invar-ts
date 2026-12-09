@@ -555,6 +555,44 @@ describe("v0.9.0 Soundness — Owicki-Gries, Multi-Source Guards, Z3 opaqueVars"
     assert.ok(supaFacts.entities["teams"]);
     assert.deepEqual(supaFacts.entities["teams"].enumFields["plan"], ["trial", "starter", "pro"]);
     assert.ok(supaFacts.entities["teams"].nullableFields.includes("canceled_at"));
+
+    // 5. Overloaded helpers taking tx/db resolve to implementation (no false HandleEscape),
+    //    and Effect SQL (`yield* sql\`...\``, `sql.withTransaction(Effect.gen(...))`) binds acks & serializes guards.
+    const effectFacts = extractFacts({
+      rootDir: "/virtual-effect-sql",
+      files: {
+        "src/helper.ts": `
+          export function assertMutable(id: string): Promise<void>;
+          export function assertMutable(id: string, tx: any): Promise<void>;
+          export async function assertMutable(_id: string, _tx?: any): Promise<void> {}
+        `,
+        "src/repo.ts": `
+          import * as SqlClient from "effect/sql/SqlClient";
+          import * as Effect from "effect/Effect";
+          import "node:sqlite";
+          import { assertMutable } from "./helper.js";
+          export const run = Effect.fn("repo.run")(function* (id: string, payload: unknown) {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql.withTransaction(Effect.gen(function* () {
+              const rows = yield* sql\`SELECT id, payload_json FROM items WHERE id = \${id}\`;
+              const row = rows[0];
+              if (row && JSON.stringify(payload) === row.payload_json) return false;
+              const updated = yield* sql\`UPDATE items SET payload_json = \${JSON.stringify(payload)} WHERE id = \${id} AND status = 'open' RETURNING id\`;
+              if (updated.length === 0) return false;
+              return true;
+            }));
+          });
+          export async function callOverload(tx: any, id: string) {
+            await assertMutable(id, tx);
+          }
+        `,
+      },
+    });
+    assert.equal(effectFacts.assumptions.dialect, "sqlite");
+    assert.equal(effectFacts.handleEscapes.length, 0, "overloaded helper should resolve without HandleEscape");
+    const effectRep = await analyzeFacts(effectFacts, undefined, { solver: "none" });
+    assert.equal(effectRep.diagnostics.filter((d) => d.ruleId === "unchecked-cas").length, 0, "yield* sql RETURNING checked by if (updated.length === 0) must not fire");
+    assert.equal(effectRep.diagnostics.filter((d) => d.ruleId === "stale-guard-write").length, 0, "guard over serializable sqlite tx with opaque pure helper must not fire");
   });
 });
 

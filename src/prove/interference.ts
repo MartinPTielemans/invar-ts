@@ -50,12 +50,16 @@ function entityResolver(idx: FactsIndex) {
     e.entity ?? (e.readId ? idx.reads.get(e.readId)?.entity : undefined) ?? fallback;
 }
 
+/** True ONLY for a row-absence guard (`!row.$exists` or `row.$exists === false`), NOT nullable column checks (`row.completedAt === null`). */
 function isAbsenceGuard(g: GuardFact, gi: GuardInfo | undefined): boolean {
-  let flag = false;
-  walkExpr(g.predicate, (n) => {
-    if (n.kind === "null" || n.kind === "absent") flag = true;
-  });
-  return flag || (gi?.role === "existence" && g.predicate.kind === "unary" && g.predicate.op === "!");
+  const p = g.predicate;
+  if (p.kind === "unary" && p.op === "!" && p.arg.kind === "field" && p.arg.path === "$exists") return true;
+  if (p.kind === "binary" && p.op === "===") {
+    const f = p.left.kind === "field" ? p.left : p.right.kind === "field" ? p.right : undefined;
+    const other = f === p.left ? p.right : p.left;
+    if (f?.path === "$exists" && ((other.kind === "literal" && other.value === false) || other.kind === "null" || other.kind === "absent")) return true;
+  }
+  return gi?.role === "existence" && p.kind === "unary" && p.op === "!";
 }
 
 /** Pure positive existence check (`row.$exists` only): only a `delete` can falsify it. */

@@ -934,14 +934,29 @@ class FunctionAnalyzer implements OpContext {
     } else if (ts.isObjectBindingPattern(d.name)) {
       for (const el of d.name.elements) if (STORE_HANDLE_TYPE_RE.test(typeText(this.checker, el))) this.handleDecls.add(el);
     }
-    if (!ts.isCallExpression(init)) return;
+    if (!ts.isCallExpression(init) && !ts.isTaggedTemplateExpression(init)) {
+      // Propagate ack variable alias: `const first = rows[0]` or `const ok = rows.length > 0`.
+      if (ts.isIdentifier(d.name)) {
+        const base = ts.isElementAccessExpression(init) || ts.isPropertyAccessExpression(init) ? unwrapExpr(init.expression) : undefined;
+        if (base && ts.isIdentifier(base)) {
+          const bdecl = this.norm.declOf(base);
+          const aw = bdecl ? this.ackVars.get(bdecl) : undefined;
+          if (aw) {
+            this.ackVars.set(d, aw);
+            this.norm.acks.set(d, aw.id);
+          }
+        }
+      }
+      return;
+    }
+    const callKey = init as ts.CallExpression;
     // Read bindings
-    const read = this.readByCall.get(init);
+    const read = this.readByCall.get(callKey);
     if (read) {
       this.bindRow(d.name, d, { readId: read.readId, entity: read.entity, many: read.many });
       return;
     }
-    const write = this.writeByCall.get(init);
+    const write = this.writeByCall.get(callKey);
     if (write) {
       const ackDecl = ts.isIdentifier(d.name) ? d : ts.isArrayBindingPattern(d.name) && d.name.elements[0] && ts.isBindingElement(d.name.elements[0]) ? d.name.elements[0] : ts.isObjectBindingPattern(d.name) ? d : undefined;
       if (ackDecl) {
@@ -954,6 +969,7 @@ class FunctionAnalyzer implements OpContext {
       }
       return;
     }
+    if (!ts.isCallExpression(init)) return;
     // Promise.all([...reads])
     if (calleeName(init) === "all" && init.arguments[0] && ts.isArrayLiteralExpression(unwrapExpr(init.arguments[0])) && ts.isArrayBindingPattern(d.name)) {
       const arr = unwrapExpr(init.arguments[0]) as ts.ArrayLiteralExpression;
@@ -1279,7 +1295,12 @@ class FunctionAnalyzer implements OpContext {
   private visitExpr(n: ts.Node): void {
     if (isFunctionLike(n)) {
       const parent = n.parent;
-      if (parent && ts.isCallExpression(parent) && parent.arguments.includes(n as ts.Expression)) this.walkCallback(n as ts.ArrowFunction, parent);
+      if (parent && ts.isCallExpression(parent) && parent.arguments.includes(n as ts.Expression)) {
+        // Function constructors (`Effect.fn(...)(fn)`, `Effect.fnUntraced(fn)`) define separate
+        // methods rather than executing inline in the enclosing factory's CFG.
+        if (isDeferredFnConstructorCall(parent)) return;
+        this.walkCallback(n as ts.ArrowFunction, parent);
+      }
       return;
     }
     if (ts.isClassExpression(n)) return;
@@ -1446,6 +1467,11 @@ class FunctionAnalyzer implements OpContext {
   private resolveCallback(body: ts.Expression): (ts.ArrowFunction | ts.FunctionExpression) | undefined {
     const e = unwrapExpr(body);
     if (isInlineFunction(e)) return e;
+    // Unwrap Effect wrappers passed to `sql.withTransaction(Effect.gen(function* () { ... }))`.
+    if (ts.isCallExpression(e) && e.arguments[0]) {
+      const inner = unwrapExpr(e.arguments[0]);
+      if (isInlineFunction(inner)) return inner;
+    }
     if (ts.isIdentifier(e)) {
       const r = resolveConstInitializer(this.checker, e);
       if (isInlineFunction(r)) return r;
@@ -1635,7 +1661,22 @@ class FunctionAnalyzer implements OpContext {
 
 function unwrapAwaitExpr(node: ts.Expression): ts.Expression {
   let e = unwrapExpr(node);
-  while (ts.isAwaitExpression(e)) e = unwrapExpr(e.expression);
+  for (;;) {
+    if (ts.isAwaitExpression(e)) {
+      e = unwrapExpr(e.expression);
+      continue;
+    }
+    if (ts.isYieldExpression(e) && e.expression) {
+      e = unwrapExpr(e.expression);
+      continue;
+    }
+    // Effect `.pipe(Effect.orDie)` / `.pipe(Effect.mapError(...))` preserves the underlying SQL op.
+    if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(unwrapExpr(e.expression)) && (unwrapExpr(e.expression) as ts.PropertyAccessExpression).name.text === "pipe") {
+      e = unwrapExpr((unwrapExpr(e.expression) as ts.PropertyAccessExpression).expression);
+      continue;
+    }
+    break;
+  }
   return e;
 }
 
@@ -1707,7 +1748,19 @@ function isStatementLevel(call: ts.CallExpression): boolean {
 }
 
 function isBenignHandleCall(name: string): boolean {
-  return /^(log|info|warn|error|debug|trace|console|JSON|stringify|String|Number|Boolean|push|set|get|has|resolve|all|allSettled|race|then|catch|finally|waitUntil|drizzle|createClient|createServerClient|createBrowserClient|PrismaClient|Kysely|knex|convexTest|dbOrTx)$/.test(name);
+  return /^(log|info|warn|error|debug|trace|console|JSON|stringify|String|Number|Boolean|push|set|get|has|resolve|all|allSettled|race|then|catch|finally|waitUntil|drizzle|drizzleAdapter|prismaAdapter|kyselyAdapter|createClient|createServerClient|createBrowserClient|PrismaClient|Kysely|knex|convexTest|dbOrTx)$/.test(name);
+}
+
+/** True for function-factory calls whose function arg defines a deferred method rather than running inline. */
+function isDeferredFnConstructorCall(call: ts.CallExpression): boolean {
+  const expr = unwrapExpr(call.expression);
+  if (ts.isCallExpression(expr)) {
+    // Curried form: `Effect.fn("name")(function* (...) { ... })`
+    const inner = dottedName(expr.expression) ?? calleeName(expr) ?? "";
+    if (/(^|\.)(fn|fnUntraced|fnRegular)$/.test(inner)) return true;
+  }
+  const name = dottedName(expr) ?? calleeName(call) ?? "";
+  return /(^|\.)(fn|fnUntraced|fnRegular|provideServiceEffect|effect|scoped)$/.test(name);
 }
 
 /** True for read-only Kysely `sql\`SELECT ...\`.execute(db)` calls that cannot mutate any table. */

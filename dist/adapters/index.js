@@ -112,7 +112,7 @@ export function selectAdapters(ctx, config, adapters = DEFAULT_ADAPTERS) {
     const custom = (config?.matchers ?? []).map((m) => defineMatcher(m));
     let dialect = config?.dialect?.dialect ?? "unknown";
     if (dialect === "unknown") {
-        const priority = ["drizzle", "prisma", "kysely", "knex", "supabase", "convex"];
+        const priority = ["drizzle", "prisma", "kysely", "knex", "supabase", "convex", "raw-sql"];
         for (const name of priority) {
             const a = detected.find((d) => d.name === name);
             const d = a?.dialect?.(ctx);

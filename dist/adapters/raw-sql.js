@@ -10,6 +10,7 @@
 import ts from "typescript";
 import { unwrapExpr } from "../extract/ast.js";
 import { mapExpr } from "../extract/values.js";
+import { DIALECT_DEFAULTS, txDefaultsKey } from "./types.js";
 const PH = "\u0001";
 function stripIdent(s) {
     const t = s.trim().replace(/[`"[\]]/g, "");
@@ -179,6 +180,22 @@ export function parseSql(sqlText, entityOf) {
         }
         return { kind: "insert", table: entity, insertColumns: cols, insertValues: vals, where: [], ...(onConflict ? { onConflict } : {}), returning };
     }
+    // Effect SQL / postgres.js helper: `INSERT [OR IGNORE|REPLACE] INTO tbl ${sql.insert(obj)} [ON CONFLICT ...]`
+    if ((m = /^insert\s+(or\s+(ignore|replace)\s+)?into\s+([`"\w.]+)\s+\u0001(\d+)\u0001(.*)$/is.exec(noReturning))) {
+        const entity = entityOf(stripIdent(m[3]));
+        const tail = m[5] ?? "";
+        let onConflict;
+        let cm;
+        if (m[2]?.toLowerCase() === "ignore")
+            onConflict = { target: [], mode: "nothing" };
+        if ((cm = /on\s+conflict\s*(?:\(([^)]*)\))?\s+do\s+nothing/i.exec(tail))) {
+            onConflict = { target: (cm[1] ?? "").split(",").map(stripIdent).filter(Boolean), mode: "nothing" };
+        }
+        else if ((cm = /on\s+conflict\s*(?:\(([^)]*)\))?\s+do\s+update\s+set\s+(.+?)(?:\s+where\s+.+)?$/is.exec(tail))) {
+            onConflict = { target: (cm[1] ?? "").split(",").map(stripIdent).filter(Boolean), mode: "update", set: parseAssignments(cm[2], params, entity, positional) };
+        }
+        return { kind: "insert", table: entity, insertColumns: [], insertValues: [], where: [], ...(onConflict ? { onConflict } : {}), returning };
+    }
     if ((m = /^select\s+(.+?)\s+from\s+([`"\w.]+)(?:\s+(?:as\s+)?(?!where\b|for\b|join\b|inner\b|left\b|order\b|limit\b)\w+)?(.*)$/is.exec(text))) {
         const entity = entityOf(stripIdent(m[2]));
         const rest = m[3] ?? "";
@@ -313,10 +330,29 @@ export function recognizeSqlArg(arg, extraParams, ctx, yieldsAck) {
     return sqlToOps(parsed, { yieldsAck });
 }
 const EXEC_METHODS = new Set(["execute", "run", "all", "get", "query", "unsafe", "values", "exec", "$queryRaw", "$executeRaw", "$queryRawUnsafe", "$executeRawUnsafe", "raw"]);
+function detectRawSqlDialect(ctx) {
+    const specs = [...ctx.importSpecifiers];
+    if (specs.some((s) => s === "node:sqlite" || s === "better-sqlite3" || s === "expo-sqlite" || /sqlite/i.test(s)))
+        return "sqlite";
+    if (specs.some((s) => s === "pg" || s === "postgres" || /sql-pg/i.test(s)))
+        return "postgres";
+    if (specs.some((s) => s === "mysql2" || /sql-mysql/i.test(s)))
+        return "mysql";
+    return undefined;
+}
 export const rawSqlAdapter = {
     name: "raw-sql",
     detect: () => true,
+    dialect: detectRawSqlDialect,
     recognize(chain, call, ctx) {
+        // Effect SQL: `sql.withTransaction(Effect.gen(...))`
+        const txLink = chain.links.find((l) => l.name === "withTransaction" && l.args && l.args.length > 0);
+        if (txLink?.args?.[0]) {
+            const key = txDefaultsKey(ctx.dialect, undefined);
+            const d = DIALECT_DEFAULTS[key];
+            ctx.markStoreHandle(chain.root);
+            return { kind: "scope", mode: "callback", body: txLink.args[0], atomicity: d.atomicity, isolation: d.isolation, writeConflict: d.writeConflict, span: d.span, defaultsKey: key, label: "sql.withTransaction" };
+        }
         // D1: env.DB.prepare("...").bind(a, b).run()
         const prep = chain.links.findIndex((l) => l.name === "prepare");
         if (prep >= 0) {
@@ -339,15 +375,23 @@ export const rawSqlAdapter = {
     recognizeNode(node, ctx) {
         if (!ts.isTaggedTemplateExpression(node))
             return undefined;
-        // Only standalone awaited statements (`await sql\`UPDATE ...\``, `await prisma.$executeRaw\`...\``).
+        // Standalone awaited/yielded statements (`await sql\`...\``, `yield* sql\`...\``),
+        // Effect `SqlSchema` arrow/return statements (`execute: (x) => sql\`...\``),
+        // and Prisma `$transaction([prisma.$executeRaw\`...\`])` members.
+        let cur = node;
         let p = node.parent;
-        while (p && ts.isParenthesizedExpression(p))
+        while (p && ts.isParenthesizedExpression(p)) {
+            cur = p;
             p = p.parent;
-        if (!p || !ts.isAwaitExpression(p)) {
-            // Prisma `$transaction([prisma.$executeRaw\`...\`])` members are also statements.
-            if (!(p && ts.isArrayLiteralExpression(p)))
-                return undefined;
         }
+        const isStandaloneSql = !!p &&
+            (ts.isAwaitExpression(p) ||
+                ts.isYieldExpression(p) ||
+                ts.isArrayLiteralExpression(p) ||
+                ts.isReturnStatement(p) ||
+                (ts.isArrowFunction(p) && p.body === cur));
+        if (!isStandaloneSql)
+            return undefined;
         const tag = unwrapExpr(node.tag);
         const tagName = ts.isIdentifier(tag) ? tag.text : ts.isPropertyAccessExpression(tag) ? tag.name.text : "";
         if (!SQL_TAGS.has(tagName))

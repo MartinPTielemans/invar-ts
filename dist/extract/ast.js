@@ -336,7 +336,34 @@ export function compactText(node, max = 160) {
     return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 }
 const typeTextCache = new WeakMap();
-/** Type text of an expression (cached; bounded truncation so huge generic route/React types never stall). */
+/** Lightweight shallow type summary without triggering `checker.typeToString` expansion on massive generic graphs (Effect, React, Router). */
+function shallowTypeText(checker, t, depth = 0) {
+    if (depth > 2)
+        return "";
+    if (t.isUnion()) {
+        const parts = t.types.slice(0, 6).map((m) => shallowTypeText(checker, m, depth + 1)).filter(Boolean);
+        return parts.join(" | ");
+    }
+    if (t.isIntersection()) {
+        const parts = t.types.slice(0, 6).map((m) => shallowTypeText(checker, m, depth + 1)).filter(Boolean);
+        return parts.join(" & ");
+    }
+    if (t.isStringLiteral())
+        return JSON.stringify(t.value);
+    const sym = t.aliasSymbol?.name ?? t.symbol?.name;
+    const args = t.aliasTypeArguments ?? (t.typeArguments);
+    if (sym && sym !== "__type" && sym !== "__object") {
+        // Preserve 1-level string literal / named type args (e.g. `Id<"applications">`, `Kysely<DB>`).
+        if (args && args.length > 0 && args.length <= 3 && depth === 0) {
+            const argStrs = args.map((a) => (a.isStringLiteral() ? JSON.stringify(a.value) : (a.aliasSymbol?.name ?? a.symbol?.name ?? ""))).filter(Boolean);
+            if (argStrs.length > 0)
+                return `${sym}<${argStrs.join(", ")}>`;
+        }
+        return sym;
+    }
+    return "";
+}
+/** Type text of an expression (cached; shallow symbol extraction avoids stalling on huge generic graphs). */
 export function typeText(checker, node) {
     if (!checker)
         return "";
@@ -351,10 +378,16 @@ export function typeText(checker, node) {
     let result = "";
     try {
         const t = checker.getTypeAtLocation(node);
-        const sym = t.aliasSymbol?.name ?? t.symbol?.name;
-        // Fast path for huge generic UI/router types while preserving exact symbol + concise args.
-        const raw = checker.typeToString(t, undefined, ts.TypeFormatFlags.None);
-        result = sym && !raw.includes(sym) ? `${sym} ${raw}` : raw;
+        const fast = shallowTypeText(checker, t);
+        if (fast) {
+            result = fast;
+        }
+        else if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never | ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike)) {
+            result = "";
+        }
+        else {
+            result = checker.typeToString(t, undefined, ts.TypeFormatFlags.None);
+        }
     }
     catch {
         result = "";

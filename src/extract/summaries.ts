@@ -92,13 +92,23 @@ export function resolveCallTarget(
   } catch {
     return undefined;
   }
-  const decl = sym?.valueDeclaration ?? sym?.declarations?.[0];
-  if (!decl) return undefined;
+  const decls: ts.Declaration[] = [];
+  if (sym?.valueDeclaration) decls.push(sym.valueDeclaration);
+  for (const d of sym?.declarations ?? []) if (!decls.includes(d)) decls.push(d);
+  if (decls.length === 0) return undefined;
   let fn: ts.Node | undefined;
-  if (isFunctionLike(decl) && (decl as ts.FunctionLikeDeclaration).body) fn = decl;
-  else if ((ts.isVariableDeclaration(decl) || ts.isPropertyDeclaration(decl) || ts.isPropertyAssignment(decl)) && decl.initializer) {
-    const init = unwrapExpr(decl.initializer);
-    if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && init.body) fn = init;
+  for (const decl of decls) {
+    if (isFunctionLike(decl) && (decl as ts.FunctionLikeDeclaration).body) {
+      fn = decl;
+      break;
+    }
+    if ((ts.isVariableDeclaration(decl) || ts.isPropertyDeclaration(decl) || ts.isPropertyAssignment(decl)) && decl.initializer) {
+      const init = unwrapExpr(decl.initializer);
+      if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && init.body) {
+        fn = init;
+        break;
+      }
+    }
   }
   if (!fn || !isAnalyzedFile(fn.getSourceFile())) return undefined;
   return fn as ts.FunctionLikeDeclaration & { body: ts.ConciseBody };

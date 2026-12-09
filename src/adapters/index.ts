@@ -135,7 +135,7 @@ export function selectAdapters(ctx: DetectContext, config?: InvarConfig, adapter
   const custom = (config?.matchers ?? []).map((m) => defineMatcher(m));
   let dialect: DialectName = config?.dialect?.dialect ?? "unknown";
   if (dialect === "unknown") {
-    const priority = ["drizzle", "prisma", "kysely", "knex", "supabase", "convex"];
+    const priority = ["drizzle", "prisma", "kysely", "knex", "supabase", "convex", "raw-sql"];
     for (const name of priority) {
       const a = detected.find((d) => d.name === name);
       const d = a?.dialect?.(ctx);

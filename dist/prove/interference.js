@@ -7,7 +7,7 @@
  * writer of `entityOf(R_f)`. Only `atomicGuards(W')` are assumed (no fixpoint over `stable`).
  */
 import { atomicGuards, classifyRead, } from "../analysis/classifier.js";
-import { allFieldWrites, fieldRefs, isUnboundedOpaqueWriter, updateFieldWrites, walkExpr, writesPath, } from "../analysis/context.js";
+import { allFieldWrites, fieldRefs, isUnboundedOpaqueWriter, updateFieldWrites, writesPath, } from "../analysis/context.js";
 import { scopeChain } from "../analysis/cfg.js";
 import { SmtEncoder, smtNot } from "./encode.js";
 import { definiteSet, fromSet, isPureOver, matchField, toSet } from "./finite.js";
@@ -16,13 +16,18 @@ const OK = { ok: true };
 function entityResolver(idx) {
     return (e, fallback) => e.entity ?? (e.readId ? idx.reads.get(e.readId)?.entity : undefined) ?? fallback;
 }
+/** True ONLY for a row-absence guard (`!row.$exists` or `row.$exists === false`), NOT nullable column checks (`row.completedAt === null`). */
 function isAbsenceGuard(g, gi) {
-    let flag = false;
-    walkExpr(g.predicate, (n) => {
-        if (n.kind === "null" || n.kind === "absent")
-            flag = true;
-    });
-    return flag || (gi?.role === "existence" && g.predicate.kind === "unary" && g.predicate.op === "!");
+    const p = g.predicate;
+    if (p.kind === "unary" && p.op === "!" && p.arg.kind === "field" && p.arg.path === "$exists")
+        return true;
+    if (p.kind === "binary" && p.op === "===") {
+        const f = p.left.kind === "field" ? p.left : p.right.kind === "field" ? p.right : undefined;
+        const other = f === p.left ? p.right : p.left;
+        if (f?.path === "$exists" && ((other.kind === "literal" && other.value === false) || other.kind === "null" || other.kind === "absent"))
+            return true;
+    }
+    return gi?.role === "existence" && p.kind === "unary" && p.op === "!";
 }
 /** Pure positive existence check (`row.$exists` only): only a `delete` can falsify it. */
 function isPurePresenceGuard(g, gi, idx, entity) {

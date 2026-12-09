@@ -9,7 +9,7 @@
  */
 import ts from "typescript";
 import type { Expr, LockMode } from "../ir/facts.js";
-import type { DataAdapter, OpContext, RecognizedOp, SchemaRegistry } from "./types.js";
+import { type DataAdapter, type OpContext, type RecognizedOp, type SchemaRegistry } from "./types.js";
 export interface ParsedSql {
     readonly kind: "update" | "insert" | "delete" | "select";
     readonly table: string;

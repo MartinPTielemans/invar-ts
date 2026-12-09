@@ -416,8 +416,8 @@ export function classifyGuard(idx: FactsIndex, g: GuardFact, w: WriteFact): Pick
   const verdicts = g.sources.map((s) => classifySource(idx, s, w));
   const nonAtomic = verdicts.filter((v) => !v.atomic);
   const hasOpaque = verdicts.some((v) => v.opaque === true) || exprHasOpaque(g.predicate);
-  if (nonAtomic.length === 0 && !exprHasOpaque(g.predicate)) {
-    return { classification: "atomic", reason: verdicts.map((v) => v.reason).join("; "), nonAtomicReads: [], hasOpaqueSource: false };
+  if (nonAtomic.length === 0) {
+    return { classification: "atomic", reason: verdicts.map((v) => v.reason).join("; "), nonAtomicReads: [], hasOpaqueSource: hasOpaque };
   }
   return {
     classification: "stale",

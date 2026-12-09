@@ -638,8 +638,13 @@ export class ValueNormalizer {
     // ─────────── Taint (provenance cone of arbitrary expressions) ───────────
     taintStack = new Set();
     taintActiveNodes = new Set();
+    taintDeclCache = new Map();
+    taintNodeCache = new Map();
     taint(node) {
-        if (this.taintActiveNodes.has(node) || this.taintActiveNodes.size > 32)
+        const cached = this.taintNodeCache.get(node);
+        if (cached !== undefined)
+            return [...cached];
+        if (this.taintActiveNodes.has(node) || this.taintActiveNodes.size > 24)
             return [];
         this.taintActiveNodes.add(node);
         const out = [];
@@ -703,37 +708,46 @@ export class ValueNormalizer {
         };
         try {
             visit(node);
-            return out;
+            const deduped = out.length > 1 ? canonicalizeSources(out) : out;
+            this.taintNodeCache.set(node, deduped);
+            return [...deduped];
         }
         finally {
             this.taintActiveNodes.delete(node);
         }
     }
     taintDecl(decl, depth) {
+        const cached = this.taintDeclCache.get(decl);
+        if (cached !== undefined)
+            return [...cached];
         if (depth > MAX_DEPTH || this.taintStack.size >= MAX_DEPTH || this.taintStack.has(decl))
             return [];
         this.taintStack.add(decl);
         try {
             const out = [];
+            const append = (items) => {
+                for (const item of items)
+                    out.push(item);
+            };
             if (ts.isVariableDeclaration(decl)) {
                 // Module-level (or imported) constants are time-invariant: no sources.
                 if (decl.initializer)
-                    out.push(...this.taint(decl.initializer));
+                    append(this.taint(decl.initializer));
                 if (!isConstDeclaration(decl) && ts.isIdentifier(decl.name))
-                    out.push(...this.assignmentTaint(decl));
+                    append(this.assignmentTaint(decl));
             }
             else if (ts.isBindingElement(decl)) {
                 let cur = decl;
                 while (ts.isBindingElement(cur))
                     cur = cur.parent.parent;
                 if (ts.isVariableDeclaration(cur) && cur.initializer)
-                    out.push(...this.taint(cur.initializer));
+                    append(this.taint(cur.initializer));
                 else if (ts.isParameter(cur)) {
                     const param = this.params.get(cur);
                     if (param !== undefined)
                         out.push({ kind: "param", name: param });
                     else
-                        out.push(...this.callbackParamTaint(cur));
+                        append(this.callbackParamTaint(cur));
                 }
             }
             else if (ts.isParameter(decl)) {
@@ -741,9 +755,11 @@ export class ValueNormalizer {
                 if (param !== undefined)
                     out.push({ kind: "param", name: param });
                 else
-                    out.push(...this.callbackParamTaint(decl));
+                    append(this.callbackParamTaint(decl));
             }
-            return out;
+            const deduped = out.length > 1 ? canonicalizeSources(out) : out;
+            this.taintDeclCache.set(decl, deduped);
+            return [...deduped];
         }
         finally {
             this.taintStack.delete(decl);
@@ -753,15 +769,19 @@ export class ValueNormalizer {
         const out = [];
         const body = this.fnBody ?? decl.getSourceFile();
         const visit = (n) => {
+            if (isFunctionLike(n) && n !== body)
+                return;
             if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
                 const l = unwrapExpr(n.left);
-                if (ts.isIdentifier(l) && this.declOf(l) === decl)
-                    out.push(...this.taint(n.right));
+                if (ts.isIdentifier(l) && this.declOf(l) === decl) {
+                    for (const item of this.taint(n.right))
+                        out.push(item);
+                }
             }
             ts.forEachChild(n, visit);
         };
         visit(body);
-        return out;
+        return out.length > 1 ? canonicalizeSources(out) : out;
     }
     /** Parameter of an inline callback (`xs.map(x => ...)`): taint of the iterated receiver. */
     callbackParamTaint(p) {

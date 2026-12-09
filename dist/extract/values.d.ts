@@ -94,6 +94,8 @@ export declare class ValueNormalizer {
     private pathExpr;
     private taintStack;
     private taintActiveNodes;
+    private taintDeclCache;
+    private taintNodeCache;
     taint(node: ts.Node): GuardSource[];
     private taintDecl;
     private assignmentTaint;

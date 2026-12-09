@@ -77,7 +77,7 @@ export declare function objectProp(checker: ts.TypeChecker | undefined, obj: ts.
 export declare function objectLiteralOf(checker: ts.TypeChecker | undefined, node: ts.Expression | undefined): ts.ObjectLiteralExpression | undefined;
 /** Text of a node with whitespace collapsed (for labels/diagnostics). */
 export declare function compactText(node: ts.Node, max?: number): string;
-/** Type text of an expression (cached; bounded truncation so huge generic route/React types never stall). */
+/** Type text of an expression (cached; shallow symbol extraction avoids stalling on huge generic graphs). */
 export declare function typeText(checker: ts.TypeChecker | undefined, node: ts.Node): string;
 /** Enclosing function-like node (or undefined at module level). */
 export declare function enclosingFunction(node: ts.Node): (ts.FunctionLikeDeclaration & ts.Node) | undefined;
