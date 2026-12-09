@@ -593,6 +593,65 @@ describe("v0.9.0 Soundness — Owicki-Gries, Multi-Source Guards, Z3 opaqueVars"
     const effectRep = await analyzeFacts(effectFacts, undefined, { solver: "none" });
     assert.equal(effectRep.diagnostics.filter((d) => d.ruleId === "unchecked-cas").length, 0, "yield* sql RETURNING checked by if (updated.length === 0) must not fire");
     assert.equal(effectRep.diagnostics.filter((d) => d.ruleId === "stale-guard-write").length, 0, "guard over serializable sqlite tx with opaque pure helper must not fire");
+
+    // 6. Class-based `this.db.transaction(...)` with `.for('update')` + CAS fail-branch cleanup handler + negated PK / partial composite unique key.
+    const classTxFacts = extractFacts({
+      rootDir: "/virtual-class-tx",
+      files: {
+        "src/schema.ts": `
+          import { pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
+          export const runs = pgTable("runs", {
+            id: text("id").primaryKey(),
+            status: text("status").notNull(),
+          });
+          export const logs = pgTable("logs", {
+            id: text("id").primaryKey(),
+            runId: text("run_id").notNull(),
+          });
+          export const memberships = pgTable("memberships", {
+            id: text("id").primaryKey(),
+            userId: text("user_id").notNull(),
+            teamId: text("team_id").notNull(),
+            accepted: text("accepted").notNull(),
+          }, (t) => [uniqueIndex("user_team_uniq").on(t.userId, t.teamId)]);
+        `,
+        "src/repo.ts": `
+          import { and, eq, ne } from "drizzle-orm";
+          import type { NodePgDatabase } from "drizzle-orm/node-postgres";
+          import { runs, logs, memberships } from "./schema.js";
+          export class RunRepo {
+            constructor(private db: NodePgDatabase) {}
+            async record(id: string) {
+              return this.db.transaction(async (tx) => {
+                const [r] = await tx.select().from(runs).where(eq(runs.id, id)).for("update");
+                if (!r || r.status === "done") throw new Error("closed");
+                await tx.update(runs).set({ status: "running" }).where(eq(runs.id, id));
+                await tx.insert(logs).values({ id: "l1", runId: id });
+              });
+            }
+            async consumeWithFailCleanup(id: string) {
+              const deleted = await this.db.delete(runs).where(and(eq(runs.id, id), eq(runs.status, "active"))).returning();
+              if (deleted.length === 0) {
+                await this.db.delete(logs).where(eq(logs.runId, id));
+                return false;
+              }
+              await this.db.insert(logs).values({ id: "l2", runId: id });
+              return true;
+            }
+            async sweepOtherRows(userId: string, keepId: string) {
+              // Negated PK (ne(id, keepId)) and partial composite unique key (userId without teamId) are bulk sweeps, not single-row CAS.
+              await this.db.delete(memberships).where(and(eq(memberships.userId, userId), ne(memberships.id, keepId)));
+              await this.db.update(memberships).set({ accepted: "yes" }).where(and(eq(memberships.userId, userId), eq(memberships.accepted, "no")));
+              return true;
+            }
+          }
+        `,
+      },
+    });
+    const classTxRep = await analyzeFacts(classTxFacts, undefined, { solver: "none" });
+    assert.equal(classTxRep.diagnostics.filter((d) => d.ruleId === "split-commit").length, 0, "this.db.transaction must suppress split-commit");
+    assert.equal(classTxRep.diagnostics.filter((d) => d.ruleId === "stale-guard-write").length, 0, "this.db.transaction + .for('update') must suppress stale-guard-write");
+    assert.equal(classTxRep.diagnostics.filter((d) => d.ruleId === "unchecked-cas").length, 0, "CAS fail-branch cleanup & bulk sweeps must not fire unchecked-cas");
   });
 });
 

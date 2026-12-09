@@ -92,46 +92,49 @@ export function classifyRead(idx, r, w) {
     if (r.scopeId === w.scopeId && wScope.atomicity === "tx" && wScope.isolation === "serializable") {
         return { atomic: true, reason: `read ${r.id} in same serializable tx`, readId: r.id };
     }
-    // Clause 3: same row, same tx.
+    // Clause 3: same tx.
     const tx = sameTxScope(idx, r.scopeId, w.scopeId);
-    if (tx && sameRow(idx, r, w)) {
+    if (tx) {
+        // A `FOR UPDATE` lock on `r` prevents any concurrent transaction from mutating or deleting `r`'s
+        // row until `tx` commits — even when `w` writes a companion entity (e.g. `INSERT INTO logs`).
         const schema = idx.entity(w.entity);
-        const keyMut = mutatesKeyColumns(schema, w);
-        // (a)
-        if (tx.writeConflict === "abort") {
-            return { atomic: true, reason: `read ${r.id}: same-row in tx with first-updater abort`, readId: r.id };
-        }
-        // (b)
+        const keyMut = r.entity === w.entity && mutatesKeyColumns(schema, w);
         if (r.lockMode === "for_update" || (r.lockMode === "for_no_key_update" && !keyMut)) {
-            return { atomic: true, reason: `read ${r.id}: same-row locking read (${r.lockMode})`, readId: r.id };
+            return { atomic: true, reason: `read ${r.id}: locking read (${r.lockMode}) held in tx`, readId: r.id };
         }
-        // (c)
-        // Spec gate: `isolation === "read_committed" || writeConflict === "abort"`; the abort arm already
-        // returned under (a), so only read_committed remains. InnoDB repeatable_read never qualifies.
-        const gate = tx.isolation === "read_committed" && !isMysqlRR(tx);
-        if (gate) {
-            const rLoc = idx.locs.get(locKey("read", r.id));
-            const wLoc = idx.locs.get(locKey("write", w.id));
-            const wChain = scopeChain(idx, w.scopeId);
-            for (const l of idx.readsByEntity.get(r.entity) ?? []) {
-                if (l.id === r.id || !l.lockMode || !LOCKING.has(l.lockMode))
-                    continue;
-                if (l.lockMode === "for_no_key_update" && keyMut)
-                    continue;
-                if (!sameRow(idx, l, w))
-                    continue;
-                const lScope = idx.scopes.get(l.scopeId);
-                if (!lScope || lScope.atomicity !== "tx")
-                    continue;
-                const inChain = l.scopeId === w.scopeId || wChain.some((s) => s.id === l.scopeId && s.isSavepoint !== true);
-                // L must be in W's own scope or an enclosing non-savepoint scope (never a savepoint W does not share).
-                if (!inChain)
-                    continue;
-                const lLoc = idx.locs.get(locKey("read", l.id));
-                if (!lLoc || !rLoc || !wLoc)
-                    continue;
-                if (stepDominates(idx, lLoc, rLoc) && stepReaches(idx, rLoc, wLoc)) {
-                    return { atomic: true, reason: `read ${r.id}: dominated by same-row lock ${l.id} (${l.lockMode})`, readId: r.id };
+        if (sameRow(idx, r, w)) {
+            // (a)
+            if (tx.writeConflict === "abort") {
+                return { atomic: true, reason: `read ${r.id}: same-row in tx with first-updater abort`, readId: r.id };
+            }
+            // (c)
+            // Spec gate: `isolation === "read_committed" || writeConflict === "abort"`; the abort arm already
+            // returned under (a), so only read_committed remains. InnoDB repeatable_read never qualifies.
+            const gate = tx.isolation === "read_committed" && !isMysqlRR(tx);
+            if (gate) {
+                const rLoc = idx.locs.get(locKey("read", r.id));
+                const wLoc = idx.locs.get(locKey("write", w.id));
+                const wChain = scopeChain(idx, w.scopeId);
+                for (const l of idx.readsByEntity.get(r.entity) ?? []) {
+                    if (l.id === r.id || !l.lockMode || !LOCKING.has(l.lockMode))
+                        continue;
+                    if (l.lockMode === "for_no_key_update" && keyMut)
+                        continue;
+                    if (!sameRow(idx, l, w))
+                        continue;
+                    const lScope = idx.scopes.get(l.scopeId);
+                    if (!lScope || lScope.atomicity !== "tx")
+                        continue;
+                    const inChain = l.scopeId === w.scopeId || wChain.some((s) => s.id === l.scopeId && s.isSavepoint !== true);
+                    // L must be in W's own scope or an enclosing non-savepoint scope (never a savepoint W does not share).
+                    if (!inChain)
+                        continue;
+                    const lLoc = idx.locs.get(locKey("read", l.id));
+                    if (!lLoc || !rLoc || !wLoc)
+                        continue;
+                    if (stepDominates(idx, lLoc, rLoc) && stepReaches(idx, rLoc, wLoc)) {
+                        return { atomic: true, reason: `read ${r.id}: dominated by same-row lock ${l.id} (${l.lockMode})`, readId: r.id };
+                    }
                 }
             }
         }

@@ -1,6 +1,6 @@
 {
   "name": "invar-ts",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "description": "Zero-ceremony formal invariants, stack-agnostic static & Z3 verification, MCP server, and CI guardrails for TypeScript.",
   "license": "MIT",
   "repository": {

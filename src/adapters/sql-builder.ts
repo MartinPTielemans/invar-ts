@@ -229,6 +229,27 @@ function isHandleLike(root: ts.Expression, ctx: OpContext): boolean {
   return /(^|\.)(db|tx|trx|database|drizzle|client|conn|connection|kysely|knex|sql|pool)$/i.test(name);
 }
 
+/**
+ * Strips property-only handle prefixes like `this.db.` or `ctx.knex.` so class-based repos
+ * (`this.db.transaction(...)`, `this.db.query.t.findFirst(...)`, `this.knex.transaction(...)`)
+ * match identically to bare `db.transaction(...)`.
+ */
+function stripHandlePrefix(chain: CallChain): { readonly root: ts.Expression; readonly links: CallChain["links"] } {
+  let root = chain.root;
+  let i = 0;
+  while (i < chain.links.length) {
+    const l = chain.links[i]!;
+    if (l.args !== undefined) break;
+    if (/^(db|tx|trx|database|drizzle|client|conn|connection|kysely|knex|sql|pool)$/i.test(l.name)) {
+      root = l.node;
+      i++;
+      continue;
+    }
+    break;
+  }
+  return i === 0 ? { root: chain.root, links: chain.links } : { root, links: chain.links.slice(i) };
+}
+
 // ───────────────────────────── Drizzle ─────────────────────────────
 
 const DRIZZLE_TABLE_FNS = new Set(["sqliteTable", "pgTable", "mysqlTable", "table", "sqliteTableCreator", "pgTableCreator", "mysqlTableCreator", "onchainTable"]);
@@ -505,13 +526,16 @@ export const drizzleAdapter: DataAdapter = {
   dialect: detectDrizzleDialect,
   collectSchema: collectDrizzleSchema,
   recognize(chain, call, ctx): RecognizedOp | RecognizedOp[] | undefined {
-    const names = chain.links.map((l) => l.name);
+    const stripped = stripHandlePrefix(chain);
+    const links = stripped.links;
+    const names = links.map((l) => l.name);
     if (names.length === 0) return undefined;
-    const first = chain.links[0]!;
+    const first = links[0]!;
+    const handleRoot = stripped.root;
 
     // Transactions & batches
-    if (first.name === "transaction" && first.args?.[0] && chain.links.length <= 3 && isHandleLike(chain.root, ctx)) {
-      ctx.markStoreHandle(chain.root);
+    if (first.name === "transaction" && first.args?.[0] && links.length <= 3 && isHandleLike(handleRoot, ctx)) {
+      ctx.markStoreHandle(handleRoot);
       const cfg = first.args[1];
       const isoText = cfg ? ctx.constString(objectProp(ctx.checker, cfg, "isolationLevel")) : undefined;
       const iso = normalizeIsolation(isoText);
@@ -530,7 +554,7 @@ export const drizzleAdapter: DataAdapter = {
         label: `drizzle ${ctx.dialect} db.transaction${iso ? ` (${iso})` : ""}`,
       };
     }
-    if (first.name === "batch" && first.args?.[0] && chain.links.length <= 3) {
+    if (first.name === "batch" && first.args?.[0] && links.length <= 3) {
       const d = DIALECT_DEFAULTS["d1.batch"];
       return { kind: "scope", mode: "array", body: first.args[0], atomicity: d.atomicity, isolation: d.isolation, writeConflict: d.writeConflict, span: d.span, defaultsKey: "d1.batch", label: "drizzle db.batch" };
     }
@@ -539,18 +563,18 @@ export const drizzleAdapter: DataAdapter = {
     if ((first.name === "execute" || first.name === "run" || first.name === "all" || first.name === "get") && first.args?.[0]) {
       const ops = recognizeSqlArg(first.args[0], [], ctx, first.name !== "all" && first.name !== "get");
       if (ops) {
-        ctx.markStoreHandle(chain.root);
+        ctx.markStoreHandle(handleRoot);
         return ops;
       }
       return undefined;
     }
 
     // Relational queries: db.query.invoices.findFirst({...})
-    if (first.name === "query" && !first.args && chain.links[1] && chain.links[2] && (chain.links[2].name === "findFirst" || chain.links[2].name === "findMany")) {
-      const ent = ctx.registry.lookup(chain.links[1].name);
+    if (first.name === "query" && !first.args && links[1] && links[2] && (links[2].name === "findFirst" || links[2].name === "findMany")) {
+      const ent = ctx.registry.lookup(links[1].name);
       if (!ent || ent.adapter !== "drizzle") return undefined;
-      ctx.markStoreHandle(chain.root);
-      const cfg = chain.links[2].args?.[0];
+      ctx.markStoreHandle(handleRoot);
+      const cfg = links[2].args?.[0];
       const where = cfg ? objectProp(ctx.checker, cfg, "where") : undefined;
       const columns = cfg ? objectProp(ctx.checker, cfg, "columns") : undefined;
       const withE = cfg ? objectProp(ctx.checker, cfg, "with") : undefined;
@@ -570,7 +594,7 @@ export const drizzleAdapter: DataAdapter = {
         kind: "read",
         entity: ent.name,
         predicates: relationalWhere(where, ent.name, ctx),
-        many: chain.links[2].name === "findMany",
+        many: links[2].name === "findMany",
         ...(fieldsRead ? { fieldsRead } : {}),
         ...(joined.length ? { joined } : {}),
       };
@@ -840,7 +864,8 @@ export const kyselyAdapter: DataAdapter = {
         }
       }
     }
-    const first = chain.links[0];
+    const stripped = stripHandlePrefix(chain);
+    const first = stripped.links[0];
     if (!first) return undefined;
     // db.transaction().setIsolationLevel("serializable").execute(async (trx) => ...)
     if (first.name === "transaction" && (!first.args || first.args.length === 0)) {
@@ -849,13 +874,13 @@ export const kyselyAdapter: DataAdapter = {
       const iso = normalizeIsolation(ctx.constString(link(chain, "setIsolationLevel")?.args?.[0]));
       const key = txDefaultsKey(ctx.dialect, iso);
       const d = DIALECT_DEFAULTS[key];
-      ctx.markStoreHandle(chain.root);
+      ctx.markStoreHandle(stripped.root);
       return { kind: "scope", mode: "callback", body: exec.args[0], atomicity: d.atomicity, isolation: d.isolation, writeConflict: d.writeConflict, span: d.span, splitAtFirstAwait: ctx.dialect === "sqlite-sync", defaultsKey: key, label: `kysely transaction${iso ? ` (${iso})` : ""}` };
     }
     if (!KYSELY_ROOTS.has(first.name)) return undefined;
     const entity = kyselyTable(first.args?.[0], ctx);
     if (!entity) return undefined;
-    ctx.markStoreHandle(chain.root);
+    ctx.markStoreHandle(stripped.root);
     const names = chain.links.map((l) => l.name);
     const where = kyselyWhere(chain, entity, ctx);
     const returning = names.some((n) => n.startsWith("returning"));
@@ -974,16 +999,29 @@ export const knexAdapter: DataAdapter = {
   name: "knex",
   detect: (ctx) => ctx.importSpecifiers.has("knex"),
   recognize(chain, _call, ctx): RecognizedOp | RecognizedOp[] | undefined {
+    // Helper transaction wrappers: `transaction(this.knex, async (trx) => ...)` (Directus)
+    if (chain.rootCall && chain.links.length === 0) {
+      const fnName = (dottedName(chain.root) ?? "").split(".").pop() ?? "";
+      if (/^(transaction|withTransaction|runInTransaction)$/i.test(fnName) && chain.rootCall.args.length >= 2 && isHandleLike(chain.rootCall.args[0]!, ctx) && isInlineFunction(unwrapExpr(chain.rootCall.args[1]!))) {
+        const key = txDefaultsKey(ctx.dialect, undefined);
+        const d = DIALECT_DEFAULTS[key];
+        ctx.markStoreHandle(chain.rootCall.args[0]!);
+        return { kind: "scope", mode: "callback", body: chain.rootCall.args[1]!, atomicity: d.atomicity, isolation: d.isolation, writeConflict: d.writeConflict, span: d.span, defaultsKey: key, label: `knex ${fnName}` };
+      }
+    }
+    const stripped = stripHandlePrefix(chain);
+    const sNames = stripped.links.map((l) => l.name);
     const names = chain.links.map((l) => l.name);
-    // knex.transaction(async (trx) => ...)
-    if (!chain.rootCall && names[0] === "transaction" && chain.links[0]!.args?.[0] && isInlineFunction(unwrapExpr(chain.links[0]!.args[0]))) {
-      const rootName = dottedName(chain.root) ?? "";
-      if (!/knex|db|trx/i.test(rootName) && !/Knex/.test(ctx.typeText(chain.root))) return undefined;
-      const cfg = chain.links[0]!.args[1];
+    // knex.transaction(async (trx) => ...) and this.knex.transaction(async (trx) => ...)
+    if (!chain.rootCall && sNames[0] === "transaction" && stripped.links[0]!.args?.[0] && isInlineFunction(unwrapExpr(stripped.links[0]!.args[0]))) {
+      const rootName = dottedName(stripped.root) ?? "";
+      if (!/knex|db|trx/i.test(rootName) && !/Knex/.test(ctx.typeText(stripped.root))) return undefined;
+      const cfg = stripped.links[0]!.args[1];
       const iso = normalizeIsolation(ctx.constString(cfg ? objectProp(ctx.checker, cfg, "isolationLevel") : undefined));
       const key = txDefaultsKey(ctx.dialect, iso);
       const d = DIALECT_DEFAULTS[key];
-      return { kind: "scope", mode: "callback", body: chain.links[0]!.args[0], atomicity: d.atomicity, isolation: d.isolation, writeConflict: d.writeConflict, span: d.span, defaultsKey: key, label: `knex transaction${iso ? ` (${iso})` : ""}` };
+      ctx.markStoreHandle(stripped.root);
+      return { kind: "scope", mode: "callback", body: stripped.links[0]!.args[0], atomicity: d.atomicity, isolation: d.isolation, writeConflict: d.writeConflict, span: d.span, defaultsKey: key, label: `knex transaction${iso ? ` (${iso})` : ""}` };
     }
     let table: string | undefined;
     if (chain.rootCall && chain.rootCall.args[0]) {

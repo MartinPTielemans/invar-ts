@@ -148,10 +148,35 @@ function hasNonEqualityCondition(e, identity) {
     }
     return false;
 }
+/** Positive-equality field paths in a predicate (ignores negations like `id !== x` / `id: { not: x }`). */
+function positiveEqualityFields(e) {
+    const out = new Set();
+    const walk = (n, negated) => {
+        if (n.kind === "unary" && n.op === "!") {
+            walk(n.arg, !negated);
+            return;
+        }
+        if (n.kind === "binary") {
+            if (n.op === "&&" || n.op === "||") {
+                walk(n.left, negated);
+                walk(n.right, negated);
+                return;
+            }
+            if (!negated && n.op === "===") {
+                const f = n.left.kind === "field" ? n.left : n.right.kind === "field" ? n.right : undefined;
+                const other = f === n.left ? n.right : n.left;
+                if (f && !f.readId && other.kind !== "null" && other.kind !== "absent")
+                    out.add(f.path);
+            }
+        }
+    };
+    walk(e, false);
+    return out;
+}
 /**
  * True when a write is a row-level compare-and-swap (CAS), not a plain key lookup or a
  * set-oriented bulk sweep (`UPDATE ... WHERE teamId = ? AND status = 'running'`):
- * requires BOTH a row-identity/unique selector predicate AND a non-selector condition predicate.
+ * requires BOTH a full row-identity/unique positive equality AND a non-selector condition predicate.
  */
 function isStatementCas(idx, w) {
     const schema = idx.entity(w.entity);
@@ -166,17 +191,25 @@ function isStatementCas(idx, w) {
     const hasCondition = whereGuards.some((g) => fieldRefs(g.predicate).some((r) => !r.readId && !isSelector(r.path)) || hasNonEqualityCondition(g.predicate, identity));
     if (!hasCondition)
         return false;
-    // Distinguish single-row CAS (`WHERE id = ? AND status = 'draft'`) from bulk sweeps
-    // (`WHERE teamId = ? AND status = 'running'` or `WHERE userId = ? AND expires < now()`).
-    const hasRowIdentity = whereGuards.some((g) => fieldRefs(g.predicate).some((r) => {
-        if (r.readId)
-            return false;
-        if (identity.size > 0)
-            return identity.has(r.path) || uniqueFields.has(r.path);
-        // Without schema identity info, require an explicit `id`/`uuid`/`token` (not FK-only `teamId`/`userId`/`organizationId`).
-        return r.path === "id" || r.path === "uuid" || r.path === "token" || (IDENTITY_LIKE_RE.test(r.path) && !/^(user|org|organization|team|workspace|project|tenant|account|schedule|parent|owner|creator|author)(Id|_id)$/i.test(r.path));
-    }));
-    return hasRowIdentity;
+    // Collect positively-equated fields (`field === value`, NOT `field !== value` / `id: { not: x }`).
+    const eqFields = new Set();
+    for (const g of whereGuards)
+        for (const f of positiveEqualityFields(g.predicate))
+            eqFields.add(f);
+    if (eqFields.size === 0)
+        return false;
+    if (schema && (schema.identity.length > 0 || schema.uniqueness.length > 0)) {
+        if (schema.identity.length > 0 && schema.identity.every((f) => eqFields.has(f)))
+            return true;
+        if (schema.uniqueness.some((u) => u.fields.length > 0 && u.fields.every((f) => eqFields.has(f))))
+            return true;
+        return false;
+    }
+    // Without schema identity info, require an explicit `id`/`uuid`/`token` equality (not FK-only `teamId`/`userId`).
+    return [...eqFields].some((p) => p === "id" ||
+        p === "uuid" ||
+        p === "token" ||
+        (IDENTITY_LIKE_RE.test(p) && !/^(user|org|organization|team|workspace|project|tenant|account|schedule|parent|owner|creator|author|installation)(Id|_id)$/i.test(p)));
 }
 /** Cleanup delete right before inserting into the same entity (replace pattern): 0 rows deleted is normal. */
 function isCleanupDeleteBeforeInsert(idx, w, own) {
@@ -202,6 +235,25 @@ function isCleanupDeleteBeforeInsert(idx, w, own) {
 function isEffectStep(s) {
     return s.kind === "write" || s.kind === "external" || s.kind === "invoke" || (s.kind === "return" && s.ok);
 }
+function blockReaches(scope, from, to) {
+    if (from === to)
+        return true;
+    const byId = new Map(scope.blocks.map((b) => [b.id, b]));
+    const seen = new Set([from]);
+    const q = [from];
+    while (q.length) {
+        const cur = q.shift();
+        for (const s of byId.get(cur)?.succs ?? []) {
+            if (s === to)
+                return true;
+            if (!seen.has(s)) {
+                seen.add(s);
+                q.push(s);
+            }
+        }
+    }
+    return false;
+}
 export function checkUncheckedCas(ctx) {
     const idx = ctx.result.index;
     const findings = [];
@@ -226,7 +278,11 @@ export function checkUncheckedCas(ctx) {
             offending = own.find((s) => s.step.kind !== "return")?.step;
         }
         else if (w.ackUse === "branched" && w.ackBranch) {
-            offending = own.find((s) => s.step.kind !== "return" && !dominates(scope, w.ackBranch, s.blockId))?.step;
+            // A step is safe if it is dominated by the success branch (`ackBranch`), OR if it lives
+            // exclusively inside an early-exiting CAS-failure handler (mutually unreachable with `ackBranch`).
+            offending = own.find((s) => s.step.kind !== "return" &&
+                !dominates(scope, w.ackBranch, s.blockId) &&
+                (blockReaches(scope, w.ackBranch, s.blockId) || blockReaches(scope, s.blockId, w.ackBranch)))?.step;
         }
         else {
             offending = own[0]?.step;
@@ -449,7 +505,8 @@ export function checkDuplicateInsertRace(ctx) {
                     continue;
             }
             covered = true;
-            const nullable = omitted.filter((f) => schema?.nullableFields.includes(f));
+            const hasOpaquePayload = (w.opaqueSpreads?.length ?? 0) > 0;
+            const nullable = omitted.filter((f) => schema?.nullableFields.includes(f) && (!hasOpaquePayload || values.get(f)?.kind === "null"));
             if (nullable.length && u.nullsDistinct !== false)
                 nullsWarn = `${u.name ?? u.fields.join(",")}: nullable key ${nullable.join(", ")} omitted — NULLs are distinct, duplicates still possible`;
             break;
@@ -630,7 +687,8 @@ export function checkRetryUnsafeEffect(ctx) {
         });
         if (reservedByWrite || reservedByInvoke)
             continue;
-        const dedupeKey = `${handler}#${x.span.file}:${x.span.line}#${x.label}`;
+        const leaf = x.label.split(" → ").pop() ?? x.label;
+        const dedupeKey = `${handler}#${x.span.file}:${x.span.line}#${leaf}`;
         if (seenNonTx.has(dedupeKey))
             continue;
         seenNonTx.add(dedupeKey);

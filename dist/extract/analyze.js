@@ -1709,7 +1709,7 @@ function isStatementLevel(call) {
     return !!parent && (ts.isExpressionStatement(parent) || ts.isVariableDeclaration(parent));
 }
 function isBenignHandleCall(name) {
-    return /^(log|info|warn|error|debug|trace|console|JSON|stringify|String|Number|Boolean|push|set|get|has|resolve|all|allSettled|race|then|catch|finally|waitUntil|drizzle|drizzleAdapter|prismaAdapter|kyselyAdapter|createClient|createServerClient|createBrowserClient|PrismaClient|Kysely|knex|convexTest|dbOrTx)$/.test(name);
+    return /^(log|info|warn|error|debug|trace|console|JSON|stringify|String|Number|Boolean|push|set|get|has|resolve|all|allSettled|race|then|catch|finally|waitUntil|drizzle|createClient|createServerClient|createBrowserClient|PrismaClient|Kysely|knex|convexTest|dbOrTx)$/i.test(name) || /^(drizzle|prisma|kysely|supabase|typeorm|mikroorm)Adapter$/i.test(name);
 }
 /** True for function-factory calls whose function arg defines a deferred method rather than running inline. */
 function isDeferredFnConstructorCall(call) {
