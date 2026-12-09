@@ -4,6 +4,8 @@
  * ZERO runtime dependency on `@prisma/client` — the schema is parsed as text and client calls are
  * recognized syntactically (`prisma.<model>.<method>(...)`, `$transaction`, `$queryRaw`).
  */
+import fs from "node:fs";
+import path from "node:path";
 import ts from "typescript";
 import { dottedName, isInlineFunction, objectProp, resolveConstInitializer, unwrapExpr } from "../extract/ast.js";
 import { andAll, negate, orAll } from "../extract/values.js";
@@ -68,27 +70,93 @@ function listArg(attr, key) {
 }
 function findSchemaFiles(ctx) {
     const candidates = ["prisma/schema.prisma", "schema.prisma"];
+    const seen = new Set();
     const out = [];
+    const addRel = (rel) => {
+        if (seen.has(rel))
+            return;
+        const text = ctx.readFile(rel);
+        if (text !== undefined) {
+            seen.add(rel);
+            out.push({ label: rel, text });
+        }
+    };
     for (const c of candidates)
-        if (ctx.readFile(c) !== undefined)
-            out.push(c);
+        addRel(c);
     for (const f of ctx.listFiles("prisma"))
-        if (f.endsWith(".prisma") && !out.includes(f))
-            out.push(f);
+        if (f.endsWith(".prisma"))
+            addRel(f);
     try {
         const pkg = JSON.parse(ctx.readFile("package.json") ?? "{}");
         if (pkg.prisma?.schema) {
             const p = pkg.prisma.schema.replace(/^\.\//, "");
-            if (p.endsWith(".prisma") && ctx.readFile(p) !== undefined && !out.includes(p))
-                out.push(p);
+            if (p.endsWith(".prisma"))
+                addRel(p);
             else
                 for (const f of ctx.listFiles(p))
-                    if (f.endsWith(".prisma") && !out.includes(f))
-                        out.push(f);
+                    if (f.endsWith(".prisma"))
+                        addRel(f);
         }
     }
     catch {
         /* ignore */
+    }
+    // Monorepo fallback: when scanning a sub-package (e.g. `packages/lib` or `apps/web`),
+    // look for sibling/parent workspace `schema.prisma` (e.g. `packages/prisma/schema.prisma`).
+    if (out.length === 0 && fs.existsSync(ctx.rootDir)) {
+        const addAbs = (abs) => {
+            const norm = path.resolve(abs);
+            if (seen.has(norm))
+                return;
+            try {
+                if (fs.statSync(norm).isFile()) {
+                    seen.add(norm);
+                    out.push({ label: path.relative(ctx.rootDir, norm).replace(/\\/g, "/"), text: fs.readFileSync(norm, "utf8") });
+                }
+            }
+            catch {
+                /* ignore */
+            }
+        };
+        const parent = path.dirname(ctx.rootDir);
+        const grand = path.dirname(parent);
+        for (const rel of [
+            "../prisma/schema.prisma",
+            "../db/prisma/schema.prisma",
+            "../database/prisma/schema.prisma",
+            "../../prisma/schema.prisma",
+            "../../packages/prisma/schema.prisma",
+            "../../packages/db/prisma/schema.prisma",
+            "../../packages/database/prisma/schema.prisma",
+        ]) {
+            addAbs(path.resolve(ctx.rootDir, rel));
+        }
+        if (out.length === 0 && /^(packages|apps|libs|services)$/.test(path.basename(parent))) {
+            try {
+                for (const e of fs.readdirSync(parent, { withFileTypes: true })) {
+                    if (!e.isDirectory() || !/prisma|db|database/i.test(e.name))
+                        continue;
+                    addAbs(path.join(parent, e.name, "schema.prisma"));
+                    addAbs(path.join(parent, e.name, "prisma", "schema.prisma"));
+                }
+            }
+            catch {
+                /* ignore */
+            }
+        }
+        if (out.length === 0 && fs.existsSync(path.join(grand, "packages"))) {
+            try {
+                for (const e of fs.readdirSync(path.join(grand, "packages"), { withFileTypes: true })) {
+                    if (!e.isDirectory() || !/prisma|db|database/i.test(e.name))
+                        continue;
+                    addAbs(path.join(grand, "packages", e.name, "schema.prisma"));
+                    addAbs(path.join(grand, "packages", e.name, "prisma", "schema.prisma"));
+                }
+            }
+            catch {
+                /* ignore */
+            }
+        }
     }
     return out;
 }
@@ -100,7 +168,7 @@ export function loadPrismaSchema(ctx) {
     const files = findSchemaFiles(ctx);
     if (files.length === 0)
         return undefined;
-    const text = files.map((f) => ctx.readFile(f) ?? "").join("\n");
+    const text = files.map((f) => f.text).join("\n");
     const schema = parsePrismaSchema(text);
     schemaCache.set(ctx.program, schema);
     return schema;
@@ -338,7 +406,11 @@ function isolationOf(cfg, ctx) {
 }
 export const prismaAdapter = {
     name: "prisma",
-    detect: (ctx) => [...ctx.importSpecifiers].some((s) => s === "@prisma/client" || s.startsWith("@prisma/client/") || s.endsWith("/generated/prisma") || s.includes("/prisma/client")) || loadPrismaSchema(ctx) !== undefined,
+    detect: (ctx) => [...ctx.importSpecifiers].some((s) => s === "@prisma/client" ||
+        s.startsWith("@prisma/client/") ||
+        s.endsWith("/generated/prisma") ||
+        s.includes("/prisma/client") ||
+        /^@[^/]+\/prisma(\/|$)/.test(s)) || loadPrismaSchema(ctx) !== undefined,
     dialect: (ctx) => {
         const schema = loadPrismaSchema(ctx);
         return schema ? prismaDialect(schema.provider) : undefined;

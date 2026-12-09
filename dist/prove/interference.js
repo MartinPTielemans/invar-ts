@@ -24,6 +24,13 @@ function isAbsenceGuard(g, gi) {
     });
     return flag || (gi?.role === "existence" && g.predicate.kind === "unary" && g.predicate.op === "!");
 }
+/** Pure positive existence check (`row.$exists` only): only a `delete` can falsify it. */
+function isPurePresenceGuard(g, gi, idx, entity) {
+    if (isAbsenceGuard(g, gi))
+        return false;
+    const fields = [...new Set(fieldRefs(g.predicate, idx, entity).filter((r) => r.entity === entity).map((r) => r.path))];
+    return fields.length === 1 && fields[0] === "$exists";
+}
 /** Handler-level forbidders (b): non-read External or immediate Invoke in W's handler. */
 function handlerForbids(idx, w) {
     const chain = scopeChain(idx, w.scopeId);
@@ -43,10 +50,22 @@ function handlerForbids(idx, w) {
         return `handler has immediate Invoke ${inv.callee}`;
     return undefined;
 }
-function entityForbids(idx, entity) {
-    const opaque = (idx.writersByEntity.get(entity) ?? []).find(isUnboundedOpaqueWriter);
-    if (opaque)
-        return `unbounded OPAQUE writer ${opaque.handler} (${opaque.id}) on ${entity}`;
+function entityForbids(idx, entity, mode) {
+    if (mode !== "presenceOnly") {
+        const opaque = (idx.writersByEntity.get(entity) ?? []).find((w) => {
+            if (!isUnboundedOpaqueWriter(w))
+                return false;
+            // An `insert` (or `upsert` with `doNothing`) creates new rows and never mutates existing rows.
+            if (mode === "positive" && (w.op === "insert" || (w.op === "upsert" && w.onConflict?.mode !== "update")))
+                return false;
+            // An absence guard (`!row.$exists`) is only affected by `insert`/`upsert`, not `patch`/`replace`.
+            if (mode === "absence" && (w.op === "patch" || w.op === "replace" || w.op === "delete"))
+                return false;
+            return true;
+        });
+        if (opaque)
+            return `unbounded OPAQUE writer ${opaque.handler} (${opaque.id}) on ${entity}`;
+    }
     const esc = idx.facts.handleEscapes.find((h) => h.entities === "all" || h.entities.includes(entity));
     if (esc)
         return `HandleEscape at ${esc.file}:${esc.line} may write ${entity}`;
@@ -110,6 +129,8 @@ export class InterferenceChecker {
                 return OK;
             return (await this.preUnsat(g.predicate, g2, entity)) ? OK : { ok: false, why: "delete falsifies the row's presence" };
         }
+        if (isPurePresenceGuard(g, gi, this.idx, entity))
+            return OK; // insert/patch/replace/upsert never delete an existing row
         if (w2.op === "insert") {
             if (!absence)
                 return OK;
@@ -255,13 +276,20 @@ export async function computeStableGuards(result, session, rules) {
                             addRhs(ref.readId, ref.path);
             }
             // (a) opaque writers / handle escapes.
+            const rhsEntities = new Set(rhs.map((x) => x.entity));
             const entities = new Set([
                 ...gi.nonAtomicReads.map((id) => idx.reads.get(id)?.entity).filter((x) => x !== undefined),
-                ...rhs.map((x) => x.entity),
+                ...rhsEntities,
             ]);
+            const absence = isAbsenceGuard(g, gi);
             let forbidden;
             for (const e of entities) {
-                forbidden = entityForbids(idx, e);
+                const mode = !rhsEntities.has(e) && isPurePresenceGuard(g, gi, idx, e)
+                    ? "presenceOnly"
+                    : !rhsEntities.has(e) && absence
+                        ? "absence"
+                        : "positive";
+                forbidden = entityForbids(idx, e, mode);
                 if (forbidden)
                     break;
             }

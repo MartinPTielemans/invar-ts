@@ -917,6 +917,25 @@ class FunctionAnalyzer {
             if (w && w.ackUse !== "branched")
                 w.ackUse = "returned";
         }
+        // Also mark `ackUse: "returned"` when the return expression derives from a write ack
+        // (e.g. `return claimed.length > 0`, `return Number(res.numDeletedRows) > 0`, `return updated > 0`, `return Boolean(row)`).
+        const markReturnedAck = (n) => {
+            if (isFunctionLike(n))
+                return;
+            if (ts.isIdentifier(n)) {
+                const decl = this.norm.declOf(n);
+                const w = decl ? this.ackVars.get(decl) : undefined;
+                if (w && w.ackUse !== "branched")
+                    w.ackUse = "returned";
+            }
+            else if (ts.isCallExpression(n)) {
+                const w = this.writeByCall.get(n);
+                if (w && w.ackUse !== "branched")
+                    w.ackUse = "returned";
+            }
+            ts.forEachChild(n, markReturnedAck);
+        };
+        markReturnedAck(e);
         if (ts.isObjectLiteralExpression(e)) {
             for (const p of e.properties) {
                 const key = ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p) ? p.name.getText() : undefined;
@@ -1384,7 +1403,7 @@ class FunctionAnalyzer {
                     this.authCalls.push(dottedName(call.expression) ?? name);
                 return;
             }
-            if (passesHandle && !isBenignHandleCall(name)) {
+            if (passesHandle && !isBenignHandleCall(name) && !isReadOnlySqlExecute(call)) {
                 this.state.handleEscapes.push({
                     file: this.file,
                     line: lineCol(call).line,
@@ -1649,7 +1668,18 @@ function isStatementLevel(call) {
     return !!parent && (ts.isExpressionStatement(parent) || ts.isVariableDeclaration(parent));
 }
 function isBenignHandleCall(name) {
-    return /^(log|info|warn|error|debug|trace|console|JSON|stringify|String|Number|Boolean|push|set|get|has|resolve|all|allSettled|race|then|catch|finally|waitUntil|drizzle|createClient|createServerClient|createBrowserClient|PrismaClient|Kysely|knex|convexTest)$/.test(name);
+    return /^(log|info|warn|error|debug|trace|console|JSON|stringify|String|Number|Boolean|push|set|get|has|resolve|all|allSettled|race|then|catch|finally|waitUntil|drizzle|createClient|createServerClient|createBrowserClient|PrismaClient|Kysely|knex|convexTest|dbOrTx)$/.test(name);
+}
+/** True for read-only Kysely `sql\`SELECT ...\`.execute(db)` calls that cannot mutate any table. */
+function isReadOnlySqlExecute(call) {
+    const callee = unwrapExpr(call.expression);
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "execute")
+        return false;
+    const recv = unwrapExpr(callee.expression);
+    if (!ts.isTaggedTemplateExpression(recv))
+        return false;
+    const text = ts.isNoSubstitutionTemplateLiteral(recv.template) ? recv.template.text : recv.template.head.text;
+    return /^\s*(SELECT|WITH\b[\s\S]*?\bSELECT|EXPLAIN|SHOW)\b/i.test(text) && !/\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE)\b/i.test(text);
 }
 /** Polarity of an ack check: `"fail"` = branch taken when nothing matched. */
 function ackPolarity(cond, isAckRef) {

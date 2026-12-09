@@ -8,7 +8,7 @@
  */
 import { classifyRead } from "../../analysis/classifier.js";
 import { anchorInParent, commonAncestor, dominates, scopeChain, stepDominates, stepReaches, stepsAfter, } from "../../analysis/cfg.js";
-import { compareSpan, createFieldWrites, entrypointForWrite, fieldRefs, locKey, updateFieldWrites, writesPath, } from "../../analysis/context.js";
+import { compareSpan, createFieldWrites, entrypointForWrite, fieldRefs, locKey, updateFieldWrites, walkExpr, writesPath, } from "../../analysis/context.js";
 import { evalK, fromSet, isNegatedOnly, matchField, setToString } from "../../prove/finite.js";
 const site = (w) => ({ handler: w.handler, span: w.span, writeId: w.id, entity: w.entity });
 const VERB = { insert: "inserts", patch: "patches", replace: "replaces", upsert: "upserts", delete: "deletes" };
@@ -128,11 +128,76 @@ export function checkWriterWidth(ctx) {
 // ---------------------------------------------------------------------------
 // 3. unchecked-cas
 // ---------------------------------------------------------------------------
+const SELECTOR_FIELD_RE = /^(id|uuid|uid|email|identifier|slug|key|name|.*Id|.*_id|.*Uuid|.*_uuid|.*Key|.*_key)$/;
+const IDENTITY_LIKE_RE = /^(id|uuid|uid|token|code|slug|.*Id|.*_id)$/;
+function hasNonEqualityCondition(e, identity) {
+    if (e.kind === "unary" && e.op === "!")
+        return true;
+    if (e.kind === "binary") {
+        if (e.op === "&&" || e.op === "||")
+            return hasNonEqualityCondition(e.left, identity) || hasNonEqualityCondition(e.right, identity);
+        if (e.op === "!==" || e.op === "<" || e.op === "<=" || e.op === ">" || e.op === ">=")
+            return true;
+        // `col IS NULL` / `col === null` on a non-identity column is a claim/unclaimed CAS guard.
+        if (e.op === "===") {
+            const f = e.left.kind === "field" ? e.left : e.right.kind === "field" ? e.right : undefined;
+            const other = f === e.left ? e.right : e.left;
+            if (f && !f.readId && !identity.has(f.path) && (other.kind === "null" || other.kind === "absent"))
+                return true;
+        }
+    }
+    return false;
+}
+/**
+ * True when a write is a row-level compare-and-swap (CAS), not a plain key lookup or a
+ * set-oriented bulk sweep (`UPDATE ... WHERE teamId = ? AND status = 'running'`):
+ * requires BOTH a row-identity/unique selector predicate AND a non-selector condition predicate.
+ */
 function isStatementCas(idx, w) {
-    const identity = new Set(idx.entity(w.entity)?.identity ?? []);
-    return w.guards.some((g) => g.form === "where" &&
-        g.sources.every((s) => s.kind === "statement" || (s.kind === "param" && s.originReadId === undefined)) &&
-        fieldRefs(g.predicate).some((r) => !r.readId && !identity.has(r.path)));
+    const schema = idx.entity(w.entity);
+    const identity = new Set(schema?.identity ?? []);
+    const uniqueFields = new Set(schema?.uniqueness.flatMap((u) => u.fields) ?? []);
+    const fkFields = new Set(schema?.references.map((r) => r.field) ?? []);
+    const selectorKeys = new Set([...identity, ...fkFields, ...uniqueFields]);
+    const isSelector = (p) => selectorKeys.has(p) || SELECTOR_FIELD_RE.test(p);
+    const whereGuards = w.guards.filter((g) => g.form === "where" && g.sources.every((s) => s.kind === "statement" || (s.kind === "param" && s.originReadId === undefined)));
+    if (whereGuards.length === 0)
+        return false;
+    const hasCondition = whereGuards.some((g) => fieldRefs(g.predicate).some((r) => !r.readId && !isSelector(r.path)) || hasNonEqualityCondition(g.predicate, identity));
+    if (!hasCondition)
+        return false;
+    // Distinguish single-row CAS (`WHERE id = ? AND status = 'draft'`) from bulk sweeps
+    // (`WHERE teamId = ? AND status = 'running'` or `WHERE userId = ? AND expires < now()`).
+    const hasRowIdentity = whereGuards.some((g) => fieldRefs(g.predicate).some((r) => {
+        if (r.readId)
+            return false;
+        if (identity.size > 0)
+            return identity.has(r.path) || uniqueFields.has(r.path);
+        // Without schema identity info, require an explicit `id`/`uuid`/`token` (not FK-only `teamId`/`userId`/`organizationId`).
+        return r.path === "id" || r.path === "uuid" || r.path === "token" || (IDENTITY_LIKE_RE.test(r.path) && !/^(user|org|organization|team|workspace|project|tenant|account|schedule|parent|owner|creator|author)(Id|_id)$/i.test(r.path));
+    }));
+    return hasRowIdentity;
+}
+/** Cleanup delete right before inserting into the same entity (replace pattern): 0 rows deleted is normal. */
+function isCleanupDeleteBeforeInsert(idx, w, own) {
+    if (w.op !== "delete")
+        return false;
+    for (const { step } of own) {
+        if (step.kind === "write") {
+            const nextW = idx.writes.get(step.id);
+            return !!nextW && nextW.entity === w.entity && (nextW.op === "insert" || nextW.op === "upsert");
+        }
+        if (step.kind === "invoke") {
+            const inv = idx.invokes.get(step.id);
+            if (inv?.resolvedCallee) {
+                const calleeWrites = (idx.writersByEntity.get(w.entity) ?? []).filter((cw) => cw.handler === inv.resolvedCallee);
+                if (calleeWrites.some((cw) => cw.op === "insert" || cw.op === "upsert"))
+                    return true;
+            }
+            return false;
+        }
+    }
+    return false;
 }
 function isEffectStep(s) {
     return s.kind === "write" || s.kind === "external" || s.kind === "invoke" || (s.kind === "return" && s.ok);
@@ -146,16 +211,21 @@ export function checkUncheckedCas(ctx) {
             continue;
         if (w.onNoMatch === "throws")
             continue;
-        sites++;
-        if (w.ackUse === "returned")
-            continue;
         const loc = idx.locs.get(locKey("write", w.id));
         const scope = idx.scopes.get(w.scopeId);
         if (!loc || !scope)
             continue;
         const own = stepsAfter(scope, { blockId: loc.blockId, index: loc.index }).filter((s) => isEffectStep(s.step));
+        if (isCleanupDeleteBeforeInsert(idx, w, own))
+            continue;
+        sites++;
         let offending;
-        if (w.ackUse === "branched" && w.ackBranch) {
+        if (w.ackUse === "returned") {
+            // Returning the CAS outcome (`return claimed.length > 0`) delegates the check to the caller,
+            // but any intervening side effect BEFORE the return is still unchecked.
+            offending = own.find((s) => s.step.kind !== "return")?.step;
+        }
+        else if (w.ackUse === "branched" && w.ackBranch) {
             offending = own.find((s) => s.step.kind !== "return" && !dominates(scope, w.ackBranch, s.blockId))?.step;
         }
         else {
@@ -202,6 +272,35 @@ function counterSource(fw) {
         return { readId: v.right.readId, path: fw.path };
     return undefined;
 }
+function isArithmeticExpr(e) {
+    return e.kind === "binary" && (e.op === "+" || e.op === "-" || e.op === "*" || e.op === "/");
+}
+/** True when `r` clearly queries a different/sibling row than `w` targets (e.g. `ne(id, targetId)` or sibling lookup without `w`'s PK). */
+function isDifferentRowRead(idx, r, w, fw) {
+    const identity = new Set(idx.entity(w.entity)?.identity ?? []);
+    // Explicit exclusion `id !== targetId` in read predicates.
+    const hasIdExclusion = r.predicates.some((p) => {
+        let excl = false;
+        walkExpr(p, (n) => {
+            if (n.kind === "binary" && n.op === "!==") {
+                const f = n.left.kind === "field" ? n.left : n.right.kind === "field" ? n.right : undefined;
+                if (f && (identity.has(f.path) || /^(id|.*Id|.*_id)$/.test(f.path)))
+                    excl = true;
+            }
+        });
+        return excl;
+    });
+    if (hasIdExclusion)
+        return true;
+    // Write targets a specific identity key, read filters by non-identity fields only, and RHS is not an arithmetic update.
+    if (!isArithmeticExpr(fw.value) && r.predicates.length > 0 && identity.size > 0) {
+        const wIds = new Set(w.guards.filter((g) => g.form === "where").flatMap((g) => fieldRefs(g.predicate).filter((f) => !f.readId && identity.has(f.path)).map((f) => f.path)));
+        const rFields = new Set([...r.predicates, ...r.identityPredicates].flatMap((p) => fieldRefs(p).map((f) => f.path)));
+        if (wIds.size > 0 && [...wIds].every((id) => !rFields.has(id)))
+            return true;
+    }
+    return false;
+}
 export function checkLostUpdateCounter(ctx) {
     const idx = ctx.result.index;
     const findings = [];
@@ -215,10 +314,12 @@ export function checkLostUpdateCounter(ctx) {
             const src = counterSource(fw);
             if (!src)
                 continue;
-            sites++;
             const r = idx.reads.get(src.readId);
             if (!r || r.entity !== w.entity)
                 continue;
+            if (isDifferentRowRead(idx, r, w, fw))
+                continue;
+            sites++;
             // An in-statement CAS on the counter field closes the race.
             const cas = w.guards.some((g) => g.form === "where" && fieldRefs(g.predicate).some((x) => !x.readId && x.path === fw.path));
             if (cas)
@@ -246,26 +347,44 @@ export function checkLostUpdateCounter(ctx) {
 // ---------------------------------------------------------------------------
 // 5. duplicate-insert-race
 // ---------------------------------------------------------------------------
+function isAbsencePredicate(e) {
+    if (e.kind === "unary" && e.op === "!") {
+        const a = e.arg;
+        if (a.kind === "field" && a.path === "$exists")
+            return true;
+        if (a.kind === "binary" && (a.op === ">" || a.op === ">=" || a.op === "!=="))
+            return true;
+        return true;
+    }
+    if (e.kind === "binary") {
+        if (e.op === "&&" || e.op === "||")
+            return isAbsencePredicate(e.left) || isAbsencePredicate(e.right);
+        if (e.op === "===" && (e.left.kind === "null" || e.right.kind === "null" || e.left.kind === "absent" || e.right.kind === "absent"))
+            return true;
+        if (e.op === "===" && ((e.left.kind === "literal" && (e.left.value === false || e.left.value === 0)) || (e.right.kind === "literal" && (e.right.value === false || e.right.value === 0))))
+            return true;
+        if (e.op === "<=" && e.right.kind === "literal" && e.right.value === 0)
+            return true;
+        if (e.op === "<" && e.right.kind === "literal" && e.right.value === 1)
+            return true;
+    }
+    return false;
+}
 function existenceReads(idx, wa) {
     const w = wa.write;
     const out = new Map();
     for (const gi of wa.guards) {
         if (gi.role !== "existence")
             continue;
-        for (const s of w.guards[gi.guardIndex].sources) {
+        const g = w.guards[gi.guardIndex];
+        if (!isAbsencePredicate(g.predicate))
+            continue;
+        for (const s of g.sources) {
             const id = s.kind === "read" ? s.readId : s.kind === "param" ? s.originReadId : undefined;
             const r = id ? idx.reads.get(id) : undefined;
             if (r && r.entity === w.entity)
                 out.set(r.id, r);
         }
-    }
-    const wLoc = idx.locs.get(locKey("write", w.id));
-    for (const r of idx.readsByEntity.get(w.entity) ?? []) {
-        if (!r.existenceCheck || out.has(r.id))
-            continue;
-        const rLoc = idx.locs.get(locKey("read", r.id));
-        if (rLoc && wLoc && stepDominates(idx, rLoc, wLoc))
-            out.set(r.id, r);
     }
     return [...out.values()];
 }
@@ -296,6 +415,9 @@ export function checkDuplicateInsertRace(ctx) {
     for (const wa of result.writes.values()) {
         const w = wa.write;
         if (w.op !== "insert" && w.op !== "upsert")
+            continue;
+        // `ON CONFLICT DO NOTHING` / `skipDuplicates` suppresses duplicate inserts atomically in the DB.
+        if (w.op === "upsert" && w.onConflict?.mode === "nothing")
             continue;
         const checks = existenceReads(idx, wa);
         if (checks.length === 0)

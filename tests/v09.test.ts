@@ -21,6 +21,7 @@ import {
   diffAgainstBaseline,
   diffFails,
   entity,
+  extractFacts,
   frozen,
   inferRules,
   lifecycle,
@@ -33,6 +34,7 @@ import {
   type FactsIR,
 } from "../dist/index.js";
 import { shutdownSolver } from "../dist/solver.js";
+import { isAnalyzedFile } from "../dist/extract/program.js";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -367,6 +369,192 @@ describe("v0.9.0 Soundness — Owicki-Gries, Multi-Source Guards, Z3 opaqueVars"
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  test("Precision regressions: returned-ack CAS, bulk sweeps, cleanup deletes, absence polarity, Owicki-Gries presence/insert, and Kysely/Supabase schemas", async () => {
+    // 1. Default file exclusions skip migrations and integration tests.
+    assert.equal(isAnalyzedFile("src/db/migrations/20260101_init.ts", {}), false);
+    assert.equal(isAnalyzedFile("src/services/user.integration-test.ts", {}), false);
+    assert.equal(isAnalyzedFile("src/services/user.ts", {}), true);
+
+    // 2. Drizzle precision: returned-ack CAS, bulk sweep, cleanup delete, positive-existence duplicate, cross-row copy vs true positives.
+    const drizzleFacts = extractFacts({
+      rootDir: "/virtual-precision",
+      files: {
+        "src/schema.ts": `
+          import { pgTable, text, integer } from "drizzle-orm/pg-core";
+          export const jobs = pgTable("jobs", {
+            id: text("id").primaryKey(),
+            scheduleId: text("schedule_id").notNull(),
+            status: text("status").notNull(),
+            vpcId: text("vpc_id"),
+            count: integer("count").notNull(),
+          });
+          export const tokens = pgTable("tokens", {
+            id: text("id").primaryKey(),
+            userId: text("user_id").notNull(),
+            kind: text("kind").notNull(),
+          });
+          export const settings = pgTable("settings", {
+            id: text("id").primaryKey(),
+            name: text("name").notNull(),
+          });
+        `,
+        "src/ops.ts": `
+          import { and, eq, isNull, ne } from "drizzle-orm";
+          import type { NodePgDatabase } from "drizzle-orm/node-postgres";
+          import { jobs, tokens, settings } from "./schema.js";
+
+          // FP fixed: returning boolean ack delegates check to caller
+          export async function claimJob(db: NodePgDatabase, id: string) {
+            const rows = await db.update(jobs).set({ status: "running" }).where(and(eq(jobs.id, id), eq(jobs.status, "queued"))).returning();
+            return rows.length > 0;
+          }
+
+          // TP retained: intervening write before returning ack
+          export async function claimJobWithSideEffect(db: NodePgDatabase, id: string) {
+            const rows = await db.update(jobs).set({ status: "running" }).where(and(eq(jobs.id, id), eq(jobs.status, "queued"))).returning();
+            await db.insert(tokens).values({ id: "t1", userId: id, kind: "audit" });
+            return rows.length > 0;
+          }
+
+          // FP fixed: bulk sweep (no row PK)
+          export async function supersedeSchedule(db: NodePgDatabase, scheduleId: string) {
+            await db.update(jobs).set({ status: "cancelled" }).where(and(eq(jobs.scheduleId, scheduleId), eq(jobs.status, "running")));
+            return true;
+          }
+
+          // FP fixed: cleanup delete immediately followed by insert into same entity
+          export async function rotateToken(db: NodePgDatabase, userId: string) {
+            await db.delete(tokens).where(and(eq(tokens.userId, userId), eq(tokens.kind, "reset")));
+            await db.insert(tokens).values({ id: "t2", userId, kind: "reset" });
+          }
+
+          // FP fixed: positive existence check before copying row (NOT duplicate-insert-race)
+          export async function cloneSetting(db: NodePgDatabase, id: string) {
+            const [orig] = await db.select().from(settings).where(eq(settings.id, id));
+            if (!orig) throw new Error("missing");
+            await db.insert(settings).values({ id: id + "-copy", name: orig.name });
+          }
+
+          // TP retained: true singleton absence check without unique constraint
+          export async function getOrCreateSingleton(db: NodePgDatabase) {
+            const [existing] = await db.select().from(settings);
+            if (!existing) {
+              await db.insert(settings).values({ id: "default", name: "init" });
+            }
+          }
+
+          // FP fixed: cross-row sibling copy (not same-row lost-update counter)
+          export async function copySiblingVpc(db: NodePgDatabase, id: string, scheduleId: string) {
+            const [sibling] = await db.select().from(jobs).where(and(eq(jobs.scheduleId, scheduleId), ne(jobs.id, id)));
+            const vpcId = sibling?.vpcId ?? "vpc-new";
+            await db.update(jobs).set({ vpcId }).where(eq(jobs.id, id));
+          }
+
+          // TP retained: same-row read-modify-write counter
+          export async function bumpCount(db: NodePgDatabase, id: string) {
+            const [row] = await db.select().from(jobs).where(eq(jobs.id, id));
+            if (!row) return;
+            await db.update(jobs).set({ count: row.count + 1 }).where(eq(jobs.id, id));
+          }
+        `,
+      },
+    });
+    const drizzleRep = await analyzeFacts(drizzleFacts, undefined, { solver: "none" });
+    const casHandlers = drizzleRep.diagnostics.filter((d) => d.ruleId === "unchecked-cas").map((d) => d.handler);
+    assert.ok(!casHandlers.some((h) => h?.includes("claimJob#") || h?.endsWith("#claimJob")), "claimJob returned ack should not fire");
+    assert.ok(casHandlers.some((h) => h?.includes("claimJobWithSideEffect")), "intervening write before return must still fire");
+    assert.ok(!casHandlers.some((h) => h?.includes("supersedeSchedule")), "bulk sweep without PK should not fire");
+    assert.ok(!casHandlers.some((h) => h?.includes("rotateToken")), "cleanup delete-before-insert should not fire");
+
+    const dupHandlers = drizzleRep.diagnostics.filter((d) => d.ruleId === "duplicate-insert-race").map((d) => d.handler);
+    assert.ok(!dupHandlers.some((h) => h?.includes("cloneSetting")), "positive existence check before clone should not fire");
+    assert.ok(dupHandlers.some((h) => h?.includes("getOrCreateSingleton")), "true singleton absence race must still fire");
+
+    const counterHandlers = drizzleRep.diagnostics.filter((d) => d.ruleId === "lost-update-counter").map((d) => d.handler);
+    assert.ok(!counterHandlers.some((h) => h?.includes("copySiblingVpc")), "cross-row sibling copy should not fire");
+    assert.ok(counterHandlers.some((h) => h?.includes("bumpCount")), "same-row counter RMW must still fire");
+
+    // 3. Owicki-Gries: opaque patch never falsifies pure $exists; opaque insert never falsifies positive field guard.
+    const ogFacts: FactsIR = {
+      irVersion: IR_VERSION,
+      rootDir: "/v",
+      filesScanned: 1,
+      assumptions: { adapters: ["prisma"], entrypoints: [], dialect: "postgres", defaults: [], notes: [] },
+      entities: {
+        users: { name: "users", identity: ["id"], references: [], uniqueness: [], enumFields: { role: ["member", "admin"] }, nullableFields: [] },
+        logs: { name: "logs", identity: ["id"], references: [], uniqueness: [], enumFields: {}, nullableFields: [] },
+      },
+      scopes: [
+        { id: "s1", handler: "logIfUser", file: "a.ts", atomicity: "none", isolation: "none", writeConflict: "none", span: "statement", authModel: "app", entryBlock: "b0", blocks: [{ id: "b0", steps: [{ kind: "read", id: "r1" }, { kind: "write", id: "wLog" }], succs: [] }], sourceSpan: { file: "a.ts", line: 1, col: 1 } },
+        { id: "s2", handler: "updateUserOpaque", file: "a.ts", atomicity: "none", isolation: "none", writeConflict: "none", span: "statement", authModel: "app", entryBlock: "b0", blocks: [{ id: "b0", steps: [{ kind: "write", id: "wPatch" }], succs: [] }], sourceSpan: { file: "a.ts", line: 10, col: 1 } },
+        { id: "s3", handler: "createUserOpaque", file: "a.ts", atomicity: "none", isolation: "none", writeConflict: "none", span: "statement", authModel: "app", entryBlock: "b0", blocks: [{ id: "b0", steps: [{ kind: "write", id: "wIns" }], succs: [] }], sourceSpan: { file: "a.ts", line: 20, col: 1 } },
+      ],
+      reads: [{ id: "r1", entity: "users", scopeId: "s1", blockId: "b0", fieldsRead: ["id"], predicates: [], identityPredicates: [], span: { file: "a.ts", line: 2, col: 1 } }],
+      writes: [
+        {
+          id: "wLog", op: "insert", entity: "logs", scopeId: "s1", blockId: "b0", handler: "logIfUser",
+          fields: [{ path: "msg", value: { kind: "literal", value: "ok" } }],
+          guards: [{ predicate: { kind: "field", path: "$exists", readId: "r1", entity: "users" }, form: "if_throw", sources: [{ kind: "read", readId: "r1" }], span: { file: "a.ts", line: 3, col: 1 } }],
+          identityPredicates: [], onNoMatch: "void", ackUse: "ignored", span: { file: "a.ts", line: 4, col: 1 },
+        },
+        {
+          id: "wPatch", op: "patch", entity: "users", scopeId: "s2", blockId: "b0", handler: "updateUserOpaque",
+          fields: [], opaqueSpreads: [{ kind: "opaque", reason: "dynamic patch", possibleKeys: "unbounded" }],
+          guards: [], identityPredicates: [], onNoMatch: "throws", ackUse: "ignored", span: { file: "a.ts", line: 11, col: 1 },
+        },
+        {
+          id: "wIns", op: "insert", entity: "users", scopeId: "s3", blockId: "b0", handler: "createUserOpaque",
+          fields: [], opaqueSpreads: [{ kind: "opaque", reason: "dynamic create", possibleKeys: "unbounded" }],
+          guards: [], identityPredicates: [], onNoMatch: "throws", ackUse: "ignored", span: { file: "a.ts", line: 21, col: 1 },
+        },
+      ],
+      invokes: [], externals: [], entrypoints: [], handleEscapes: [],
+    };
+    const ogRep = await analyzeFacts(ogFacts, undefined, { solver: "none" });
+    assert.equal(ogRep.diagnostics.filter((d) => d.ruleId === "stale-guard-write").length, 0, "opaque patch/insert must not falsify pure $exists");
+
+    // 4. Kysely & Supabase generated TypeScript schema extraction.
+    const kyselyFacts = extractFacts({
+      rootDir: "/virtual-kysely-schema",
+      files: {
+        "src/db.ts": `
+          import { Kysely } from "kysely";
+          export interface Users { id: string; status: "active" | "disabled"; deletedAt: Date | null; }
+          export interface DbInterface { users: Users; }
+          export type KyselyDB = Kysely<DbInterface>;
+        `,
+      },
+    });
+    assert.ok(kyselyFacts.entities["users"]);
+    assert.deepEqual(kyselyFacts.entities["users"].enumFields["status"], ["active", "disabled"]);
+    assert.ok(kyselyFacts.entities["users"].nullableFields.includes("deletedAt"));
+
+    const supaFacts = extractFacts({
+      rootDir: "/virtual-supa-schema",
+      files: {
+        "src/types.ts": `
+          import type { createClient } from "@supabase/supabase-js";
+          export type Database = {
+            public: {
+              Tables: {
+                teams: {
+                  Row: { id: string; plan: Database["public"]["Enums"]["plan_tier"]; canceled_at: string | null; };
+                };
+              };
+              Enums: {
+                plan_tier: "trial" | "starter" | "pro";
+              };
+            };
+          };
+          export type Client = ReturnType<typeof createClient<Database>>;
+        `,
+      },
+    });
+    assert.ok(supaFacts.entities["teams"]);
+    assert.deepEqual(supaFacts.entities["teams"].enumFields["plan"], ["trial", "starter", "pro"]);
+    assert.ok(supaFacts.entities["teams"].nullableFields.includes("canceled_at"));
   });
 });
 

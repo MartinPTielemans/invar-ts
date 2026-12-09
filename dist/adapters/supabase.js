@@ -95,10 +95,135 @@ function supabaseFilters(chain, from, entity, ctx) {
     }
     return out;
 }
+function typeLiteralProp(node, key) {
+    if (!node || !ts.isTypeLiteralNode(node))
+        return undefined;
+    for (const m of node.members) {
+        if (ts.isPropertySignature(m) && m.name.getText().replace(/^["']|["']$/g, "") === key)
+            return m.type;
+    }
+    return undefined;
+}
+function supabaseStringUnion(node) {
+    if (!node)
+        return undefined;
+    if (ts.isLiteralTypeNode(node) && ts.isStringLiteral(node.literal))
+        return [node.literal.text];
+    if (ts.isUnionTypeNode(node)) {
+        const vals = [];
+        for (const m of node.types) {
+            if (ts.isLiteralTypeNode(m) && ts.isStringLiteral(m.literal))
+                vals.push(m.literal.text);
+            else if (m.kind === ts.SyntaxKind.NullKeyword || m.kind === ts.SyntaxKind.UndefinedKeyword)
+                continue;
+            else
+                return undefined;
+        }
+        return vals.length >= 2 ? vals : undefined;
+    }
+    return undefined;
+}
+function supabaseIsNullable(node) {
+    if (!node)
+        return false;
+    if (ts.isUnionTypeNode(node))
+        return node.types.some((m) => m.kind === ts.SyntaxKind.NullKeyword || (ts.isLiteralTypeNode(m) && m.literal.kind === ts.SyntaxKind.NullKeyword));
+    return false;
+}
+function supabaseEnumRefName(node) {
+    if (!node)
+        return undefined;
+    if (ts.isUnionTypeNode(node)) {
+        for (const m of node.types) {
+            const r = supabaseEnumRefName(m);
+            if (r)
+                return r;
+        }
+        return undefined;
+    }
+    if (ts.isIndexedAccessTypeNode(node) && ts.isLiteralTypeNode(node.indexType) && ts.isStringLiteral(node.indexType.literal)) {
+        const parent = node.objectType;
+        if (ts.isIndexedAccessTypeNode(parent) && ts.isLiteralTypeNode(parent.indexType) && ts.isStringLiteral(parent.indexType.literal) && parent.indexType.literal.text === "Enums") {
+            return node.indexType.literal.text;
+        }
+    }
+    return undefined;
+}
+/** Collect Supabase table schemas from Supabase CLI generated `type Database = { public: { Tables: ... } }`. */
+function collectSupabaseSchema(ctx) {
+    const allFiles = ctx.program.getSourceFiles().filter((sf) => !sf.fileName.includes("/node_modules/") && (sf.fileName.startsWith(ctx.rootDir) || ctx.sourceFiles.includes(sf)));
+    for (const sf of allFiles) {
+        for (const st of sf.statements) {
+            let body;
+            if (ts.isTypeAliasDeclaration(st) && st.name.text === "Database")
+                body = st.type;
+            else if (ts.isInterfaceDeclaration(st) && st.name.text === "Database") {
+                // Handle `interface Database { public: { Tables: ... } }`
+                const pub = st.members.find((m) => ts.isPropertySignature(m) && m.name.getText().replace(/^["']|["']$/g, "") === "public");
+                if (pub?.type)
+                    extractSupabasePublicSchema(pub.type, ctx.rel(sf.fileName), ctx);
+                continue;
+            }
+            if (!body)
+                continue;
+            const pub = typeLiteralProp(body, "public");
+            if (pub)
+                extractSupabasePublicSchema(pub, ctx.rel(sf.fileName), ctx);
+        }
+    }
+}
+function extractSupabasePublicSchema(pub, sourceFile, ctx) {
+    const enumsNode = typeLiteralProp(pub, "Enums");
+    const enumMap = new Map();
+    if (enumsNode && ts.isTypeLiteralNode(enumsNode)) {
+        for (const m of enumsNode.members) {
+            if (!ts.isPropertySignature(m))
+                continue;
+            const name = m.name.getText().replace(/^["']|["']$/g, "");
+            const vals = supabaseStringUnion(m.type);
+            if (vals)
+                enumMap.set(name, vals);
+        }
+    }
+    const tablesNode = typeLiteralProp(pub, "Tables");
+    if (!tablesNode || !ts.isTypeLiteralNode(tablesNode))
+        return;
+    for (const m of tablesNode.members) {
+        if (!ts.isPropertySignature(m) || !m.type)
+            continue;
+        const tableName = m.name.getText().replace(/^["']|["']$/g, "");
+        const rowNode = typeLiteralProp(m.type, "Row");
+        if (!rowNode || !ts.isTypeLiteralNode(rowNode))
+            continue;
+        const ent = ctx.registry.ensure(tableName, "supabase", sourceFile);
+        for (const col of rowNode.members) {
+            if (!ts.isPropertySignature(col))
+                continue;
+            const colName = col.name.getText().replace(/^["']|["']$/g, "");
+            if (!ent.fields.includes(colName))
+                ent.fields.push(colName);
+            if (colName === "id" && !ent.identity.includes("id"))
+                ent.identity.push("id");
+            if (col.questionToken || supabaseIsNullable(col.type)) {
+                if (!ent.nullableFields.includes(colName))
+                    ent.nullableFields.push(colName);
+            }
+            const directEnum = supabaseStringUnion(col.type);
+            if (directEnum)
+                ent.enumFields[colName] = directEnum;
+            else {
+                const ref = supabaseEnumRefName(col.type);
+                if (ref && enumMap.has(ref))
+                    ent.enumFields[colName] = [...enumMap.get(ref)];
+            }
+        }
+    }
+}
 export const supabaseAdapter = {
     name: "supabase",
     detect: (ctx) => [...ctx.importSpecifiers].some((s) => s.startsWith("@supabase/")),
     dialect: () => "supabase",
+    collectSchema: collectSupabaseSchema,
     recognize(chain, _call, ctx) {
         const links = chain.links;
         const fromIdx = links.findIndex((l) => l.name === "from" && l.args?.length === 1);

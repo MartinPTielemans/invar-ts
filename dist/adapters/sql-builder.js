@@ -761,10 +761,121 @@ function kyselyEb(fn, entity, ctx) {
     };
     return conjuncts(parse(body));
 }
+function kyselyLiteralUnion(node) {
+    if (!node)
+        return undefined;
+    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName) && node.typeName.text === "Generated" && node.typeArguments?.[0]) {
+        return kyselyLiteralUnion(node.typeArguments[0]);
+    }
+    if (ts.isUnionTypeNode(node)) {
+        const vals = [];
+        for (const m of node.types) {
+            if (ts.isLiteralTypeNode(m) && ts.isStringLiteral(m.literal))
+                vals.push(m.literal.text);
+            else if (m.kind === ts.SyntaxKind.NullKeyword || m.kind === ts.SyntaxKind.UndefinedKeyword)
+                continue;
+            else
+                return undefined;
+        }
+        return vals.length >= 2 ? vals : undefined;
+    }
+    return undefined;
+}
+function kyselyIsNullable(node) {
+    if (!node)
+        return false;
+    if (ts.isUnionTypeNode(node))
+        return node.types.some((m) => m.kind === ts.SyntaxKind.NullKeyword || (ts.isLiteralTypeNode(m) && m.literal.kind === ts.SyntaxKind.NullKeyword));
+    return false;
+}
+/** Collect Kysely table schemas from `Kysely<DbInterface>` / `kysely-codegen` interfaces. */
+function collectKyselySchema(ctx) {
+    const dbTypeNames = new Set(["DB", "Database", "DbInterface", "KyselyDatabase"]);
+    const allFiles = ctx.program.getSourceFiles().filter((sf) => !sf.fileName.includes("/node_modules/") && (sf.fileName.startsWith(ctx.rootDir) || ctx.sourceFiles.includes(sf)));
+    // Find type names passed into `Kysely<T>` or `Transaction<T>`.
+    for (const sf of allFiles) {
+        const scan = (n) => {
+            if (ts.isTypeReferenceNode(n) && ts.isIdentifier(n.typeName) && (n.typeName.text === "Kysely" || n.typeName.text === "Transaction") && n.typeArguments?.[0]) {
+                const arg = n.typeArguments[0];
+                if (ts.isTypeReferenceNode(arg) && ts.isIdentifier(arg.typeName))
+                    dbTypeNames.add(arg.typeName.text);
+            }
+            ts.forEachChild(n, scan);
+        };
+        scan(sf);
+    }
+    // Index table interfaces by name (`export interface Users { ... }`).
+    const ifaceMap = new Map();
+    for (const sf of allFiles) {
+        for (const st of sf.statements) {
+            if (ts.isInterfaceDeclaration(st)) {
+                ifaceMap.set(st.name.text, { file: ctx.rel(sf.fileName), members: st.members });
+            }
+            else if (ts.isTypeAliasDeclaration(st) && ts.isTypeLiteralNode(st.type)) {
+                ifaceMap.set(st.name.text, { file: ctx.rel(sf.fileName), members: st.type.members });
+            }
+        }
+    }
+    for (const dbName of dbTypeNames) {
+        const dbIface = ifaceMap.get(dbName);
+        if (!dbIface)
+            continue;
+        for (const m of dbIface.members) {
+            if (!ts.isPropertySignature(m) || !m.type)
+                continue;
+            const tableName = m.name.getText().replace(/^["']|["']$/g, "");
+            let tableMembers;
+            let sourceFile = dbIface.file;
+            if (ts.isTypeLiteralNode(m.type)) {
+                tableMembers = m.type.members;
+            }
+            else if (ts.isTypeReferenceNode(m.type) && ts.isIdentifier(m.type.typeName)) {
+                const ref = ifaceMap.get(m.type.typeName.text);
+                if (ref) {
+                    tableMembers = ref.members;
+                    sourceFile = ref.file;
+                }
+            }
+            if (!tableMembers)
+                continue;
+            const ent = ctx.registry.ensure(tableName, "kysely", sourceFile);
+            for (const col of tableMembers) {
+                if (!ts.isPropertySignature(col))
+                    continue;
+                const colName = col.name.getText().replace(/^["']|["']$/g, "");
+                if (!ent.fields.includes(colName))
+                    ent.fields.push(colName);
+                if (colName === "id" && !ent.identity.includes("id"))
+                    ent.identity.push("id");
+                if (col.questionToken || kyselyIsNullable(col.type)) {
+                    if (!ent.nullableFields.includes(colName))
+                        ent.nullableFields.push(colName);
+                }
+                const enums = kyselyLiteralUnion(col.type);
+                if (enums)
+                    ent.enumFields[colName] = enums;
+            }
+        }
+    }
+}
 export const kyselyAdapter = {
     name: "kysely",
     detect: (ctx) => ctx.importSpecifiers.has("kysely"),
+    collectSchema: collectKyselySchema,
     recognize(chain, _call, ctx) {
+        // Helper transaction wrappers: `executeTx(this.db, async (trx) => ...)`
+        if (chain.rootCall && chain.links.length === 0) {
+            const fnName = dottedName(chain.root) ?? "";
+            if (/^(executeTx|runInTransaction|withTransaction)$/i.test(fnName.split(".").pop() ?? "") && chain.rootCall.args.length >= 2) {
+                const cb = chain.rootCall.args[1];
+                if (isInlineFunction(unwrapExpr(cb))) {
+                    const key = txDefaultsKey(ctx.dialect, undefined);
+                    const d = DIALECT_DEFAULTS[key];
+                    ctx.markStoreHandle(chain.rootCall.args[0]);
+                    return { kind: "scope", mode: "callback", body: cb, atomicity: d.atomicity, isolation: d.isolation, writeConflict: d.writeConflict, span: d.span, splitAtFirstAwait: ctx.dialect === "sqlite-sync", defaultsKey: key, label: `kysely ${fnName}` };
+                }
+            }
+        }
         const first = chain.links[0];
         if (!first)
             return undefined;
@@ -928,15 +1039,22 @@ export const knexAdapter = {
         let table;
         if (chain.rootCall && chain.rootCall.args[0]) {
             const rootName = dottedName(chain.root) ?? "";
-            if (!/^(knex|trx|db|tx|k|database)$/i.test(rootName) && !/Knex/.test(ctx.typeText(chain.root)))
+            if (!/(^|\.)(knex|trx|db|tx|k|database|writer|reader)$/i.test(rootName) && !/Knex/.test(ctx.typeText(chain.root)))
                 return undefined;
             table = ctx.constString(chain.rootCall.args[0]);
         }
         else {
             const fromLink = chain.links.find((l) => l.name === "from" || l.name === "table" || l.name === "into");
             const rootName = dottedName(chain.root) ?? "";
-            if (fromLink && /^(knex|trx|db|tx)$/i.test(rootName))
+            if (fromLink && /(^|\.)(knex|trx|db|tx|database)$/i.test(rootName)) {
                 table = ctx.constString(fromLink.args?.[0]);
+            }
+            else {
+                // Class-based Knex repos: `this.db(TABLE).where(...).update(...)` or `this.knex(TABLE).del()`.
+                const dbLink = chain.links.find((l) => /^(knex|trx|db|tx|database)$/i.test(l.name) && l.args?.length === 1);
+                if (dbLink)
+                    table = ctx.constString(dbLink.args[0]);
+            }
         }
         if (!table || !names.some((n) => KNEX_METHODS.has(n)))
             return undefined;

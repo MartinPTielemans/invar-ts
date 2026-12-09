@@ -36,7 +36,7 @@ export interface LoadedProgram {
 
 const DEFAULT_EXCLUDED_DIRS = new Set(["node_modules", "dist", "build", ".git", ".next", ".output", ".turbo", ".wrangler", "coverage", "_generated", ".vercel", ".svelte-kit"]);
 
-const TEST_FILE_RE = /(^|\/)(__tests__|__mocks__|tests?|e2e|fixtures?|seeds?|scripts)(\/|$)|\.(test|spec|e2e|bench|stories)\.[cm]?[tj]sx?$|(^|\/)seed[^/]*\.[cm]?[tj]sx?$/i;
+const TEST_FILE_RE = /(^|\/)(__tests__|__mocks__|tests?|testing|e2e|fixtures?|seeds?|scripts|migrations?)(\/|$)|\.(test|spec|e2e|e2e-spec|integration-test|bench|stories)\.[cm]?[tj]sx?$|(^|\/)seed[^/]*\.[cm]?[tj]sx?$/i;
 const SOURCE_EXT_RE = /\.(ts|tsx|mts|cts)$/;
 
 export function isTestLikeFile(rel: string): boolean {
